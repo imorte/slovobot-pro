@@ -4755,17 +4755,12 @@ async fn v1_5_wave4_quote_actions_voting_and_stats_tabs() {
     assert!(controls_kb.contains("qt:500:s"), "{controls_kb}");
     assert!(controls_kb.contains("qt:500:p"), "{controls_kb}");
     assert!(controls_kb.contains("qt:500:v"), "{controls_kb}");
-    let linked_trigger: Option<i32> = sqlx::query_scalar(
-        "SELECT trigger_message_id FROM bot_event_notice_deletions WHERE chat_id = $1 AND message_id = 500",
-    )
-    .bind(GROUP)
-    .fetch_one(ctx.pool())
-    .await
-    .unwrap();
-    assert_eq!(
-        linked_trigger,
-        Some(12),
-        "trigger /q message must be linked to the quote cleanup group"
+    assert!(
+        ctx.mock
+            .requests("deleteMessage")
+            .iter()
+            .any(|r| r.fields["message_id"] == 12),
+        "trigger /q message must be deleted immediately when auto_cleanup_secs is 0 and delete_trigger_commands is enabled"
     );
 
     // 2. Non-admin vote updates counter 1/5, duplicate vote stays 1/5, admin saves immediately
@@ -4849,16 +4844,10 @@ async fn v1_5_wave4_quote_actions_voting_and_stats_tabs() {
         Some(1),
         "confirmation notice should still be auto-cleaned"
     );
-    let sticker_cancelled: bool = sqlx::query_scalar(
-        "SELECT cancelled FROM bot_event_notice_deletions WHERE chat_id = $1 AND message_id = 500",
-    )
-    .bind(GROUP)
-    .fetch_one(ctx.pool())
-    .await
-    .unwrap();
-    assert!(
-        sticker_cancelled,
-        "quote sticker auto-cleanup must be cancelled after user interaction"
+    assert_eq!(
+        cleanup_ttl(ctx.pool(), GROUP, 500).await,
+        None,
+        "quote sticker must NEVER be scheduled for trigger deletion"
     );
     ctx.state.auto_cleanup_secs.insert(GROUP, 0);
 
