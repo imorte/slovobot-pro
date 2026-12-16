@@ -268,6 +268,53 @@ async fn run_command(
                         &messages.group_service,
                     );
                 } else {
+                    #[cfg(feature = "miniapp")]
+                    if state.cfg.webapp.enabled
+                        && let Some(uid) = msg.from.as_ref().map(|u| u.id.0)
+                    {
+                        let secret = state.cfg.webapp.effective_secret(&state.cfg.telegram.token);
+                        let short_name = state.cfg.webapp.short_name.trim();
+                        let url_str = crate::webapp::build_direct_link(
+                            &state.bot_username,
+                            short_name,
+                            &secret,
+                            chat_id.0,
+                            crate::webapp::auth::LaunchTab::Admin,
+                        );
+                        if let Ok(url) = url::Url::parse(&url_str) {
+                            let kb = teloxide::types::InlineKeyboardMarkup::new(vec![vec![
+                                teloxide::types::InlineKeyboardButton::url(
+                                    "⚙️ Открыть настройки чата в App",
+                                    url,
+                                ),
+                            ]]);
+                            if crate::bot::telegram::send_user_only_html(
+                                bot,
+                                state,
+                                chat_id,
+                                thread_id,
+                                uid,
+                                "⚙️ <b>Настройки чата</b>\n\nОткройте панель администратора прямо в Словобот App.",
+                                Some(kb),
+                            )
+                            .await
+                            .is_ok()
+                            {
+                                let _ = crate::bot::telegram::schedule_trigger_cleanup(
+                                    bot,
+                                    state,
+                                    chat_id,
+                                    None,
+                                    Some(msg.id),
+                                    std::time::Duration::from_secs(
+                                        crate::bot::telegram::TRIGGER_CLEANUP_DELAY_SECS as u64,
+                                    ),
+                                )
+                                .await;
+                                return Ok(());
+                            }
+                        }
+                    }
                     let (text, markup) = dm_settings::group_settings_bridge(
                         chat_id.0,
                         thread_id,
@@ -3353,15 +3400,58 @@ async fn handle_app_command(bot: &AppBot, state: &AppState, msg: &Message) -> Ap
             return Ok(());
         };
         let kb = teloxide::types::InlineKeyboardMarkup::new(vec![vec![
-            teloxide::types::InlineKeyboardButton::url("🎮 Открыть Словобот App", url),
+            teloxide::types::InlineKeyboardButton::url("🚀 Открыть Словобот App", url.clone()),
         ]]);
         let html = if is_group_chat(&msg.chat) {
-            "🎮 <b>Словобот Mini App</b>\n\n\
-             Откройте приложение прямо поверх чата: игра <b>«Угадай цитату»</b> (Daily и Пати) и вкладка <b>«Статистика / Wrapped»</b>."
+            "🚀 <b>Словобот App</b>\n\n\
+             Откройте приложение поверх чата: сводка дня, статистика, игры, стикерпаки, приватность и настройки."
         } else {
-            "🎮 <b>Словобот Mini App</b>\n\n\
+            "🚀 <b>Словобот App</b>\n\n\
              Выберите любой из ваших чатов внутри приложения."
         };
+        if let Some(user) = msg.from.as_ref()
+            && is_group_chat(&msg.chat)
+        {
+            let share_id = crate::bot::telegram::create_shareable_snapshot(
+                state,
+                chat_id,
+                user.id.0,
+                &user.first_name,
+                html,
+            );
+            let kb_with_share = teloxide::types::InlineKeyboardMarkup::new(vec![
+                vec![teloxide::types::InlineKeyboardButton::url(
+                    "🚀 Открыть Словобот App",
+                    url.clone(),
+                )],
+                vec![crate::bot::telegram::share_to_chat_button(&share_id)],
+            ]);
+            if crate::bot::telegram::send_user_only_html(
+                bot,
+                state,
+                chat_id,
+                thread_id,
+                user.id.0,
+                html,
+                Some(kb_with_share),
+            )
+            .await
+            .is_ok()
+            {
+                let _ = crate::bot::telegram::schedule_trigger_cleanup(
+                    bot,
+                    state,
+                    chat_id,
+                    None,
+                    Some(msg.id),
+                    std::time::Duration::from_secs(
+                        crate::bot::telegram::TRIGGER_CLEANUP_DELAY_SECS as u64,
+                    ),
+                )
+                .await;
+                return Ok(());
+            }
+        }
         state.outbound.enqueue_ephemeral_markup_html(
             bot,
             state,

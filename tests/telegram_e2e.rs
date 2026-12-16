@@ -139,6 +139,7 @@ impl TestContext {
             pack_locks: Default::default(),
             pending_pack_creations: Cache::new(100),
             pending_pack_imports: Cache::new(100),
+            share_snapshots: Cache::new(100),
         };
         Some(Self { mock, bot, state })
     }

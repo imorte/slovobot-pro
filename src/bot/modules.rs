@@ -410,22 +410,44 @@ pub fn render_help_page(
         InlineKeyboardButton::callback("❌ Закрыть", callback_data(chat_id, "close", 0));
     let (text, rows) = match page {
         HelpPage::Hub => {
-            let modules: Vec<_> = MODULES.iter().filter(|module| module.toggleable() && modules.is_enabled(module.feature)).collect();
+            let active: Vec<_> = MODULES
+                .iter()
+                .filter(|module| module.toggleable() && modules.is_enabled(module.feature))
+                .collect();
             let mut text = String::from("<b>Возможности чата</b>\n\n");
-            for module in &modules {
-                writeln!(text, "{} <b>{}</b> · {}", module.icon, module.title_ru, module.short_ru)
-                    .expect("writing to a string");
+            for module in &active {
+                writeln!(
+                    text,
+                    "{} <b>{}</b> · {}",
+                    module.icon, module.title_ru, module.short_ru
+                )
+                .expect("writing to a string");
             }
-            if modules.is_empty() {
+            if active.is_empty() {
                 text.push_str("Сейчас все дополнительные модули выключены. Администратор может включить их в /settings.\n");
             }
-            let mut rows = modules.chunks(2).map(|pair| {
-                pair.iter().map(|module| InlineKeyboardButton::callback(
-                    format!("{} {}", module.icon, module.title_ru),
-                    callback_data(chat_id, module.page.view(), 0),
-                )).collect()
-            }).collect::<Vec<Vec<_>>>();
-            rows.push(vec![button("🔒 Приватность", HelpPage::Privacy), close_button]);
+            let mut rows = active
+                .chunks(2)
+                .map(|pair| {
+                    pair.iter()
+                        .map(|module| {
+                            InlineKeyboardButton::callback(
+                                format!("{} {}", module.icon, module.title_ru),
+                                callback_data(chat_id, module.page.view(), 0),
+                            )
+                        })
+                        .collect()
+                })
+                .collect::<Vec<Vec<_>>>();
+            rows.push(vec![
+                InlineKeyboardButton::callback("🚀 Открыть App", "hrun:app"),
+                button("🛠 Админам", HelpPage::AdminHub),
+            ]);
+            rows.push(vec![
+                button("📋 Все команды", HelpPage::All),
+                button("🔒 Приватность", HelpPage::Privacy),
+                close_button,
+            ]);
             rows.push(vec![site_button("🌐 Подробно на сайте", "#modules")]);
             (text, rows)
         }
@@ -468,32 +490,56 @@ pub fn render_help_page(
             };
             let mut rows = Vec::new();
             if enabled {
-                let launchers: Vec<InlineKeyboardButton> = match page {
-                    HelpPage::Stats => vec![
+                let launchers: Vec<Vec<InlineKeyboardButton>> = match page {
+                    HelpPage::Stats => vec![vec![
                         InlineKeyboardButton::callback("📊 Чат", "hrun:stat"),
                         InlineKeyboardButton::callback("👤 Я", "hrun:me"),
                         InlineKeyboardButton::callback("🔤 Топ слов", "hrun:top"),
-                    ],
-                    HelpPage::Reputation => vec![
-                        InlineKeyboardButton::callback("🏆 Рейтинг", "hrun:rating"),
+                    ]],
+                    HelpPage::Reputation => vec![vec![InlineKeyboardButton::callback(
+                        "🏆 Рейтинг",
+                        "hrun:rating",
+                    )]],
+                    HelpPage::Quotes => vec![vec![
+                        InlineKeyboardButton::callback("🏆 Топ стикеров", "hrun:qtop"),
+                        InlineKeyboardButton::callback("📦 Паки", "hrun:qpack"),
+                    ]],
+                    HelpPage::Daily => vec![
+                        vec![
+                            InlineKeyboardButton::callback("🙋 Участвовать", "hrun:reg"),
+                            InlineKeyboardButton::callback("🎲 Пидор дня", "hrun:pidor"),
+                        ],
+                        vec![
+                            InlineKeyboardButton::callback("👑 Человек дня", "hrun:human"),
+                            InlineKeyboardButton::callback("🏆 Статистика", "hrun:day_stats"),
+                        ],
                     ],
                     HelpPage::Challenges => vec![
-                        InlineKeyboardButton::callback("🙊 Токсик", "hrun:toxic"),
-                        InlineKeyboardButton::callback("👮‍♂️ Без мата", "hrun:nomat"),
+                        vec![
+                            InlineKeyboardButton::callback("🙊 Токсик", "hrun:toxic"),
+                            InlineKeyboardButton::callback("👮‍♂️ Без мата", "hrun:nomat"),
+                        ],
+                        vec![
+                            InlineKeyboardButton::callback("🔤 Топ слов", "hrun:words_top"),
+                            InlineKeyboardButton::callback("🚫 Табу", "hrun:taboo"),
+                        ],
                     ],
-                    HelpPage::Fun => vec![
+                    HelpPage::Fun => vec![vec![
                         InlineKeyboardButton::callback("😂 Анекдот", "hrun:anek"),
                         InlineKeyboardButton::callback("🎬 Гифка", "hrun:gif"),
-                    ],
-                    HelpPage::Daily => vec![
-                        InlineKeyboardButton::callback("🙋 Участвовать", "hrun:reg"),
-                        InlineKeyboardButton::callback("🏆 Статистика", "hrun:day_stats"),
-                    ],
+                        InlineKeyboardButton::callback("🎭 Стикер", "hrun:sticker"),
+                    ]],
+                    HelpPage::MiniApp => vec![vec![
+                        InlineKeyboardButton::callback("🚀 Открыть App", "hrun:app"),
+                        InlineKeyboardButton::callback("🔕 Откл. цитаты в квизе", "hrun:quiz_off"),
+                    ]],
+                    HelpPage::Privacy => vec![vec![
+                        InlineKeyboardButton::callback("🔒 Статус архива", "hrun:privacy"),
+                        InlineKeyboardButton::callback("📜 Что нового", "hrun:changelog"),
+                    ]],
                     _ => Vec::new(),
                 };
-                if !launchers.is_empty() {
-                    rows.push(launchers);
-                }
+                rows.extend(launchers);
             }
             rows.push(vec![
                 button("← Все модули", HelpPage::Hub),
@@ -748,23 +794,79 @@ const GROUP_COMMANDS: &[(BotCommand, &str)] = {
     use BotCommand::*;
     &[
         (Help, "Возможности и команды"),
-        (Start, "Приветствие бота"),
+        (App, "Mini App: игра, стата и настройки"),
+        (Quote, "Сделать цитату"),
         (Stat, "Статистика чата"),
         (Me, "Моя активность и слова"),
-        (Quote, "Сделать цитату"),
+        (Top, "Частые слова чата"),
         (Rating, "Рейтинг репутации"),
+        (Tag, "Поставить тег участнику"),
+        (QuoteTop, "Топ стикеров чата"),
+        (Pidor, "Пидор дня"),
+        (Human, "Человек дня"),
+        (Reg, "Записаться в игры дня"),
+        (DayStats, "Статистика игр дня"),
+        (Toxic, "Токсик чата"),
+        (Nomat, "Серия «Без мата»"),
+        (WordsTop, "Топ слов по категориям"),
+        (Taboo, "Игра табу"),
         (Anek, "Анекдот"),
+        (Gif, "Одобренная гифка"),
+        (Sticker, "Стикер чата"),
     ]
 };
 
 const ADMIN_COMMANDS: &[(BotCommand, &str)] = {
     use BotCommand::*;
     &[
-        (Settings, "Настройки чата в ЛС"),
-        (Privacy, "Приватность чата"),
+        (Settings, "Открыть настройки чата в App"),
+        (QuotePack, "Управление паками цитат"),
+        (DaySettings, "Настройки игр дня"),
+        (WordsDict, "Словари челленджей"),
+        (Pardon, "Отменить ложный сброс"),
         (Cooldown, "Кулдауны команд"),
+        (Privacy, "Приватность чата"),
     ]
 };
+
+const PRIVATE_COMMANDS: &[(BotCommand, &str)] = {
+    use BotCommand::*;
+    &[
+        (Start, "Приветствие"),
+        (Help, "Возможности бота"),
+        (App, "Mini App"),
+        (Settings, "Настройки моих групп"),
+        (Me, "Моя активность в чатах"),
+        (Top, "Мои частые слова"),
+        (Anek, "Анекдот"),
+        (Privacy, "Приватность и мои данные"),
+        (Changelog, "Что нового"),
+    ]
+};
+
+fn insert_admin_commands(group: &[TgBotCommand], admin: Vec<TgBotCommand>) -> Vec<TgBotCommand> {
+    let mut split = 0;
+    while split < group.len() && matches!(group[split].command.as_str(), "help" | "app") {
+        split += 1;
+    }
+    let mut out = Vec::with_capacity(group.len() + admin.len());
+    out.extend_from_slice(&group[..split]);
+    out.extend(admin);
+    out.extend_from_slice(&group[split..]);
+    out
+}
+
+fn private_command_entries(llm_configured: bool) -> Vec<(BotCommand, &'static str)> {
+    use BotCommand::*;
+    let mut entries = Vec::with_capacity(PRIVATE_COMMANDS.len() + usize::from(llm_configured));
+    for &(cmd, description) in PRIVATE_COMMANDS {
+        entries.push((cmd, description));
+        if cmd == Anek && llm_configured {
+            entries.push((AiAnek, "Анекдот от нейросети"));
+        }
+    }
+    entries
+}
 
 fn commands_for(
     modules: ChatModules,
@@ -780,24 +882,13 @@ fn commands_for(
 pub fn scoped_commands(
     llm_configured: bool,
 ) -> (Vec<TgBotCommand>, Vec<TgBotCommand>, Vec<TgBotCommand>) {
-    use BotCommand::*;
     let modules = ChatModules::all_compiled();
     let group = commands_for(modules, GROUP_COMMANDS.iter().copied());
-    let mut admin = group.clone();
-    admin.extend(commands_for(modules, ADMIN_COMMANDS.iter().copied()));
-    let private = commands_for(
-        modules,
-        [
-            (Help, "Возможности бота"),
-            (Settings, "Настройки моих групп"),
-            (Me, "Моя активность в чатах"),
-            (Top, "Мои частые слова"),
-            (Anek, "Анекдот"),
-            (QuoteSettings, "Настройки цитат"),
-        ]
-        .into_iter()
-        .chain(llm_configured.then_some((AiAnek, "Анекдот от нейросети"))),
+    let admin = insert_admin_commands(
+        &group,
+        commands_for(modules, ADMIN_COMMANDS.iter().copied()),
     );
+    let private = commands_for(modules, private_command_entries(llm_configured));
     (group, admin, private)
 }
 
@@ -808,14 +899,6 @@ pub fn scoped_chat_commands(modules: ChatModules, llm_configured: bool) -> Vec<T
         GROUP_COMMANDS
             .iter()
             .copied()
-            .chain([
-                (Pidor, "Выбрать пидора дня"),
-                (Human, "Выбрать человека дня"),
-                (DayStats, "Статистика игр дня"),
-                (Toxic, "Токсик чата"),
-                (Nomat, "Вызов «Без мата»"),
-                (App, "Mini App: игра и статистика"),
-            ])
             .chain(llm_configured.then_some((AiAnek, "Анекдот от нейросети"))),
     )
 }
@@ -831,8 +914,10 @@ pub async fn sync_chat_commands(
     }
 
     let group = scoped_chat_commands(modules, llm_configured(&state.cfg.llm));
-    let mut admin = group.clone();
-    admin.extend(commands_for(modules, ADMIN_COMMANDS.iter().copied()));
+    let admin = insert_admin_commands(
+        &group,
+        commands_for(modules, ADMIN_COMMANDS.iter().copied()),
+    );
     for (scope, commands) in [
         (
             BotCommandScope::Chat {
@@ -1024,24 +1109,73 @@ mod tests {
         let (group_llm, admin_llm, private_llm) = scoped_commands(true);
         assert_eq!(group, group_llm);
         assert_eq!(admin, admin_llm);
+        let group_expected = [
+            "help",
+            "app",
+            "q",
+            "stat",
+            "me",
+            "top",
+            "rating",
+            "tag",
+            "qtop",
+            "pidor",
+            "human",
+            "reg",
+            "day_stats",
+            "toxic",
+            "nomat",
+            "words_top",
+            "taboo",
+            "anek",
+            "gif",
+            "sticker",
+        ];
+        assert_eq!(names(group), compiled(&group_expected));
+        assert_eq!(names(group_llm), compiled(&group_expected));
+
+        let mut admin_expected = vec!["help", "app"];
+        admin_expected.extend([
+            "settings",
+            "qpack",
+            "day_settings",
+            "words_dict",
+            "pardon",
+            "cooldown",
+            "privacy",
+        ]);
+        admin_expected.extend(&group_expected[2..]);
+        assert_eq!(names(admin), compiled(&admin_expected));
+        assert_eq!(names(admin_llm), compiled(&admin_expected));
+
         assert_eq!(
-            names(group),
-            compiled(&["help", "start", "stat", "me", "q", "rating", "anek"])
-        );
-        assert_eq!(
-            names(admin),
+            names(private),
             compiled(&[
-                "help", "start", "stat", "me", "q", "rating", "anek", "settings", "privacy",
-                "cooldown",
+                "start",
+                "help",
+                "app",
+                "settings",
+                "me",
+                "top",
+                "anek",
+                "privacy",
+                "changelog",
             ])
         );
         assert_eq!(
-            names(private),
-            compiled(&["help", "settings", "me", "top", "anek", "qsettings"])
-        );
-        assert_eq!(
             names(private_llm),
-            compiled(&["help", "settings", "me", "top", "anek", "qsettings", "ia"])
+            compiled(&[
+                "start",
+                "help",
+                "app",
+                "settings",
+                "me",
+                "top",
+                "anek",
+                "ia",
+                "privacy",
+                "changelog",
+            ])
         );
     }
 }

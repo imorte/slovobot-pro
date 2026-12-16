@@ -135,6 +135,7 @@ pub struct AppState {
     pub pending_pack_creations: SyncCache<String, quote_handler::PendingPackCreation>,
     #[cfg(feature = "quotes")]
     pub pending_pack_imports: SyncCache<String, quote_handler::PendingPackImport>,
+    pub share_snapshots: SyncCache<String, telegram::ShareSnapshot>,
 }
 
 impl AppState {

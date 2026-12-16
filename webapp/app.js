@@ -2,6 +2,9 @@ const tg = window.Telegram?.WebApp;
 if (tg) {
   tg.ready();
   tg.expand();
+  try {
+    tg.disableVerticalSwipes?.();
+  } catch (_) {}
 }
 
 const state = {
@@ -11,18 +14,32 @@ const state = {
   archiveTexts: true,
   profanityFilter: false,
   optedOut: false,
-  activeTab: 'quiz',
+  modules: {
+    stats: true,
+    reputation: true,
+    quotes: true,
+    daily: true,
+    challenges: true,
+    fun: true,
+    miniapp: true,
+  },
+  activeTab: 'home',
+  statsSub: 'overview', // overview | reputation
+  playSub: 'quiz', // quiz | games
+  moreSub: 'privacy', // privacy | admin
   quizMode: 'daily',
   quizView: 'play', // play | board | settings
   session: null,
   statsPeriod: '30d',
   blobUrls: [],
   viewGen: 0,
+  pendingPublish: null,
 };
 
 const $title = document.getElementById('chat-title');
 const $sub = document.getElementById('chat-sub');
 const $tabs = document.getElementById('main-tabs');
+const $subTabs = document.getElementById('sub-tabs');
 const $content = document.getElementById('content');
 const $btnSettings = document.getElementById('btn-settings');
 const $toast = document.getElementById('toast');
@@ -32,6 +49,8 @@ function el(tag, attrs = {}, children = []) {
   for (const [k, v] of Object.entries(attrs)) {
     if (k === 'class') node.className = v;
     else if (k === 'text') node.textContent = v;
+    else if (k === 'checked') node.checked = Boolean(v);
+    else if (k === 'disabled') node.disabled = Boolean(v);
     else if (k.startsWith('on') && typeof v === 'function') {
       node.addEventListener(k.slice(2).toLowerCase(), v);
     } else if (v !== false && v !== null && v !== undefined) {
@@ -133,7 +152,20 @@ async function bootstrap(startappOverride = null) {
     state.archiveTexts = Boolean(data.archive_texts);
     state.profanityFilter = Boolean(data.quiz_profanity_filter);
     state.optedOut = Boolean(data.quiz_opted_out);
-    state.activeTab = data.tab === 'stats' ? 'stats' : 'quiz';
+    if (data.modules) state.modules = data.modules;
+
+    if (data.tab === 'stats') state.activeTab = 'stats';
+    else if (data.tab === 'quiz' || data.tab === 'play') {
+      state.activeTab = 'play';
+      state.playSub = data.tab === 'quiz' ? 'quiz' : 'games';
+    } else if (data.tab === 'quotes') state.activeTab = 'quotes';
+    else if (data.tab === 'admin' && state.isAdmin) {
+      state.activeTab = 'more';
+      state.moreSub = 'admin';
+    } else if (data.tab === 'more' || data.tab === 'admin') {
+      state.activeTab = 'more';
+      state.moreSub = 'privacy';
+    } else state.activeTab = 'home';
 
     $title.textContent = state.chatTitle;
     $sub.textContent = state.isAdmin ? 'Администратор чата' : 'Участник чата';
@@ -154,8 +186,9 @@ async function bootstrap(startappOverride = null) {
 
 function renderChatPicker(chats) {
   $title.textContent = 'Выберите чат';
-  $sub.textContent = 'Доступные группы с включенным Mini App';
+  $sub.textContent = 'Ваши групповые чаты со Словоботом';
   $tabs.classList.add('hidden');
+  $subTabs.classList.add('hidden');
   $btnSettings.classList.add('hidden');
   clear($content);
 
@@ -165,7 +198,7 @@ function renderChatPicker(chats) {
         el('div', { class: 'card-title', text: 'Пока нет доступных чатов' }),
         el('div', {
           class: 'muted',
-          text: 'Отправьте /app в группе, где включен модуль Mini App (включается админом в /settings).',
+          text: 'Отправьте /app в любой группе, где добавлен Словобот.',
         }),
       ])
     );
@@ -194,17 +227,47 @@ function renderChatPicker(chats) {
 }
 
 function syncTabs() {
-  document.querySelectorAll('.tab-btn').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.tab === state.activeTab);
+  document.querySelectorAll('.nav-btn').forEach((btn) => {
+    const active = btn.dataset.tab === state.activeTab;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', active ? 'true' : 'false');
   });
 }
 
+function setSubTabs(items) {
+  clear($subTabs);
+  if (!items || !items.length) {
+    $subTabs.classList.add('hidden');
+    return;
+  }
+  $subTabs.classList.remove('hidden');
+  for (const item of items) {
+    $subTabs.appendChild(
+      el('button', {
+        class: `pill${item.active ? ' active' : ''}`,
+        type: 'button',
+        text: item.label,
+        onClick: item.onClick,
+      })
+    );
+  }
+}
+
 function renderActiveTab() {
+  ++state.viewGen;
   revokeBlobs();
-  if (state.activeTab === 'stats') {
-    renderStatsTab();
+  closePreviewSheet();
+  setSubTabs(null);
+  if (state.activeTab === 'home') {
+    renderHomeTab();
+  } else if (state.activeTab === 'stats') {
+    renderStatsHubTab();
+  } else if (state.activeTab === 'play') {
+    renderPlayHubTab();
+  } else if (state.activeTab === 'quotes') {
+    renderQuotesTab();
   } else {
-    renderQuizTab();
+    renderMoreTab();
   }
 }
 
@@ -254,6 +317,8 @@ function renderQuizTab() {
     renderQuizSettings();
   } else if (state.quizView === 'board') {
     renderQuizLeaderboard('day');
+  } else if (state.session && !state.session.finished && state.session.mode === state.quizMode) {
+    renderQuizStage(state.session);
   } else {
     startQuiz(state.quizMode);
   }
@@ -821,10 +886,11 @@ async function renderStatsTab() {
         el('div', { class: 'card-title', text: '👍 Топ репутации' }),
       ]);
       for (const r of overview.reputation_top) {
+        const sign = Number(r.balance) > 0 ? '+' : '';
         rCard.appendChild(
           el('div', { class: 'list-row' }, [
             el('span', { text: `${r.rank}. ${r.name}` }),
-            el('span', { class: 'muted', text: `+${r.balance}` }),
+            el('span', { class: 'muted', text: `${sign}${r.balance}` }),
           ])
         );
       }
@@ -883,78 +949,6 @@ async function renderStatsTab() {
     catCard.appendChild(catList);
     body.appendChild(catCard);
     loadCat(activeCat);
-
-    // 8. Gold Pool Search & Share (per-chat stickerpack quotes)
-    const goldCard = el('div', { class: 'card' });
-    const goldInput = el('input', {
-      type: 'search',
-      placeholder: 'Поиск по цитатам чата...',
-      maxlength: '80',
-      style: 'width:100%;padding:8px 10px;border-radius:10px;border:1px solid rgba(148,163,184,0.3);background:transparent;color:inherit;margin-bottom:8px;',
-    });
-    const goldList = el('div');
-    const runGoldSearch = async () => {
-      clear(goldList);
-      goldList.appendChild(el('div', { class: 'muted', text: 'Поиск...' }));
-      try {
-        const res = await apiJson(
-          `/api/v1/quotes/search?chat_id=${state.chatId}&q=${encodeURIComponent(goldInput.value.trim())}`
-        );
-        clear(goldList);
-        if (!res.items?.length) {
-          goldList.appendChild(el('div', { class: 'muted', text: 'В Золотом фонде чата ничего не найдено.' }));
-          return;
-        }
-        for (const item of res.items) {
-          const shareBtn = el('button', {
-            class: 'pill',
-            type: 'button',
-            text: '📤 В чат',
-            onClick: async () => {
-              haptic('impact', 'light');
-              try {
-                const sh = await apiJson('/api/v1/quotes/share', {
-                  method: 'POST',
-                  body: { chat_id: state.chatId, sticker_file_id: item.sticker_file_id },
-                });
-                if (tg?.shareMessage && sh.prepared_message_id) {
-                  tg.shareMessage(sh.prepared_message_id, (ok) => {
-                    if (ok) showToast('Стикер отправлен!');
-                  });
-                } else {
-                  showToast('Откройте приложение в Telegram, чтобы отправить стикер.');
-                }
-              } catch (e) {
-                showToast(e.message);
-              }
-            },
-          });
-          goldList.appendChild(
-            el('div', { class: 'list-row' }, [
-              el('span', { text: `${item.emoji || '💬'} ${item.author}: ${item.text || '(стикер)'}` }),
-              shareBtn,
-            ])
-          );
-        }
-      } catch (e) {
-        clear(goldList);
-        goldList.appendChild(el('div', { class: 'muted', text: e.message }));
-      }
-    };
-    const searchBtn = el('button', {
-      class: 'btn',
-      type: 'button',
-      text: '🔍 Найти в Золотом фонде',
-      onClick: () => {
-        haptic('impact', 'light');
-        runGoldSearch();
-      },
-    });
-    goldCard.appendChild(el('div', { class: 'card-title', text: '🏆 Золотой фонд чата' }));
-    goldCard.appendChild(goldInput);
-    goldCard.appendChild(searchBtn);
-    goldCard.appendChild(goldList);
-    body.appendChild(goldCard);
   } catch (err) {
     clear(body);
     body.appendChild(el('div', { class: 'card muted', text: err.message }));
@@ -968,27 +962,639 @@ function kpiBox(val, lbl) {
   ]);
 }
 
-document.getElementById('tab-quiz').addEventListener('click', () => {
+// ============================================================================
+// PREVIEW SHEET (Confirm before publishing to group chat)
+// ============================================================================
+const $sheet = document.getElementById('preview-sheet');
+const $sheetTitle = document.getElementById('sheet-title');
+const $sheetBody = document.getElementById('sheet-body');
+const $sheetConfirm = document.getElementById('sheet-confirm');
+const $sheetCancel = document.getElementById('sheet-cancel');
+
+function openPreviewSheet(title, previewText, onConfirm) {
+  state.pendingPublish = onConfirm;
+  $sheetTitle.textContent = title;
+  $sheetBody.textContent = previewText;
+  $sheet.classList.remove('hidden');
+  try {
+    tg?.BackButton?.show();
+  } catch (_) {}
+}
+
+function closePreviewSheet() {
+  state.pendingPublish = null;
+  $sheet.classList.add('hidden');
+  try {
+    tg?.BackButton?.hide();
+  } catch (_) {}
+}
+
+$sheetCancel.addEventListener('click', () => {
   haptic('impact', 'light');
-  state.activeTab = 'quiz';
-  state.quizView = 'play';
-  syncTabs();
-  renderActiveTab();
+  closePreviewSheet();
 });
 
-document.getElementById('tab-stats').addEventListener('click', () => {
-  haptic('impact', 'light');
-  state.activeTab = 'stats';
-  syncTabs();
-  renderActiveTab();
+$sheet.addEventListener('click', (e) => {
+  if (e.target === $sheet) closePreviewSheet();
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !$sheet.classList.contains('hidden')) closePreviewSheet();
+});
+
+$sheetConfirm.addEventListener('click', async () => {
+  const fn = state.pendingPublish;
+  if (!fn) return;
+  $sheetConfirm.disabled = true;
+  $sheetConfirm.textContent = 'Отправка...';
+  try {
+    await fn();
+  } finally {
+    $sheetConfirm.disabled = false;
+    $sheetConfirm.textContent = 'Опубликовать в чат';
+    closePreviewSheet();
+  }
+});
+
+try {
+  tg?.BackButton?.onClick(() => closePreviewSheet());
+} catch (_) {}
+
+function formatDurationRu(secs) {
+  const s = Math.max(0, Number(secs || 0));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d > 0) return `${d} дн ${h} ч`;
+  if (h > 0) return `${h} ч ${m} мин`;
+  return `${m} мин`;
+}
+
+// ============================================================================
+// TAB 1: HOME (Today HUD)
+// ============================================================================
+async function renderHomeTab() {
+  const gen = ++state.viewGen;
+  clear($content);
+  $content.appendChild(
+    el('div', { class: 'hero-hud' }, [
+      el('img', { class: 'hero-mascot', src: '/assets/mascot-hero.webp', alt: 'Словобот' }),
+      el('div', {}, [
+        el('div', { class: 'card-title', text: 'Сводка дня' }),
+        el('div', { class: 'muted', text: 'Все события чата, игры и настройки в одном месте.' }),
+      ]),
+    ])
+  );
+  const holder = el('div', { class: 'card muted', text: 'Загружаем сводку...' });
+  $content.appendChild(holder);
+
+  try {
+    const data = await apiJson(`/api/v1/chats/${state.chatId}/today`);
+    if (gen !== state.viewGen) return;
+    holder.remove();
+
+    const grid = el('div', { class: 'hud-grid' }, [
+      hudTile('/assets/badge-daily.webp', 'Игры дня', data.human_today || data.pidor_today ? `${data.human_today ? '👑 ' + data.human_today : ''} ${data.pidor_today ? '🌈 ' + data.pidor_today : ''}`.trim() : 'Еще не разыграны'),
+      hudTile('/assets/badge-crown.webp', 'Корона токсика', data.toxic_holder || 'Свободна'),
+      hudTile('/assets/badge-shield.webp', 'Без мата', `Держатся: ${data.active_nomat}`),
+      hudTile('/assets/badge-quote.webp', 'Стикерпаки', `Паков: ${data.packs_count}`),
+    ]);
+    $content.appendChild(grid);
+
+    $content.appendChild(
+      el('div', { class: 'card' }, [
+        el('div', { class: 'card-title', text: `📊 Сегодня сообщений: ${data.messages_today}` }),
+        el('div', { style: 'display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px' }, [
+          el('button', {
+            class: 'btn',
+            type: 'button',
+            text: '🎮 Квиз',
+            onClick: () => {
+              haptic('impact', 'light');
+              state.activeTab = 'play';
+              state.playSub = 'quiz';
+              syncTabs();
+              renderActiveTab();
+            },
+          }),
+          el('button', {
+            class: 'btn secondary',
+            type: 'button',
+            text: '😂 Анекдот в чат',
+            onClick: () => {
+              haptic('impact', 'light');
+              openPreviewSheet(
+                'Отправить анекдот в чат?',
+                'Бот опубликует случайный анекдот в групповой чат с вашей подписью. Если никто не отреагирует, пост удалится через 7 минут.',
+                async () => {
+                  try {
+                    const res = await apiJson(`/api/v1/chats/${state.chatId}/publish`, {
+                      method: 'POST',
+                      body: { action: 'anek' },
+                    });
+                    haptic('notify', 'success');
+                    showToast(res.message || 'Опубликовано в чат');
+                  } catch (e) {
+                    showToast(e.message);
+                  }
+                }
+              );
+            },
+          }),
+        ]),
+      ])
+    );
+  } catch (err) {
+    if (gen !== state.viewGen) return;
+    holder.textContent = err.message;
+  }
+}
+
+function hudTile(iconSrc, title, val) {
+  return el('div', { class: 'hud-tile' }, [
+    el('div', { class: 'hud-tile-head' }, [
+      el('img', { class: 'hud-badge', src: iconSrc, alt: '' }),
+      el('div', { class: 'hud-tile-title', text: title }),
+    ]),
+    el('div', { class: 'hud-tile-val', text: val }),
+  ]);
+}
+
+function renderStatsHubTab() {
+  const gen = ++state.viewGen;
+  setSubTabs([
+    {
+      label: '📊 Активность',
+      active: state.statsSub === 'overview',
+      onClick: () => {
+        haptic('impact', 'light');
+        state.statsSub = 'overview';
+        renderStatsHubTab();
+      },
+    },
+    {
+      label: '⭐️ Репутация',
+      active: state.statsSub === 'reputation',
+      onClick: () => {
+        haptic('impact', 'light');
+        state.statsSub = 'reputation';
+        renderStatsHubTab();
+      },
+    },
+  ]);
+  if (state.statsSub === 'reputation') {
+    clear($content);
+    if (!state.modules.reputation) {
+      $content.appendChild(el('div', { class: 'card' }, [emptyBox('Модуль «Репутация» выключен в этом чате.')]));
+      return;
+    }
+    renderReputationSubTab(gen);
+  } else {
+    if (!state.modules.stats) {
+      clear($content);
+      $content.appendChild(el('div', { class: 'card' }, [emptyBox('Модуль «Статистика» выключен в этом чате.')]));
+      return;
+    }
+    renderStatsTab();
+  }
+}
+
+async function renderReputationSubTab(gen) {
+  const card = el('div', { class: 'card muted', text: 'Загружаем рейтинг...' });
+  $content.appendChild(card);
+  try {
+    const data = await apiJson(`/api/v1/chats/${state.chatId}/reputation`);
+    if (gen !== state.viewGen || !card.isConnected) return;
+    clear(card);
+    card.className = 'card';
+    card.appendChild(el('div', { class: 'card-title', text: '⭐️ Топ репутации чата' }));
+    if (!data.leaders || !data.leaders.length) {
+      card.appendChild(emptyBox('Пока никто не оценивал сообщения. Ответьте «+» или 👍 в чате.'));
+      return;
+    }
+    data.leaders.forEach((row, idx) => {
+      card.appendChild(
+        el('div', { class: 'list-row' }, [
+          el('span', { text: `${idx + 1}. ${row.name}` }),
+          el('strong', { text: String(row.balance) }),
+        ])
+      );
+    });
+  } catch (err) {
+    if (gen !== state.viewGen || !card.isConnected) return;
+    card.textContent = err.message;
+  }
+}
+
+function renderPlayHubTab() {
+  const gen = ++state.viewGen;
+  setSubTabs([
+    {
+      label: '🎮 Угадай цитату',
+      active: state.playSub === 'quiz',
+      onClick: () => {
+        haptic('impact', 'light');
+        state.playSub = 'quiz';
+        renderPlayHubTab();
+      },
+    },
+    {
+      label: '🎲 Игры дня и челленджи',
+      active: state.playSub === 'games',
+      onClick: () => {
+        haptic('impact', 'light');
+        state.playSub = 'games';
+        renderPlayHubTab();
+      },
+    },
+  ]);
+  if (state.playSub === 'quiz') {
+    if (!state.modules.miniapp) {
+      clear($content);
+      $content.appendChild(
+        el('div', { class: 'card' }, [
+          emptyBox('Викторина «Угадай цитату» выключена в настройках чата.'),
+        ])
+      );
+      return;
+    }
+    renderQuizTab();
+  } else {
+    clear($content);
+    if (!state.modules.daily && !state.modules.challenges) {
+      $content.appendChild(el('div', { class: 'card' }, [emptyBox('Модули игр и челленджей выключены в этом чате.')]));
+      return;
+    }
+    renderGamesSubTab(gen);
+  }
+}
+
+async function renderGamesSubTab(gen) {
+  const box = el('div', { class: 'card muted', text: 'Загружаем игры...' });
+  $content.appendChild(box);
+  try {
+    const data = await apiJson(`/api/v1/chats/${state.chatId}/games`);
+    if (gen !== state.viewGen || !box.isConnected) return;
+    box.remove();
+
+    $content.appendChild(
+      el('div', { class: 'card' }, [
+        el('div', { class: 'hud-tile-head', style: 'margin-bottom:10px' }, [
+          el('img', { class: 'hud-badge', src: '/assets/badge-daily.webp', alt: 'Игры дня' }),
+          el('div', { class: 'card-title', style: 'margin:0', text: 'Игры дня' }),
+        ]),
+        el('div', { style: 'display:flex;flex-direction:column;gap:8px' }, [
+          el('button', {
+            class: `btn${data.daily_registered ? ' secondary' : ''}`,
+            type: 'button',
+            text: data.daily_registered ? '✅ Вы участвуете (выйти)' : '🙋 Участвовать в играх дня',
+            onClick: async () => {
+              haptic('impact', 'light');
+              try {
+                const res = await apiJson(`/api/v1/chats/${state.chatId}/games/reg`, { method: 'POST' });
+                showToast(res.daily_registered ? 'Вы добавлены в список!' : 'Вы вышли из списка.');
+                renderPlayHubTab();
+              } catch (e) {
+                showToast(e.message);
+              }
+            },
+          }),
+          el('div', { style: 'display:grid;grid-template-columns:1fr 1fr;gap:8px' }, [
+            el('button', {
+              class: 'btn secondary',
+              type: 'button',
+              text: '👑 Человек дня',
+              onClick: () => {
+                openPreviewSheet(
+                  'Запустить «Человек дня» в чат?',
+                  'Бот проведет розыгрыш и опубликует победителя в групповом чате.',
+                  async () => {
+                    try {
+                      const res = await apiJson(`/api/v1/chats/${state.chatId}/publish`, {
+                        method: 'POST',
+                        body: { action: 'human' },
+                      });
+                      showToast(res.message);
+                    } catch (e) {
+                      showToast(e.message);
+                    }
+                  }
+                );
+              },
+            }),
+            el('button', {
+              class: 'btn secondary',
+              type: 'button',
+              text: '🌈 Пидор дня',
+              onClick: () => {
+                openPreviewSheet(
+                  'Запустить «Пидор дня» в чат?',
+                  'Бот проведет розыгрыш и опубликует победителя в групповом чате.',
+                  async () => {
+                    try {
+                      const res = await apiJson(`/api/v1/chats/${state.chatId}/publish`, {
+                        method: 'POST',
+                        body: { action: 'pidor' },
+                      });
+                      showToast(res.message);
+                    } catch (e) {
+                      showToast(e.message);
+                    }
+                  }
+                );
+              },
+            }),
+          ]),
+        ]),
+      ])
+    );
+
+    const nomatCard = el('div', { class: 'card' }, [
+      el('div', { class: 'hud-tile-head', style: 'margin-bottom:10px' }, [
+        el('img', { class: 'hud-badge', src: '/assets/badge-shield.webp', alt: 'Без мата' }),
+        el('div', { class: 'card-title', style: 'margin:0', text: 'Серия «Без мата»' }),
+      ]),
+      el('button', {
+        class: `btn${data.nomat_active ? ' secondary' : ''}`,
+        type: 'button',
+        disabled: Boolean(data.nomat_active),
+        text: data.nomat_active ? '✅ Ваша серия активна' : '🔥 Начать серию «Без мата»',
+        onClick: async () => {
+          haptic('impact', 'light');
+          try {
+            await apiJson(`/api/v1/chats/${state.chatId}/games/nomat`, { method: 'POST' });
+            showToast('Серия «Без мата» активна!');
+            renderPlayHubTab();
+          } catch (e) {
+            showToast(e.message);
+          }
+        },
+      }),
+    ]);
+    if (data.nomat_top && data.nomat_top.length) {
+      for (const row of data.nomat_top) {
+        nomatCard.appendChild(
+          el('div', { class: 'list-row' }, [
+            el('span', { text: row.name }),
+            el('strong', { text: formatDurationRu(row.secs) }),
+          ])
+        );
+      }
+    }
+    $content.appendChild(nomatCard);
+  } catch (err) {
+    if (gen !== state.viewGen) return;
+    box.textContent = err.message;
+  }
+}
+
+// ============================================================================
+// TAB 4: QUOTES & STICKER PACKS (No archived user messages shown)
+// ============================================================================
+async function renderQuotesTab() {
+  const gen = ++state.viewGen;
+  clear($content);
+  if (!state.modules.quotes) {
+    $content.appendChild(el('div', { class: 'card' }, [emptyBox('Модуль «Цитаты и стикерпаки» выключен в этом чате.')]));
+    return;
+  }
+  const box = el('div', { class: 'card muted', text: 'Загружаем стикерпаки...' });
+  $content.appendChild(box);
+  try {
+    const data = await apiJson(`/api/v1/chats/${state.chatId}/quotes`);
+    if (gen !== state.viewGen || !box.isConnected) return;
+    box.remove();
+
+    const card = el('div', { class: 'card' }, [
+      el('div', { class: 'hud-tile-head', style: 'margin-bottom:10px' }, [
+        el('img', { class: 'hud-badge', src: '/assets/badge-quote.webp', alt: '' }),
+        el('div', {}, [
+          el('div', { class: 'card-title', style: 'margin:0', text: 'Стикерпаки чата' }),
+          el('div', { class: 'muted', text: `Всего стикеров: ${data.total_stickers}` }),
+        ]),
+      ]),
+    ]);
+    if (!data.packs || !data.packs.length) {
+      card.appendChild(emptyBox('У чата пока нет стикерпаков. Ответьте /q на сообщение в чате!'));
+    } else {
+      for (const pack of data.packs) {
+        const safeUrl = typeof pack.url === 'string' && pack.url.startsWith('https://t.me/') ? pack.url : null;
+        card.appendChild(
+          el('div', { class: 'list-row' }, [
+            el('span', { text: `${pack.is_active ? '⭐ ' : ''}${pack.pack_title} (${pack.sticker_count}/120)` }),
+            safeUrl
+              ? el('button', {
+                  class: 'pill',
+                  type: 'button',
+                  text: 'Открыть ↗',
+                  onClick: () => {
+                    haptic('impact', 'light');
+                    if (tg?.openTelegramLink) tg.openTelegramLink(safeUrl);
+                    else window.open(safeUrl, '_blank', 'noopener');
+                  },
+                })
+              : null,
+          ])
+        );
+      }
+    }
+    $content.appendChild(card);
+    $content.appendChild(
+      el('div', { class: 'card muted', text: 'Чтобы сделать цитату, ответьте командой /q на любое сообщение прямо в чате.' })
+    );
+  } catch (err) {
+    if (gen !== state.viewGen) return;
+    box.textContent = err.message;
+  }
+}
+
+// ============================================================================
+// TAB 5: MORE (Personal Privacy + Full Chat Admin Settings)
+// ============================================================================
+function renderMoreTab() {
+  const gen = ++state.viewGen;
+  clear($content);
+  const subItems = [
+    {
+      label: '🔒 Моя приватность',
+      active: state.moreSub === 'privacy' || !state.isAdmin,
+      onClick: () => {
+        haptic('impact', 'light');
+        state.moreSub = 'privacy';
+        renderMoreTab();
+      },
+    },
+  ];
+  if (state.isAdmin) {
+    subItems.push({
+      label: '⚙️ Админка чата',
+      active: state.moreSub === 'admin',
+      onClick: () => {
+        haptic('impact', 'light');
+        state.moreSub = 'admin';
+        renderMoreTab();
+      },
+    });
+  }
+  setSubTabs(subItems);
+  if (state.moreSub === 'admin' && state.isAdmin) {
+    renderAdminSettingsSubTab(gen);
+  } else {
+    renderPrivacySubTab(gen);
+  }
+}
+
+async function renderPrivacySubTab(gen) {
+  const card = el('div', { class: 'card muted', text: 'Загружаем настройки приватности...' });
+  $content.appendChild(card);
+  try {
+    const data = await apiJson(`/api/v1/chats/${state.chatId}/privacy`);
+    if (gen !== state.viewGen || !card.isConnected) return;
+    clear(card);
+    card.className = 'card';
+    card.appendChild(el('div', { class: 'card-title', text: '🔒 Ваши данные в этом чате' }));
+    card.appendChild(
+      el('div', {
+        class: 'muted',
+        style: 'margin-bottom:12px',
+        text: `Архив текстов в чате: ${data.archive_texts ? 'включен' : 'выключен'}. Сохранено ваших текстов: ${data.archived_text_messages}.`,
+      })
+    );
+    card.appendChild(
+      toggleRow('Не использовать мои цитаты в викторине', data.quiz_opted_out, async () => {
+        const res = await apiJson(`/api/v1/chats/${state.chatId}/privacy/quiz-opt-out`, { method: 'POST' });
+        state.optedOut = Boolean(res.quiz_opted_out);
+        showToast(state.optedOut ? 'Ваши цитаты скрыты из викторины.' : 'Ваши цитаты снова участвуют.');
+      })
+    );
+    card.appendChild(
+      el('button', {
+        class: 'btn secondary',
+        type: 'button',
+        style: 'margin-top:12px;color:var(--bad)',
+        text: '🗑 Удалить все мои тексты из архива (/forget_me)',
+        onClick: () => {
+          const doForget = async () => {
+            try {
+              const res = await apiJson(`/api/v1/chats/${state.chatId}/privacy/forget-me`, { method: 'POST' });
+              haptic('notify', 'success');
+              showToast(`Обезличено сообщений: ${res.redacted}`);
+              renderMoreTab();
+            } catch (e) {
+              showToast(e.message);
+            }
+          };
+          if (tg?.showConfirm) {
+            tg.showConfirm('Удалить все ваши сохраненные тексты в этом чате?', (ok) => {
+              if (ok) doForget();
+            });
+          } else if (window.confirm('Удалить все ваши сохраненные тексты в этом чате?')) {
+            doForget();
+          }
+        },
+      })
+    );
+  } catch (err) {
+    if (gen !== state.viewGen) return;
+    card.textContent = err.message;
+  }
+}
+
+async function renderAdminSettingsSubTab(gen) {
+  const card = el('div', { class: 'card muted', text: 'Загружаем настройки чата...' });
+  $content.appendChild(card);
+  try {
+    const s = await apiJson(`/api/v1/chats/${state.chatId}/admin/settings`);
+    if (gen !== state.viewGen || !card.isConnected) return;
+    card.remove();
+
+    const savePatch = async (patch, moduleKey = null) => {
+      await apiJson(`/api/v1/chats/${state.chatId}/admin/settings`, {
+        method: 'PATCH',
+        body: patch,
+      });
+      if (moduleKey && patch[`module_${moduleKey}`] !== undefined) {
+        state.modules[moduleKey] = Boolean(patch[`module_${moduleKey}`]);
+      }
+      haptic('notify', 'success');
+      showToast('Сохранено');
+    };
+
+    const modsCard = el('div', { class: 'card' }, [
+      el('div', { class: 'card-title', text: '🧩 Модули чата' }),
+      toggleRow('Статистика', s.module_stats, (v) => savePatch({ module_stats: v }, 'stats')),
+      toggleRow('Репутация и теги', s.module_reputation, (v) => savePatch({ module_reputation: v }, 'reputation')),
+      toggleRow('Цитаты и стикерпаки', s.module_quotes, (v) => savePatch({ module_quotes: v }, 'quotes')),
+      toggleRow('Игры дня', s.module_daily, (v) => savePatch({ module_daily: v }, 'daily')),
+      toggleRow('Челленджи (Токсик, Без мата, Табу)', s.module_challenges, (v) => savePatch({ module_challenges: v }, 'challenges')),
+      toggleRow('Анекдоты и мемы', s.module_fun, (v) => savePatch({ module_fun: v }, 'fun')),
+      toggleRow('Викторина «Угадай цитату»', s.module_miniapp, (v) => savePatch({ module_miniapp: v }, 'miniapp')),
+    ]);
+    $content.appendChild(modsCard);
+
+    const behavCard = el('div', { class: 'card' }, [
+      el('div', { class: 'card-title', text: '🧹 Очистка, дайджесты и приватность' }),
+      toggleRow('Архив текстов сообщений', s.archive_texts, (v) => savePatch({ archive_texts: v })),
+      toggleRow('Удалять команды-триггеры (+20с)', s.delete_trigger_commands, (v) => savePatch({ delete_trigger_commands: v })),
+      toggleRow('Итоги дня в 21:55', s.daily_summary_enabled, (v) => savePatch({ daily_summary_enabled: v })),
+      toggleRow('Недельный дайджест (вс 20:00)', s.weekly_digest_enabled, (v) => savePatch({ weekly_digest_enabled: v })),
+      toggleRow('Уведомления репутации', s.rating_enabled, (v) => savePatch({ rating_enabled: v })),
+      toggleRow('Хардкор «Без мата»', s.nofuck_hardcore, (v) => savePatch({ nofuck_hardcore: v })),
+      toggleRow('Фильтр мата в викторине', s.quiz_profanity_filter, (v) => savePatch({ quiz_profanity_filter: v })),
+      toggleRow('Уведомления о релизах', s.release_notifications, (v) => savePatch({ release_notifications: v })),
+    ]);
+    $content.appendChild(behavCard);
+  } catch (err) {
+    if (gen !== state.viewGen || !card.isConnected) return;
+    card.textContent = err.message;
+  }
+}
+
+function toggleRow(label, checked, onChange) {
+  const input = el('input', {
+    class: 'toggle-switch',
+    type: 'checkbox',
+    checked: Boolean(checked),
+    onChange: async (e) => {
+      const next = e.target.checked;
+      input.disabled = true;
+      haptic('impact', 'light');
+      try {
+        await onChange(next);
+      } catch (err) {
+        input.checked = !next;
+        showToast(err?.message || 'Не удалось сохранить.');
+      } finally {
+        input.disabled = false;
+      }
+    },
+  });
+  return el('label', { class: 'toggle-row' }, [el('span', { text: label }), input]);
+}
+
+function emptyBox(text) {
+  return el('div', { class: 'empty-box' }, [
+    el('img', { src: '/assets/empty-state.webp', alt: '' }),
+    el('div', { class: 'muted', text }),
+  ]);
+}
+
+document.querySelectorAll('.nav-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    if (btn.dataset.tab === state.activeTab) return;
+    haptic('impact', 'light');
+    state.activeTab = btn.dataset.tab;
+    syncTabs();
+    renderActiveTab();
+  });
 });
 
 $btnSettings.addEventListener('click', () => {
   haptic('impact', 'light');
-  state.activeTab = 'quiz';
-  state.quizView = state.quizView === 'settings' ? 'play' : 'settings';
+  state.activeTab = 'more';
+  state.moreSub = state.isAdmin ? 'admin' : 'privacy';
   syncTabs();
-  renderQuizTab();
+  renderActiveTab();
 });
 
 bootstrap();

@@ -474,6 +474,10 @@ async fn async_main(healthcheck: bool) -> Result<()> {
         pending_pack_creations,
         #[cfg(feature = "quotes")]
         pending_pack_imports,
+        share_snapshots: SyncCache::builder()
+            .max_capacity(4_096)
+            .time_to_live(slovobot_pro::bot::telegram::SHARE_SNAPSHOT_TTL)
+            .build(),
     };
     let bot_for_shutdown = bot.clone();
     let state_for_shutdown = state.clone();

@@ -1710,6 +1710,7 @@ fn test_bot_state(db: &Database) -> (AppBot, AppState) {
         pack_locks: Default::default(),
         pending_pack_creations: Cache::new(10),
         pending_pack_imports: Cache::new(10),
+        share_snapshots: Cache::new(10),
     };
     (bot, state)
 }

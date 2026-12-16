@@ -1,11 +1,12 @@
 pub mod auth;
+pub mod hub;
 pub mod middleware;
 pub mod quiz;
 pub mod stats;
 
 use std::sync::Arc;
 
-use axum::extract::{DefaultBodyLimit, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse};
 use axum::routing::{get, post};
@@ -26,6 +27,14 @@ const BODY_LIMIT_BYTES: usize = 64 * 1024;
 const INDEX_HTML: &str = include_str!("../../webapp/index.html");
 const STYLE_CSS: &str = include_str!("../../webapp/style.css");
 const APP_JS: &str = include_str!("../../webapp/app.js");
+
+const ASSET_MASCOT_HERO: &[u8] = include_bytes!("../../webapp/assets/mascot-hero.webp");
+const ASSET_BADGE_DAILY: &[u8] = include_bytes!("../../webapp/assets/badge-daily.webp");
+const ASSET_BADGE_CROWN: &[u8] = include_bytes!("../../webapp/assets/badge-crown.webp");
+const ASSET_BADGE_SHIELD: &[u8] = include_bytes!("../../webapp/assets/badge-shield.webp");
+const ASSET_BADGE_QUOTE: &[u8] = include_bytes!("../../webapp/assets/badge-quote.webp");
+const ASSET_BADGE_QUIZ: &[u8] = include_bytes!("../../webapp/assets/badge-quiz.webp");
+const ASSET_EMPTY_STATE: &[u8] = include_bytes!("../../webapp/assets/empty-state.webp");
 
 #[derive(Debug, Deserialize)]
 pub struct BootstrapQuery {
@@ -82,8 +91,10 @@ pub fn build_router_with_webhook(
         .route("/", get(index_handler))
         .route("/style.css", get(style_handler))
         .route("/app.js", get(app_js_handler))
+        .route("/assets/{name}", get(asset_handler))
         .route("/healthz", get(healthz_handler))
         .route("/api/v1/bootstrap", get(bootstrap_handler))
+        .merge(hub::hub_routes())
         .merge(quiz::quiz_routes())
         .merge(stats::stats_routes())
         .layer(DefaultBodyLimit::max(BODY_LIMIT_BYTES))
@@ -155,6 +166,31 @@ async fn app_js_handler() -> impl IntoResponse {
     )
 }
 
+async fn asset_handler(Path(name): Path<String>) -> impl IntoResponse {
+    let bytes: Option<&'static [u8]> = match name.as_str() {
+        "mascot-hero.webp" => Some(ASSET_MASCOT_HERO),
+        "badge-daily.webp" => Some(ASSET_BADGE_DAILY),
+        "badge-crown.webp" => Some(ASSET_BADGE_CROWN),
+        "badge-shield.webp" => Some(ASSET_BADGE_SHIELD),
+        "badge-quote.webp" => Some(ASSET_BADGE_QUOTE),
+        "badge-quiz.webp" => Some(ASSET_BADGE_QUIZ),
+        "empty-state.webp" => Some(ASSET_EMPTY_STATE),
+        _ => None,
+    };
+    match bytes {
+        Some(data) => (
+            StatusCode::OK,
+            [
+                (axum::http::header::CONTENT_TYPE, "image/webp"),
+                (axum::http::header::CACHE_CONTROL, "public, max-age=3600"),
+            ],
+            data,
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 async fn healthz_handler() -> impl IntoResponse {
     (StatusCode::OK, Json(json!({ "status": "ok" })))
 }
@@ -181,7 +217,7 @@ async fn bootstrap_handler(
         .or_else(|| user.start_param.clone());
 
     let Some(startapp) = raw_startapp else {
-        // Opened from DM or bot profile: return chats where user has activity & miniapp is ON.
+        // Opened from DM or bot profile: return active group chats for this user.
         let rows: Vec<UserChatSummary> = sqlx::query_as(
             r#"
             SELECT c.chat_id, c.title
@@ -189,7 +225,6 @@ async fn bootstrap_handler(
             JOIN chats c ON c.chat_id = u.chat_id
             WHERE u.user_id = $1
               AND c.chat_type IN ('group', 'supergroup')
-              AND c.module_miniapp = TRUE
               AND c.bot_status NOT IN ('left', 'kicked')
             ORDER BY u.msg_count DESC
             LIMIT 15
@@ -268,6 +303,13 @@ async fn bootstrap_handler(
     .await
     .unwrap_or(false);
 
+    let modules = rt
+        .state
+        .chat_settings()
+        .chat_modules(chat_id)
+        .await
+        .unwrap_or_else(|_| crate::bot::modules::ChatModules::all_compiled());
+
     Ok(Json(json!({
         "user": user.user,
         "chat_id": chat_id,
@@ -277,6 +319,15 @@ async fn bootstrap_handler(
         "archive_texts": archive_texts,
         "quiz_profanity_filter": quiz_profanity_filter,
         "quiz_opted_out": opted_out,
+        "modules": {
+            "stats": modules.stats,
+            "reputation": modules.reputation,
+            "quotes": modules.quotes,
+            "daily": modules.daily,
+            "challenges": modules.challenges,
+            "fun": modules.fun,
+            "miniapp": modules.miniapp,
+        },
     })))
 }
 

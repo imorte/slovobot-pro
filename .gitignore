@@ -15,4 +15,5 @@ output/
 !site/*.png
 !site/assets/img/*.webp
 !site/assets/img/*.png
+!webapp/assets/*.webp
 .DS_Store

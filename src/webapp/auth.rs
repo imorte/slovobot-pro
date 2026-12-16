@@ -191,6 +191,10 @@ pub enum LaunchTab {
     Hub,
     Quiz,
     Stats,
+    Play,
+    Quotes,
+    More,
+    Admin,
 }
 
 impl LaunchTab {
@@ -199,6 +203,10 @@ impl LaunchTab {
             Self::Hub => 'h',
             Self::Quiz => 'q',
             Self::Stats => 's',
+            Self::Play => 'p',
+            Self::Quotes => 'c',
+            Self::More => 'm',
+            Self::Admin => 'a',
         }
     }
 
@@ -207,6 +215,10 @@ impl LaunchTab {
             "h" => Some(Self::Hub),
             "q" => Some(Self::Quiz),
             "s" => Some(Self::Stats),
+            "p" => Some(Self::Play),
+            "c" => Some(Self::Quotes),
+            "m" => Some(Self::More),
+            "a" => Some(Self::Admin),
             _ => None,
         }
     }

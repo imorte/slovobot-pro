@@ -2,7 +2,7 @@
 <html lang="ru">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
   <title>Словобот App</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <link rel="stylesheet" href="/style.css">
@@ -19,13 +19,44 @@
       </div>
     </header>
 
-    <nav id="main-tabs" class="tabs hidden" role="tablist">
-      <button id="tab-quiz" class="tab-btn active" type="button" data-tab="quiz">🎮 Угадай цитату</button>
-      <button id="tab-stats" class="tab-btn" type="button" data-tab="stats">📊 Статистика</button>
-    </nav>
-
+    <div id="sub-tabs" class="pills hidden"></div>
     <main id="content" class="content"></main>
+
+    <div id="preview-sheet" class="sheet-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="sheet-card">
+        <div id="sheet-title" class="card-title">Публикация в чат</div>
+        <div id="sheet-body" class="muted" style="margin-bottom:14px"></div>
+        <div class="sheet-actions">
+          <button id="sheet-confirm" class="btn" type="button">Опубликовать в чат</button>
+          <button id="sheet-cancel" class="btn secondary" type="button">Отмена</button>
+        </div>
+      </div>
+    </div>
+
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <nav id="main-tabs" class="bottom-nav hidden" role="tablist" aria-label="Навигация">
+      <button id="tab-home" class="nav-btn active" type="button" role="tab" aria-selected="true" data-tab="home">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>
+        <span>Главная</span>
+      </button>
+      <button id="tab-stats" class="nav-btn" type="button" role="tab" aria-selected="false" data-tab="stats">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19V11h3v8H5zm5.5 0V5h3v14h-3zM16 19v-6h3v6h-3z"/></svg>
+        <span>Стата</span>
+      </button>
+      <button id="tab-play" class="nav-btn" type="button" role="tab" aria-selected="false" data-tab="play">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 6h10a4 4 0 0 1 4 4v4a4 4 0 0 1-4 4h-1.6l-1.8-2h-3.2l-1.8 2H7a4 4 0 0 1-4-4v-4a4 4 0 0 1 4-4zm1 4v2H6v2h2v2h2v-2h2v-2h-2v-2H8zm7.5 1a1.25 1.25 0 1 0 0 2.5 1.25 1.25 0 0 0 0-2.5zm2.5 2a1.25 1.25 0 1 0 0 2.5 1.25 1.25 0 0 0 0-2.5z"/></svg>
+        <span>Игры</span>
+      </button>
+      <button id="tab-quotes" class="nav-btn" type="button" role="tab" aria-selected="false" data-tab="quotes">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-5 4V5zm5 4H7v3h2v-3zm6 0h-2v3h2v-3z"/></svg>
+        <span>Цитаты</span>
+      </button>
+      <button id="tab-more" class="nav-btn" type="button" role="tab" aria-selected="false" data-tab="more">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16v2H4V6zm0 5h16v2H4v-2zm0 5h16v2H4v-2z"/></svg>
+        <span>Еще</span>
+      </button>
+    </nav>
   </div>
   <script type="module" src="/app.js"></script>
 </body>

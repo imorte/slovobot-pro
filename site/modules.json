@@ -216,10 +216,6 @@
       "anchor": "#miniapp",
       "commands": [
         {
-          "name": "app",
-          "admin_only": false
-        },
-        {
           "name": "quiz_off",
           "admin_only": false
         }
@@ -273,6 +269,10 @@
         },
         {
           "name": "cleanup",
+          "admin_only": false
+        },
+        {
+          "name": "app",
           "admin_only": false
         }
       ]

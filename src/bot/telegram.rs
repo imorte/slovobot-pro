@@ -4,8 +4,8 @@ use chrono::{Duration, Utc};
 use sqlx::PgPool;
 use teloxide::net::Download;
 use teloxide::payloads::{
-    SendChatActionSetters, SendDocumentSetters, SendMessageSetters, SendPhotoSetters,
-    SendStickerSetters,
+    AnswerCallbackQuerySetters, SendChatActionSetters, SendDocumentSetters, SendMessageSetters,
+    SendPhotoSetters, SendStickerSetters,
 };
 use teloxide::prelude::*;
 #[cfg(any(test, feature = "reputation"))]
@@ -1134,6 +1134,265 @@ async fn delete_due_event_notices_inner(
         }
     }
     Ok(armed_triggers)
+}
+
+/// Timeout for a Bot API 10.2 ephemeral `sendMessage` request.
+const EPHEMERAL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// TTL for a shareable ephemeral snapshot ("📢 Показать в чат"): 15 minutes.
+pub const SHARE_SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+#[derive(Debug, Clone)]
+pub struct ShareSnapshot {
+    pub chat_id: i64,
+    pub user_id: u64,
+    pub author_label: String,
+    pub html: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct TgEphemeralResponse {
+    result: Option<TgEphemeralMessage>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct TgEphemeralMessage {
+    message_id: i32,
+    #[serde(default)]
+    is_ephemeral: bool,
+}
+
+fn new_share_id() -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::Hasher;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut hasher = DefaultHasher::new();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or_default();
+    hasher.write_u64(nanos);
+    hasher.write_u64(SEQ.fetch_add(1, Ordering::Relaxed));
+    hasher.write_u64(u64::from(std::process::id()));
+    format!("{:08x}", (hasher.finish() & 0xffff_ffff) as u32)
+}
+
+/// Saves a snapshot for the "📢 Показать в чат" button (15m TTL) and returns its 8-hex id.
+pub fn create_shareable_snapshot(
+    state: &AppState,
+    chat_id: ChatId,
+    user_id: u64,
+    author_label: &str,
+    html: &str,
+) -> String {
+    let snapshot = ShareSnapshot {
+        chat_id: chat_id.0,
+        user_id,
+        author_label: author_label.to_owned(),
+        html: html.to_owned(),
+    };
+    loop {
+        let id = new_share_id();
+        if !state.share_snapshots.contains_key(&id) {
+            state.share_snapshots.insert(id.clone(), snapshot);
+            return id;
+        }
+    }
+}
+
+pub fn share_to_chat_button(share_id: &str) -> teloxide::types::InlineKeyboardButton {
+    teloxide::types::InlineKeyboardButton::callback("📢 Показать в чат", format!("sh:{share_id}"))
+}
+
+/// Handles `sh:<8-hex-id>` callbacks: publishes the saved snapshot to the group chat once
+/// with an author caption, automatically subject to the 7-minute auto-cleanup rule.
+pub async fn handle_share_callback(
+    bot: &AppBot,
+    state: &AppState,
+    q: &CallbackQuery,
+) -> AppResult<()> {
+    let data = q.data.as_deref().unwrap_or("");
+    let Some(share_id) = data.strip_prefix("sh:") else {
+        return Ok(());
+    };
+    let share_id = share_id.to_owned();
+    let Some(msg) = q.regular_message() else {
+        let _ = bot.answer_callback_query(q.id.clone()).await;
+        return Ok(());
+    };
+    let Some(snapshot) = state.share_snapshots.get(&share_id) else {
+        let _ = bot
+            .answer_callback_query(q.id.clone())
+            .text("Снимок устарел: живет 15 минут. Вызовите команду еще раз.")
+            .show_alert(true)
+            .await;
+        return Ok(());
+    };
+    if snapshot.chat_id != msg.chat.id.0 || snapshot.user_id != q.from.id.0 {
+        let _ = bot
+            .answer_callback_query(q.id.clone())
+            .text("Этот снимок принадлежит другому пользователю.")
+            .show_alert(true)
+            .await;
+        return Ok(());
+    }
+    if state.share_snapshots.remove(&share_id).is_none() {
+        let _ = bot
+            .answer_callback_query(q.id.clone())
+            .text("Снимок уже был опубликован.")
+            .show_alert(true)
+            .await;
+        return Ok(());
+    }
+
+    let author = escape_html(&snapshot.author_label);
+    let captioned = format!("{}\n\n<i>По запросу {author}</i>", snapshot.html);
+    send_content_html_keep_parent(bot, state, msg.chat.id, msg.thread_id, None, &captioned).await?;
+    let _ = bot
+        .answer_callback_query(q.id.clone())
+        .text("📢 Опубликовано в чат.")
+        .await;
+    Ok(())
+}
+
+async fn send_plain_html_with_optional_markup(
+    bot: &AppBot,
+    metrics: &Metrics,
+    chat_id: ChatId,
+    thread_id: Option<ThreadId>,
+    html: &str,
+    markup: Option<teloxide::types::InlineKeyboardMarkup>,
+) -> AppResult<Message> {
+    let no_preview = LinkPreviewOptions {
+        is_disabled: true,
+        url: None,
+        prefer_small_media: false,
+        prefer_large_media: false,
+        show_above_text: false,
+    };
+    let build = |tid: Option<ThreadId>, kb: Option<teloxide::types::InlineKeyboardMarkup>| {
+        let mut req = bot
+            .send_message(chat_id, html)
+            .parse_mode(ParseMode::Html)
+            .link_preview_options(no_preview.clone());
+        if let Some(t) = tid {
+            req = req.message_thread_id(t);
+        }
+        if let Some(m) = kb {
+            req = req.reply_markup(m);
+        }
+        req
+    };
+    match build(thread_id, markup.clone()).await {
+        Ok(m) => Ok(m),
+        Err(err) if thread_id.is_some() && is_thread_not_found(&err) => {
+            metrics.record_telegram_error(&err);
+            Ok(build(None, markup).await?)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Sends a Bot API 10.2 ephemeral HTML message visible only to `receiver_user_id` in groups.
+/// In private chats sends a regular message; if the Telegram API or client rejects ephemeral
+/// parameters, transparently falls back to a standard group message with 7-minute auto-cleanup.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_user_only_html(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: ChatId,
+    thread_id: Option<ThreadId>,
+    receiver_user_id: u64,
+    html: &str,
+    markup: Option<teloxide::types::InlineKeyboardMarkup>,
+) -> AppResult<Option<MessageId>> {
+    if chat_id.0 >= 0 {
+        let sent = send_plain_html_with_optional_markup(
+            bot,
+            &state.metrics,
+            chat_id,
+            thread_id,
+            html,
+            markup,
+        )
+        .await?;
+        return Ok(Some(sent.id));
+    }
+
+    let api_base = state
+        .cfg
+        .telegram
+        .api_url
+        .as_deref()
+        .unwrap_or("https://api.telegram.org");
+    let url = format!(
+        "{}/bot{}/sendMessage",
+        api_base.trim_end_matches('/'),
+        state.cfg.telegram.token
+    );
+    let mut payload = serde_json::json!({
+        "chat_id": chat_id.0,
+        "text": html,
+        "parse_mode": "HTML",
+        "link_preview_options": { "is_disabled": true },
+        "ephemeral_message_parameters": {
+            "receiver_user_id": receiver_user_id,
+        },
+    });
+    if let Some(tid) = thread_id {
+        payload["message_thread_id"] = serde_json::json!(tid.0.0);
+    }
+    if let Some(kb) = &markup {
+        payload["reply_markup"] = serde_json::json!(kb);
+    }
+
+    #[cfg(any(feature = "renderer", feature = "fun"))]
+    let client = &state.http;
+    #[cfg(not(any(feature = "renderer", feature = "fun")))]
+    let fallback_client = reqwest::Client::new();
+    #[cfg(not(any(feature = "renderer", feature = "fun")))]
+    let client = &fallback_client;
+
+    let attempt = client
+        .post(&url)
+        .timeout(EPHEMERAL_REQUEST_TIMEOUT)
+        .json(&payload)
+        .send()
+        .await;
+
+    match attempt {
+        Ok(resp) if resp.status().is_success() => {
+            if let Ok(body) = resp.json::<TgEphemeralResponse>().await
+                && let Some(msg) = body.result
+            {
+                let id = MessageId(msg.message_id);
+                if !msg.is_ephemeral {
+                    let _ =
+                        schedule_content_message_cleanup(bot, state, chat_id, id, None, Some(id))
+                            .await;
+                }
+                return Ok(Some(id));
+            }
+            return Ok(None);
+        }
+        Ok(resp) if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+            warn!(
+                chat_id = chat_id.0,
+                "rate-limited sending ephemeral message"
+            );
+            return Ok(None);
+        }
+        _ => {}
+    }
+
+    let sent =
+        send_plain_html_with_optional_markup(bot, &state.metrics, chat_id, thread_id, html, markup)
+            .await?;
+    let _ =
+        schedule_content_message_cleanup(bot, state, chat_id, sent.id, None, Some(sent.id)).await;
+    Ok(Some(sent.id))
 }
 
 /// Best-effort chat action feedback (e.g., `Typing`, `ChooseSticker`) for slow/backgrounded commands.

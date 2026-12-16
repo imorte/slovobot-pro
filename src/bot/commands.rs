@@ -130,9 +130,10 @@ impl BotCommand {
             Self::Anek | Self::AiAnek | Self::Gif | Self::Sticker | Self::GifOff => {
                 FeatureModule::Fun
             }
-            Self::App | Self::QuizOff => FeatureModule::MiniApp,
+            Self::QuizOff => FeatureModule::MiniApp,
             Self::Start
             | Self::Help
+            | Self::App
             | Self::Settings
             | Self::Privacy
             | Self::ForgetMe

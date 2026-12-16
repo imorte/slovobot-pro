@@ -88,7 +88,7 @@ pub async fn handle_callback_query(
         // manage their own TTL via refresh_interactive_panel_cleanup.
         if !matches!(
             prefix,
-            "cfg" | "cfg_th" | "fm" | "h1" | "hrun" | "qpack" | "qset"
+            "cfg" | "cfg_th" | "fm" | "h1" | "hrun" | "qpack" | "qset" | "sh"
         ) && let Some(msg) = q.regular_message()
             && crate::bot::telegram::is_group_chat(&msg.chat)
         {
@@ -107,6 +107,7 @@ pub async fn handle_callback_query(
                 }
                 "h1" => modules::handle_help_callback(&bot, &state, &q).await,
                 "hrun" => commands::handle_help_launcher_callback(&bot, &state, &q).await,
+                "sh" => crate::bot::telegram::handle_share_callback(&bot, &state, &q).await,
                 #[cfg(feature = "fun")]
                 "md" => commands::handle_media_callback(&bot, &state, &q).await,
                 #[cfg(feature = "challenges")]
