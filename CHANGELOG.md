@@ -2,7 +2,7 @@
 
 Изменения разложены по версиям. Формат опирается на [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), номера версий следуют [SemVer](https://semver.org/spec/v2.0.0.html).
 
-## [1.8.0] - 2026-12-17
+## [1.8.1] - 2026-12-17
 
 ### Для пользователей
 
@@ -16,7 +16,7 @@
 ### Технические изменения
 
 - Миграция `0023` (`migrations/0023_cleanup_and_daily_summary.sql`): добавлены поля `trigger_message_id`, `group_root_id`, `trigger_delay_secs`, `cancelled` в `bot_event_notice_deletions` и `daily_summary_enabled`, `daily_summary_last_sent_date` в `chats`.
-- Универсальная DB-очередь автоудаления (`CONTENT_AUTO_CLEANUP_SECS = 420`, `TRIGGER_CLEANUP_DELAY_SECS = 20`) в `src/bot/telegram.rs` и всех обработчиках (`outbound.rs`, `schedulers.rs`, `releases.rs`, `daily_games.rs`, `tag_votes.rs`, `taboo.rs`, `packs.rs`, `actions.rs`, `render.rs`) с отменой через рекурсивный CTE и tombstone `cancelled` по реакциям (включая `actor_chat` анонимных админов), ответам и кнопкам контента.
+- Универсальная DB-очередь автоудаления (`CONTENT_AUTO_CLEANUP_SECS = 420`, `TRIGGER_CLEANUP_DELAY_SECS = 20`) в `src/bot/telegram.rs` (включая `EventNotice::Toxic` и `EventNotice::NoFuck`) и всех обработчиках (`outbound.rs`, `schedulers.rs`, `releases.rs`, `daily_games.rs`, `tag_votes.rs`, `taboo.rs`, `packs.rs`, `actions.rs`, `render.rs`) с отменой через рекурсивный CTE и tombstone `cancelled` по реакциям (включая `actor_chat` анонимных админов), ответам и кнопкам контента.
 - Добавлены `run_daily_summary_tick` и `build_daily_summary_html` (`src/bot/schedulers.rs`, локальный расчет по PostgreSQL без внешних LLM) с переключателем в `src/bot/dm_settings.rs`.
 - Реализованы `send_user_only_html` (`ephemeral_message_parameters` Bot API 10.2 с безопасным фолбэком) и `ShareSnapshot` (`sh:<id>`, одноразовый TTL 15 мин) в `src/bot/telegram.rs`, обновлены `setMyCommands` (20/27, с LLM 21/28) и `render_help_page` (`hrun:*`) в `src/bot/modules.rs`.
 - Расширен API Mini App (`src/webapp/hub.rs`, `mod.rs`, `auth.rs`: `/today`, `/reputation`, `/games`, `/games/reg`, `/games/nomat`, `/publish` с общим `CommandCooldowns`, `/quotes`, `/privacy`, `/privacy/quiz-opt-out`, `/privacy/forget-me` с очисткой `quote_sticker_contexts`, `/admin/settings` GET/PATCH) и переписан фронтенд `webapp/` (SafeArea, превью перед публикацией, новые WebP-ассеты маскота).
