@@ -24,7 +24,7 @@ use teloxide::types::{
 };
 use tracing::warn;
 
-use crate::bot::telegram::{is_chat_admin, send_html};
+use crate::bot::telegram::{is_chat_admin, send_content_html};
 use crate::bot::{AppBot, AppState};
 use crate::error::{AppError, AppResult};
 use crate::features::text::escape_html;
@@ -377,9 +377,9 @@ async fn open_tag_vote(
     .fetch_optional(state.db.pool())
     .await?;
     if existing.is_some() {
-        send_html(
+        send_content_html(
             bot,
-            &state.metrics,
+            state,
             msg.chat.id,
             msg.thread_id,
             Some(msg.id),
@@ -416,9 +416,9 @@ async fn open_tag_vote(
     .fetch_optional(state.db.pool())
     .await?;
     let Some((vote_id,)) = inserted else {
-        send_html(
+        send_content_html(
             bot,
-            &state.metrics,
+            state,
             msg.chat.id,
             msg.thread_id,
             Some(msg.id),
@@ -470,9 +470,9 @@ pub async fn handle_tag_command(
     args: &str,
 ) -> AppResult<()> {
     if msg.chat.is_private() {
-        send_html(
+        send_content_html(
             bot,
-            &state.metrics,
+            state,
             msg.chat.id,
             msg.thread_id,
             Some(msg.id),
@@ -484,9 +484,9 @@ pub async fn handle_tag_command(
 
     let settings = load_tag_settings(state, msg.chat.id.0).await?;
     if !settings.tag_votes_enabled {
-        send_html(
+        send_content_html(
             bot,
-            &state.metrics,
+            state,
             msg.chat.id,
             msg.thread_id,
             Some(msg.id),
@@ -503,9 +503,9 @@ pub async fn handle_tag_command(
         .reply_to_message()
         .filter(|r| r.forum_topic_created().is_none() && msg.thread_id.map(|t| t.0) != Some(r.id))
     else {
-        send_html(
+        send_content_html(
             bot,
-            &state.metrics,
+            state,
             msg.chat.id,
             msg.thread_id,
             Some(msg.id),
@@ -515,9 +515,9 @@ pub async fn handle_tag_command(
         return Ok(());
     };
     let Some(target) = reply.from.as_ref() else {
-        send_html(
+        send_content_html(
             bot,
-            &state.metrics,
+            state,
             msg.chat.id,
             msg.thread_id,
             Some(msg.id),
@@ -527,9 +527,9 @@ pub async fn handle_tag_command(
         return Ok(());
     };
     if target.is_bot {
-        send_html(
+        send_content_html(
             bot,
-            &state.metrics,
+            state,
             msg.chat.id,
             msg.thread_id,
             Some(msg.id),
@@ -539,9 +539,9 @@ pub async fn handle_tag_command(
         return Ok(());
     }
     if target.id == proposer.id {
-        send_html(
+        send_content_html(
             bot,
-            &state.metrics,
+            state,
             msg.chat.id,
             msg.thread_id,
             Some(msg.id),
@@ -554,9 +554,9 @@ pub async fn handle_tag_command(
     let proposed_tag = match validate_tag_text(args) {
         Ok(t) => t,
         Err(reason) => {
-            send_html(
+            send_content_html(
                 bot,
-                &state.metrics,
+                state,
                 msg.chat.id,
                 msg.thread_id,
                 Some(msg.id),
@@ -570,9 +570,9 @@ pub async fn handle_tag_command(
     let target_member = match check_bot_and_target(bot, state, msg.chat.id.0, target.id.0).await {
         Ok(m) => m,
         Err(reason) => {
-            send_html(
+            send_content_html(
                 bot,
-                &state.metrics,
+                state,
                 msg.chat.id,
                 msg.thread_id,
                 Some(msg.id),
@@ -584,9 +584,9 @@ pub async fn handle_tag_command(
     };
 
     if target_member.tag.as_deref() == Some(proposed_tag.as_str()) {
-        send_html(
+        send_content_html(
             bot,
-            &state.metrics,
+            state,
             msg.chat.id,
             msg.thread_id,
             Some(msg.id),
@@ -615,9 +615,9 @@ pub async fn handle_tag_command(
 /// `/untag` (in reply to a message): immediate removal for chat admins, or removal vote for members.
 pub async fn handle_untag_command(bot: &AppBot, state: &AppState, msg: &Message) -> AppResult<()> {
     if msg.chat.is_private() {
-        send_html(
+        send_content_html(
             bot,
-            &state.metrics,
+            state,
             msg.chat.id,
             msg.thread_id,
             Some(msg.id),
@@ -633,9 +633,9 @@ pub async fn handle_untag_command(bot: &AppBot, state: &AppState, msg: &Message)
         .reply_to_message()
         .filter(|r| r.forum_topic_created().is_none() && msg.thread_id.map(|t| t.0) != Some(r.id))
     else {
-        send_html(
+        send_content_html(
             bot,
-            &state.metrics,
+            state,
             msg.chat.id,
             msg.thread_id,
             Some(msg.id),
@@ -648,9 +648,9 @@ pub async fn handle_untag_command(bot: &AppBot, state: &AppState, msg: &Message)
         return Ok(());
     };
     if target.is_bot {
-        send_html(
+        send_content_html(
             bot,
-            &state.metrics,
+            state,
             msg.chat.id,
             msg.thread_id,
             Some(msg.id),
@@ -663,9 +663,9 @@ pub async fn handle_untag_command(bot: &AppBot, state: &AppState, msg: &Message)
     let target_member = match check_bot_and_target(bot, state, msg.chat.id.0, target.id.0).await {
         Ok(m) => m,
         Err(reason) => {
-            send_html(
+            send_content_html(
                 bot,
-                &state.metrics,
+                state,
                 msg.chat.id,
                 msg.thread_id,
                 Some(msg.id),
@@ -677,9 +677,9 @@ pub async fn handle_untag_command(bot: &AppBot, state: &AppState, msg: &Message)
     };
 
     if target_member.tag.is_none() {
-        send_html(
+        send_content_html(
             bot,
-            &state.metrics,
+            state,
             msg.chat.id,
             msg.thread_id,
             Some(msg.id),
@@ -696,9 +696,9 @@ pub async fn handle_untag_command(bot: &AppBot, state: &AppState, msg: &Message)
     if caller_can_manage_tags && is_chat_admin(bot, &state.metrics, msg.chat.id, caller.id).await {
         match set_chat_member_tag(bot, state, msg.chat.id.0, target.id.0, "").await {
             Ok(()) => {
-                send_html(
+                send_content_html(
                     bot,
-                    &state.metrics,
+                    state,
                     msg.chat.id,
                     msg.thread_id,
                     Some(msg.id),
@@ -711,9 +711,9 @@ pub async fn handle_untag_command(bot: &AppBot, state: &AppState, msg: &Message)
             }
             Err(err) => {
                 warn!(chat_id = msg.chat.id.0, error = %err, "admin /untag setChatMemberTag failed");
-                send_html(
+                send_content_html(
                     bot,
-                    &state.metrics,
+                    state,
                     msg.chat.id,
                     msg.thread_id,
                     Some(msg.id),
@@ -727,9 +727,9 @@ pub async fn handle_untag_command(bot: &AppBot, state: &AppState, msg: &Message)
 
     // Non-admin: target cannot remove their own tag without a vote, and non-admins open a vote.
     if target.id == caller.id {
-        send_html(
+        send_content_html(
             bot,
-            &state.metrics,
+            state,
             msg.chat.id,
             msg.thread_id,
             Some(msg.id),
@@ -741,9 +741,9 @@ pub async fn handle_untag_command(bot: &AppBot, state: &AppState, msg: &Message)
 
     let settings = load_tag_settings(state, msg.chat.id.0).await?;
     if !settings.tag_votes_enabled {
-        send_html(
+        send_content_html(
             bot,
-            &state.metrics,
+            state,
             msg.chat.id,
             msg.thread_id,
             Some(msg.id),
@@ -1125,7 +1125,7 @@ pub async fn run_tag_votes_expiry_tick(
                 .parse_mode(ParseMode::Html)
                 .await;
         }
-        if let Err(err) = send_html(bot, &state.metrics, chat_id, tid, None, &outcome_html).await {
+        if let Err(err) = send_content_html(bot, state, chat_id, tid, None, &outcome_html).await {
             warn!(chat_id = vote.chat_id, vote_id = vote.id, error = %err, "failed to announce tag vote outcome");
         }
     }

@@ -31,6 +31,10 @@ pub(super) const MAX_TELEGRAM_HTML_UTF16: usize = 3950;
 pub const DEFAULT_EXPANDABLE_HTML_MAX_CHARS: usize = 800;
 pub const DEFAULT_EXPANDABLE_HTML_MAX_LINES: usize = 15;
 pub const INTERACTIVE_PANEL_MIN_CLEANUP_SECS: u64 = 120;
+/// Default auto-cleanup TTL (7 minutes) for content replies to group commands.
+pub const CONTENT_AUTO_CLEANUP_SECS: u64 = 420;
+/// Delay (20 seconds) AFTER a bot reply is deleted before deleting the trigger command.
+pub const TRIGGER_CLEANUP_DELAY_SECS: i32 = 20;
 const EXPANDABLE_BLOCKQUOTE_OPEN: &str = "<blockquote expandable>";
 const EXPANDABLE_BLOCKQUOTE_CLOSE: &str = "</blockquote>";
 const EXPANDABLE_WRAPPER_UTF16: usize =
@@ -246,6 +250,79 @@ pub async fn schedule_message_cleanup(
     upsert_message_cleanup(bot, state, chat_id, message_id, ttl, None, 1).await
 }
 
+pub async fn schedule_linked_message_cleanup(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: ChatId,
+    message_id: MessageId,
+    ttl: std::time::Duration,
+    trigger_message_id: Option<MessageId>,
+    group_root_id: Option<MessageId>,
+) -> AppResult<bool> {
+    if ttl.is_zero() || message_id.0 <= 0 {
+        return Ok(false);
+    }
+    let trigger_id = trigger_message_id.filter(|id| id.0 > 0);
+    let root_id = group_root_id.filter(|id| id.0 > 0).or(trigger_id);
+    let scheduled = sqlx::query(
+        "INSERT INTO bot_event_notice_deletions
+             (chat_id, message_id, next_attempt_at, expires_at, trigger_message_id, group_root_id, trigger_delay_secs)
+         VALUES ($1, $2, NOW() + make_interval(secs => $3), NOW() + INTERVAL '48 hours', $4, $5, $6)
+         ON CONFLICT (chat_id, message_id) DO UPDATE SET
+             next_attempt_at = EXCLUDED.next_attempt_at,
+             expires_at = EXCLUDED.expires_at,
+             trigger_message_id = COALESCE(EXCLUDED.trigger_message_id, bot_event_notice_deletions.trigger_message_id),
+             group_root_id = COALESCE(EXCLUDED.group_root_id, bot_event_notice_deletions.group_root_id),
+             trigger_delay_secs = EXCLUDED.trigger_delay_secs
+         WHERE NOT bot_event_notice_deletions.deleting",
+    )
+    .bind(chat_id.0)
+    .bind(message_id.0)
+    .bind(ttl.as_secs_f64())
+    .bind(trigger_id.map(|m| m.0))
+    .bind(root_id.map(|m| m.0))
+    .bind(TRIGGER_CLEANUP_DELAY_SECS)
+    .execute(state.db.pool())
+    .await?
+    .rows_affected()
+        != 0;
+
+    if scheduled {
+        spawn_message_cleanup(bot, state, chat_id, message_id, ttl);
+    }
+    Ok(scheduled)
+}
+
+/// Schedules a content reply (and its trigger command +20s after deletion) for 7-minute cleanup
+/// in group chats when auto-cleanup is enabled for the chat.
+pub async fn schedule_content_message_cleanup(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: ChatId,
+    message_id: MessageId,
+    trigger_message_id: Option<MessageId>,
+    group_root_id: Option<MessageId>,
+) -> AppResult<bool> {
+    if chat_id.0 >= 0 || message_id.0 <= 0 {
+        return Ok(false);
+    }
+    let seconds = state.chat_settings().auto_cleanup_secs(chat_id.0).await?;
+    if seconds == 0 {
+        return Ok(false);
+    }
+    let ttl = std::time::Duration::from_secs(CONTENT_AUTO_CLEANUP_SECS);
+    schedule_linked_message_cleanup(
+        bot,
+        state,
+        chat_id,
+        message_id,
+        ttl,
+        trigger_message_id,
+        group_root_id.or(trigger_message_id).or(Some(message_id)),
+    )
+    .await
+}
+
 pub async fn schedule_trigger_cleanup(
     bot: &AppBot,
     state: &AppState,
@@ -323,34 +400,122 @@ pub(super) async fn refresh_interactive_panel_cleanup(
     }
 }
 
-#[cfg_attr(not(feature = "quotes"), allow(dead_code))]
-pub(super) async fn cancel_message_cleanup(
+pub(crate) async fn cancel_message_cleanup(
     state: &AppState,
     chat_id: ChatId,
     message_id: MessageId,
 ) -> AppResult<bool> {
-    let cancelled = sqlx::query_scalar(
-        "WITH cancelled AS (
-             DELETE FROM bot_event_notice_deletions
-             WHERE chat_id = $1 AND message_id = $2 AND NOT deleting
-             RETURNING 1
-         )
-         SELECT EXISTS (SELECT 1 FROM cancelled) OR NOT EXISTS (
-             SELECT 1 FROM bot_event_notice_deletions WHERE chat_id = $1 AND message_id = $2
+    if message_id.0 <= 0 {
+        return Ok(false);
+    }
+    // Fast-path prefilter so ordinary replies/reactions on non-queued messages avoid recursive CTE.
+    let maybe_queued: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM bot_event_notice_deletions
+             WHERE chat_id = $1
+               AND (message_id = $2 OR trigger_message_id = $2 OR group_root_id = $2)
          )",
     )
     .bind(chat_id.0)
     .bind(message_id.0)
     .fetch_one(state.db.pool())
     .await?;
-    if cancelled {
-        let paired_trigger = state
+
+    if !maybe_queued {
+        cancel_cleanup_timer(state, chat_id, message_id);
+        if let Some((_, trigger_id)) = state
             .outbound
             .paired_triggers
             .remove(&(chat_id, message_id))
-            .map(|(_, trigger_id)| trigger_id);
+        {
+            let _ = sqlx::query(
+                "DELETE FROM bot_event_notice_deletions WHERE chat_id = $1 AND message_id = $2 AND NOT deleting",
+            )
+            .bind(chat_id.0)
+            .bind(trigger_id.0)
+            .execute(state.db.pool())
+            .await;
+            cancel_cleanup_timer(state, chat_id, trigger_id);
+        }
+        return Ok(true);
+    }
+
+    // Mark in-flight (`deleting = TRUE`) rows as cancelled so they never arm trigger cleanup
+    // after finishing, and delete all non-deleting rows in the same linked group atomically.
+    let cancelled_ids: Vec<i32> = sqlx::query_scalar(
+        "WITH RECURSIVE links AS (
+             SELECT message_id, trigger_message_id, group_root_id
+             FROM bot_event_notice_deletions
+             WHERE chat_id = $1
+               AND (message_id = $2 OR trigger_message_id = $2 OR group_root_id = $2)
+           UNION
+             SELECT d.message_id, d.trigger_message_id, d.group_root_id
+             FROM bot_event_notice_deletions d
+             JOIN links l
+               ON d.group_root_id = l.group_root_id
+               OR d.trigger_message_id = l.trigger_message_id
+               OR d.trigger_message_id = l.message_id
+               OR d.trigger_message_id = l.group_root_id
+               OR d.message_id = l.trigger_message_id
+               OR d.message_id = l.group_root_id
+             WHERE d.chat_id = $1
+         ),
+         marked_inflight AS (
+             UPDATE bot_event_notice_deletions d
+             SET cancelled = TRUE
+             FROM (SELECT DISTINCT message_id FROM links) v
+             WHERE d.chat_id = $1
+               AND d.message_id = v.message_id
+               AND d.deleting
+         )
+         DELETE FROM bot_event_notice_deletions d
+         USING (SELECT DISTINCT message_id FROM links) v
+         WHERE d.chat_id = $1
+           AND d.message_id = v.message_id
+           AND NOT d.deleting
+         RETURNING d.message_id",
+    )
+    .bind(chat_id.0)
+    .bind(message_id.0)
+    .fetch_all(state.db.pool())
+    .await?;
+
+    let cancelled = if !cancelled_ids.is_empty() {
+        true
+    } else {
+        !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (
+                 SELECT 1 FROM bot_event_notice_deletions
+                 WHERE chat_id = $1 AND message_id = $2
+             )",
+        )
+        .bind(chat_id.0)
+        .bind(message_id.0)
+        .fetch_one(state.db.pool())
+        .await?
+    };
+
+    for mid in cancelled_ids {
+        let mid = MessageId(mid);
+        cancel_cleanup_timer(state, chat_id, mid);
+        if let Some((_, trigger_id)) = state.outbound.paired_triggers.remove(&(chat_id, mid)) {
+            let _ = sqlx::query(
+                "DELETE FROM bot_event_notice_deletions WHERE chat_id = $1 AND message_id = $2 AND NOT deleting",
+            )
+            .bind(chat_id.0)
+            .bind(trigger_id.0)
+            .execute(state.db.pool())
+            .await;
+            cancel_cleanup_timer(state, chat_id, trigger_id);
+        }
+    }
+    if cancelled {
         cancel_cleanup_timer(state, chat_id, message_id);
-        if let Some(trigger_id) = paired_trigger {
+        if let Some((_, trigger_id)) = state
+            .outbound
+            .paired_triggers
+            .remove(&(chat_id, message_id))
+        {
             let _ = sqlx::query(
                 "DELETE FROM bot_event_notice_deletions WHERE chat_id = $1 AND message_id = $2 AND NOT deleting",
             )
@@ -474,7 +639,7 @@ pub(super) fn spawn_message_cleanup(
             biased;
             () = timer.cancelled() => {}
             () = tokio::time::sleep(ttl) => {
-                if let Err(err) = delete_due_event_notices(&bot, &state.metrics, state.db.pool(), Some(chat_id), Some(message_id)).await {
+                if let Err(err) = delete_due_event_notices_with_state(&bot, &state, Some(chat_id), Some(message_id)).await {
                     warn!(chat_id = chat_id.0, error_kind = err.kind_str(), "scheduled bot message cleanup failed");
                 }
                 state.outbound.paired_triggers.remove(&key);
@@ -543,15 +708,59 @@ pub(super) async fn send_ephemeral_html_chunks(
     send_ephemeral_html_chunks_inner(bot, state, chat_id, thread_id, reply_to, chunks, true).await
 }
 
-async fn send_ephemeral_html_chunks_inner(
+/// Sends an HTML reply to a group command and schedules it (plus the trigger command +20s after deletion)
+/// for 7-minute auto-cleanup unless a user interacts with it.
+pub async fn send_content_html(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: ChatId,
+    thread_id: Option<ThreadId>,
+    reply_to: Option<MessageId>,
+    html: &str,
+) -> AppResult<Message> {
+    let chunks = split_telegram_html(html, MAX_TELEGRAM_HTML_UTF16);
+    send_content_html_chunks_inner(bot, state, chat_id, thread_id, reply_to, reply_to, &chunks)
+        .await
+}
+
+/// Sends an HTML reply to a non-command group message (e.g. a taboo violation notice) and schedules
+/// only the bot's reply for 7-minute auto-cleanup, never deleting `reply_to`.
+pub async fn send_content_html_keep_parent(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: ChatId,
+    thread_id: Option<ThreadId>,
+    reply_to: Option<MessageId>,
+    html: &str,
+) -> AppResult<Message> {
+    let chunks = split_telegram_html(html, MAX_TELEGRAM_HTML_UTF16);
+    send_content_html_chunks_inner(bot, state, chat_id, thread_id, reply_to, None, &chunks).await
+}
+
+/// Sends HTML chunks for a group message and schedules all chunks
+/// (plus the trigger command +20s after deletion) for 7-minute auto-cleanup unless interacted with.
+pub(super) async fn send_content_html_chunks(
     bot: &AppBot,
     state: &AppState,
     chat_id: ChatId,
     thread_id: Option<ThreadId>,
     reply_to: Option<MessageId>,
     chunks: &[String],
-    cleanup_reply_to_trigger: bool,
-) -> AppResult<()> {
+) -> AppResult<Message> {
+    send_content_html_chunks_inner(bot, state, chat_id, thread_id, reply_to, reply_to, chunks).await
+}
+
+async fn send_content_html_chunks_inner(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: ChatId,
+    thread_id: Option<ThreadId>,
+    reply_to: Option<MessageId>,
+    trigger_message_id: Option<MessageId>,
+    chunks: &[String],
+) -> AppResult<Message> {
+    let mut group_root = trigger_message_id;
+    let mut last_msg = None;
     for (idx, chunk) in chunks.iter().enumerate() {
         let sent = send_html_single(
             bot,
@@ -563,36 +772,86 @@ async fn send_ephemeral_html_chunks_inner(
             true,
         )
         .await?;
-        if let Err(err) = schedule_chat_message_cleanup(bot, state, &sent).await {
-            warn!(
-                chat_id = chat_id.0,
-                error_kind = err.kind_str(),
-                "could not schedule bot message cleanup"
-            );
-        }
-        if cleanup_reply_to_trigger
-            && idx == 0
-            && (sent.chat.is_group() || sent.chat.is_supergroup())
-        {
-            let seconds = state
-                .chat_settings()
-                .auto_cleanup_secs(chat_id.0)
-                .await
-                .unwrap_or(0);
-            if let Err(err) = schedule_trigger_cleanup(
+        if sent.chat.is_group() || sent.chat.is_supergroup() {
+            let root = group_root.get_or_insert(sent.id);
+            if let Err(err) = schedule_content_message_cleanup(
                 bot,
                 state,
                 chat_id,
-                Some(sent.id),
-                reply_to,
-                std::time::Duration::from_secs(seconds),
+                sent.id,
+                trigger_message_id,
+                Some(*root),
             )
             .await
             {
                 warn!(
                     chat_id = chat_id.0,
                     error_kind = err.kind_str(),
-                    "could not schedule trigger command cleanup"
+                    "could not schedule content bot message cleanup"
+                );
+            }
+        }
+        last_msg = Some(sent);
+    }
+    Ok(last_msg.expect("HTML splitting always yields at least 1 chunk"))
+}
+
+async fn send_ephemeral_html_chunks_inner(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: ChatId,
+    thread_id: Option<ThreadId>,
+    reply_to: Option<MessageId>,
+    chunks: &[String],
+    cleanup_reply_to_trigger: bool,
+) -> AppResult<()> {
+    let mut group_root = if cleanup_reply_to_trigger {
+        reply_to
+    } else {
+        None
+    };
+    let trigger_id = if cleanup_reply_to_trigger {
+        reply_to
+    } else {
+        None
+    };
+    let seconds = if chat_id.0 < 0 {
+        state
+            .chat_settings()
+            .auto_cleanup_secs(chat_id.0)
+            .await
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let sent = send_html_single(
+            bot,
+            &state.metrics,
+            chat_id,
+            thread_id,
+            if idx == 0 { reply_to } else { None },
+            chunk,
+            true,
+        )
+        .await?;
+        if seconds > 0 && (sent.chat.is_group() || sent.chat.is_supergroup()) {
+            let root = group_root.get_or_insert(sent.id);
+            if let Err(err) = schedule_linked_message_cleanup(
+                bot,
+                state,
+                chat_id,
+                sent.id,
+                std::time::Duration::from_secs(seconds),
+                trigger_id,
+                Some(*root),
+            )
+            .await
+            {
+                warn!(
+                    chat_id = chat_id.0,
+                    error_kind = err.kind_str(),
+                    "could not schedule linked bot message cleanup"
                 );
             }
         }
@@ -648,14 +907,8 @@ pub async fn send_event_notice(
         sent.id,
     )
     .await?
-        && let Err(err) = delete_due_event_notices(
-            bot,
-            &state.metrics,
-            state.db.pool(),
-            Some(chat_id),
-            Some(previous),
-        )
-        .await
+        && let Err(err) =
+            delete_due_event_notices_with_state(bot, state, Some(chat_id), Some(previous)).await
     {
         warn!(
             chat_id = chat_id.0,
@@ -706,16 +959,70 @@ pub async fn delete_event_notices(
     pool: &PgPool,
     chat: Option<ChatId>,
 ) -> AppResult<()> {
-    delete_due_event_notices(bot, metrics, pool, chat, None).await
+    let _ = delete_due_event_notices_inner(bot, metrics, pool, chat, None).await?;
+    Ok(())
 }
 
-async fn delete_due_event_notices(
+async fn delete_due_event_notices_with_state(
+    bot: &AppBot,
+    state: &AppState,
+    chat: Option<ChatId>,
+    message: Option<MessageId>,
+) -> AppResult<()> {
+    let armed_triggers =
+        delete_due_event_notices_inner(bot, &state.metrics, state.db.pool(), chat, message).await?;
+    for (chat_id, trigger_id, delay_secs) in armed_triggers {
+        let delay = std::time::Duration::from_secs(u64::try_from(delay_secs.max(0)).unwrap_or(0));
+        spawn_message_cleanup(bot, state, chat_id, trigger_id, delay);
+    }
+    Ok(())
+}
+
+async fn arm_trigger_command_cleanup(
+    pool: &PgPool,
+    chat_id: ChatId,
+    trigger_message_id: MessageId,
+    trigger_delay_secs: i32,
+) -> AppResult<bool> {
+    if chat_id.0 >= 0 || trigger_message_id.0 <= 0 {
+        return Ok(false);
+    }
+    let enabled: Option<bool> =
+        sqlx::query_scalar("SELECT delete_trigger_commands FROM chats WHERE chat_id = $1")
+            .bind(chat_id.0)
+            .fetch_optional(pool)
+            .await?;
+    if !enabled.unwrap_or(false) {
+        return Ok(false);
+    }
+    let delay = trigger_delay_secs.max(0);
+    let inserted = sqlx::query(
+        "INSERT INTO bot_event_notice_deletions
+             (chat_id, message_id, next_attempt_at, expires_at, trigger_message_id, group_root_id, trigger_delay_secs, cancelled)
+         VALUES ($1, $2, NOW() + make_interval(secs => $3), NOW() + INTERVAL '48 hours', NULL, NULL, 0, FALSE)
+         ON CONFLICT (chat_id, message_id) DO UPDATE SET
+             next_attempt_at = GREATEST(bot_event_notice_deletions.next_attempt_at, EXCLUDED.next_attempt_at),
+             expires_at = EXCLUDED.expires_at
+         WHERE NOT bot_event_notice_deletions.deleting AND NOT bot_event_notice_deletions.cancelled",
+    )
+    .bind(chat_id.0)
+    .bind(trigger_message_id.0)
+    .bind(f64::from(delay))
+    .execute(pool)
+    .await?
+    .rows_affected()
+        != 0;
+    Ok(inserted)
+}
+
+async fn delete_due_event_notices_inner(
     bot: &AppBot,
     metrics: &Metrics,
     pool: &PgPool,
     chat: Option<ChatId>,
     message: Option<MessageId>,
-) -> AppResult<()> {
+) -> AppResult<Vec<(ChatId, MessageId, i32)>> {
+    let mut armed_triggers = Vec::new();
     let chat_id = chat.map(|id| id.0);
     if chat_id.is_none() {
         sqlx::query("DELETE FROM bot_event_notice_deletions WHERE expires_at <= NOW()")
@@ -725,7 +1032,7 @@ async fn delete_due_event_notices(
     let pending = sqlx::query_as::<_, (i64, i32, chrono::DateTime<Utc>)>(
         "WITH due AS (
              SELECT chat_id, message_id FROM bot_event_notice_deletions
-             WHERE next_attempt_at <= NOW() AND expires_at > NOW()
+             WHERE next_attempt_at <= NOW() AND expires_at > NOW() AND NOT cancelled
                AND ($1::BIGINT IS NULL OR chat_id = $1)
                AND ($3::INTEGER IS NULL OR message_id = $3)
              ORDER BY next_attempt_at LIMIT $2 FOR UPDATE SKIP LOCKED
@@ -766,15 +1073,39 @@ async fn delete_due_event_notices(
                     .bind(message_id)
                     .execute(pool)
                     .await?;
-                sqlx::query(
+                let deleted_row = sqlx::query_as::<_, (Option<i32>, i32, bool)>(
                     "DELETE FROM bot_event_notice_deletions
-                     WHERE chat_id = $1 AND message_id = $2 AND next_attempt_at = $3",
+                     WHERE chat_id = $1 AND message_id = $2 AND next_attempt_at = $3
+                     RETURNING trigger_message_id, trigger_delay_secs, cancelled",
                 )
                 .bind(chat_id)
                 .bind(message_id)
                 .bind(claimed_until)
-                .execute(pool)
+                .fetch_optional(pool)
                 .await?;
+                if let Some((Some(trigger_id), delay_secs, false)) = deleted_row {
+                    let remaining: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (
+                             SELECT 1 FROM bot_event_notice_deletions
+                             WHERE chat_id = $1 AND trigger_message_id = $2
+                         )",
+                    )
+                    .bind(chat_id)
+                    .bind(trigger_id)
+                    .fetch_one(pool)
+                    .await?;
+                    if !remaining
+                        && arm_trigger_command_cleanup(
+                            pool,
+                            ChatId(chat_id),
+                            MessageId(trigger_id),
+                            delay_secs,
+                        )
+                        .await?
+                    {
+                        armed_triggers.push((ChatId(chat_id), MessageId(trigger_id), delay_secs));
+                    }
+                }
             }
             error => {
                 if let Ok(Err(err)) = error {
@@ -782,8 +1113,17 @@ async fn delete_due_event_notices(
                     warn!(chat_id, message_id, "could not remove older bot notice");
                 }
                 sqlx::query(
+                    "DELETE FROM bot_event_notice_deletions
+                     WHERE chat_id = $1 AND message_id = $2 AND next_attempt_at = $3 AND cancelled",
+                )
+                .bind(chat_id)
+                .bind(message_id)
+                .bind(claimed_until)
+                .execute(pool)
+                .await?;
+                sqlx::query(
                     "UPDATE bot_event_notice_deletions SET deleting = FALSE
-                     WHERE chat_id = $1 AND message_id = $2 AND next_attempt_at = $3",
+                     WHERE chat_id = $1 AND message_id = $2 AND next_attempt_at = $3 AND NOT cancelled",
                 )
                 .bind(chat_id)
                 .bind(message_id)
@@ -793,7 +1133,7 @@ async fn delete_due_event_notices(
             }
         }
     }
-    Ok(())
+    Ok(armed_triggers)
 }
 
 /// Best-effort chat action feedback (e.g., `Typing`, `ChooseSticker`) for slow/backgrounded commands.

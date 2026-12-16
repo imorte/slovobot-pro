@@ -6,7 +6,7 @@ use teloxide::types::{ChatId, MessageId};
 use tracing::warn;
 
 use crate::bot::handlers::handle_chat_migration;
-use crate::bot::telegram::send_html;
+use crate::bot::telegram::send_content_html;
 use crate::bot::{AppBot, AppState};
 use crate::error::{AppError, AppResult};
 use crate::features::text::escape_html;
@@ -303,7 +303,7 @@ pub async fn announce_releases(bot: &AppBot, state: &AppState) -> AppResult<bool
             // Telegram doesn't offer an idempotency key. Keep the claim if delivery is ambiguous.
             let result = tokio::time::timeout(
                 Duration::from_secs(10),
-                send_html(bot, &state.metrics, ChatId(chat_id), None, None, &reply),
+                send_content_html(bot, state, ChatId(chat_id), None, None, &reply),
             )
             .await;
             let retry_after = matches!(

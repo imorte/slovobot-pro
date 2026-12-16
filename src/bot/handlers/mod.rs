@@ -83,8 +83,19 @@ pub async fn handle_callback_query(
     let span = update_span("callback_query", q.regular_message().map(|msg| &msg.chat));
     async {
         let data = q.data.as_deref().unwrap_or("");
+        let prefix = data.split(':').next().unwrap_or_default();
+        // Cancel auto-cleanup for content callbacks; administrative panels (cfg, h1, qpack, qset)
+        // manage their own TTL via refresh_interactive_panel_cleanup.
+        if !matches!(
+            prefix,
+            "cfg" | "cfg_th" | "fm" | "h1" | "hrun" | "qpack" | "qset"
+        ) && let Some(msg) = q.regular_message()
+            && crate::bot::telegram::is_group_chat(&msg.chat)
+        {
+            let _ = crate::bot::telegram::cancel_message_cleanup(&state, msg.chat.id, msg.id).await;
+        }
         let res: AppResult<()> = async {
-            match data.split(':').next().unwrap_or_default() {
+            match prefix {
                 "cfg" => {
                     let _ = dm_settings::handle_dm_settings_callback(&bot, &state, &q).await?;
                     Ok(())

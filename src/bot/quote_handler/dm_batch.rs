@@ -288,6 +288,7 @@ async fn render_dm_items(
         false,
         settings.smart_crop,
         Some((&stored_ctx, None)),
+        None,
     )
     .await
     {

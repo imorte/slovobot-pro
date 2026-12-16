@@ -15,7 +15,7 @@ use crate::bot::telegram::{
     convert_message_entities, download_file_bytes, download_file_bytes_limited,
     extract_forward_json, extract_media_info, extract_quote_entities, extract_special_card,
     is_forum_chat, is_group_chat, resolve_role_badge, send_ephemeral_html, send_png_document,
-    send_png_photo, send_webp_sticker, send_webp_sticker_with_markup,
+    send_png_photo, send_webp_sticker,
 };
 use crate::bot::{AppBot, AppState};
 use crate::db::archive::{self, ArchivedMessage, UserRow};
@@ -328,6 +328,13 @@ pub async fn handle_quote_command(
         is_group,
     };
 
+    let linked_cleanup_scheduled = is_group
+        && state
+            .chat_settings()
+            .auto_cleanup_secs(chat_id.0)
+            .await
+            .unwrap_or(0)
+            > 0;
     let sent_ok = render_and_send_quote(
         bot,
         state,
@@ -341,10 +348,12 @@ pub async fn handle_quote_command(
         settings.show_topic_badge,
         flags.smart_crop,
         Some((&stored_ctx, Some(replied.id.0))),
+        if is_group { Some(msg.id) } else { None },
     )
     .await?;
 
     if sent_ok
+        && !linked_cleanup_scheduled
         && is_group
         && state
             .chat_settings()
@@ -372,6 +381,7 @@ pub(super) async fn render_and_send_quote(
     show_topic_badge: bool,
     smart_crop: bool,
     quote_ctx: Option<(&super::actions::StoredQuoteContext, Option<i32>)>,
+    command_msg_id: Option<teloxide::types::MessageId>,
 ) -> AppResult<bool> {
     let twemoji_texts = collect_twemoji_texts(&bubbles);
     let twemoji_map = state
@@ -417,7 +427,7 @@ pub(super) async fn render_and_send_quote(
 
     match rendered.format {
         QuoteOutputFormat::PngImage => {
-            send_png_document(
+            let sent = send_png_document(
                 bot,
                 &state.metrics,
                 chat_id,
@@ -426,9 +436,18 @@ pub(super) async fn render_and_send_quote(
                 rendered.bytes,
             )
             .await?;
+            let _ = crate::bot::telegram::schedule_content_message_cleanup(
+                bot,
+                state,
+                chat_id,
+                sent.id,
+                command_msg_id,
+                command_msg_id.or(Some(sent.id)),
+            )
+            .await;
         }
         QuoteOutputFormat::BackdropPhoto { .. } | QuoteOutputFormat::StoryPhoto { .. } => {
-            send_png_photo(
+            let sent = send_png_photo(
                 bot,
                 &state.metrics,
                 chat_id,
@@ -437,36 +456,34 @@ pub(super) async fn render_and_send_quote(
                 rendered.bytes,
             )
             .await?;
+            let _ = crate::bot::telegram::schedule_content_message_cleanup(
+                bot,
+                state,
+                chat_id,
+                sent.id,
+                command_msg_id,
+                command_msg_id.or(Some(sent.id)),
+            )
+            .await;
         }
         QuoteOutputFormat::WebpSticker { .. } => {
             if let Some((ctx, source_msg_id)) = quote_ctx {
-                let kb = if ctx.is_group {
-                    super::actions::group_quote_keyboard(0, false)
-                } else {
-                    super::actions::dm_quote_keyboard()
-                };
-                let sent = send_webp_sticker_with_markup(
-                    bot,
-                    &state.metrics,
-                    chat_id,
-                    thread_id,
-                    reply_to,
-                    rendered.bytes,
-                    Some(kb),
-                )
-                .await?;
-                super::actions::persist_and_schedule_quote_markup(
+                // Стикер и панель кнопок отправляются отдельными сообщениями:
+                // на нативном macOS Telegram кнопки под самим стикером сразу не видны.
+                super::actions::send_quote_sticker_with_controls(
                     bot,
                     state,
                     chat_id,
                     thread_id,
-                    sent.id,
-                    source_msg_id,
+                    reply_to,
+                    rendered.bytes,
                     ctx,
+                    source_msg_id,
+                    command_msg_id,
                 )
-                .await;
+                .await?;
             } else {
-                send_webp_sticker(
+                let sent = send_webp_sticker(
                     bot,
                     &state.metrics,
                     chat_id,
@@ -475,6 +492,15 @@ pub(super) async fn render_and_send_quote(
                     rendered.bytes,
                 )
                 .await?;
+                let _ = crate::bot::telegram::schedule_content_message_cleanup(
+                    bot,
+                    state,
+                    chat_id,
+                    sent.id,
+                    command_msg_id,
+                    command_msg_id.or(Some(sent.id)),
+                )
+                .await;
             }
         }
     }

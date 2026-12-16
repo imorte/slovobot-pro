@@ -144,6 +144,17 @@ async fn process_message(bot: &AppBot, msg: &Message, state: &AppState) -> AppRe
     #[cfg(any(feature = "reputation", feature = "fun"))]
     let thread_id = msg.thread_id;
     let is_group = is_group_chat(&msg.chat);
+    // Any user (including anonymous group admins) reply or quote to a bot message preserves it.
+    if is_group
+        && msg
+            .from
+            .as_ref()
+            .is_none_or(|u| !u.is_bot || u.id.0 == crate::bot::telegram::GROUP_ANONYMOUS_BOT_ID)
+        && let Some(replied) = msg.reply_to_message()
+        && !(msg.is_topic_message && Some(replied.id.0) == msg.thread_id.map(|t| t.0.0))
+    {
+        let _ = crate::bot::telegram::cancel_message_cleanup(state, chat_id, replied.id).await;
+    }
     let text_opt = msg.text().or_else(|| msg.caption());
     let entities = extract_quote_entities(msg);
 
@@ -333,6 +344,14 @@ pub async fn handle_message_reaction_count(
 ) -> ResponseResult<()> {
     state.metrics.record_poll_ok();
     state.metrics.record_update(UpdateKind::MessageReaction);
+    if is_group_chat(&reaction.chat) && reaction.reactions.iter().any(|r| r.total_count > 0) {
+        let _ = crate::bot::telegram::cancel_message_cleanup(
+            &state,
+            reaction.chat.id,
+            reaction.message_id,
+        )
+        .await;
+    }
     #[cfg(feature = "fun")]
     match state.chat_settings().chat_modules(reaction.chat.id.0).await {
         Ok(modules) if modules.is_enabled(FeatureModule::Fun) => {
@@ -364,6 +383,14 @@ async fn process_message_reaction(
 ) -> AppResult<()> {
     if !is_group_chat(&reaction.chat) {
         return Ok(());
+    }
+    if reaction.user().is_none_or(|u| !u.is_bot) && !reaction.new_reaction.is_empty() {
+        let _ = crate::bot::telegram::cancel_message_cleanup(
+            state,
+            reaction.chat.id,
+            reaction.message_id,
+        )
+        .await;
     }
 
     #[cfg(any(feature = "fun", feature = "reputation"))]

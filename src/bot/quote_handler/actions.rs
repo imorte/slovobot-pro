@@ -1,5 +1,10 @@
-//! Контекстные inline-кнопки под стикерами `/q` (`qt:s`, `qt:p`, `qt:v`, `qt:t`)
-//! и голосование участников за сохранение цитаты в стикерпак группы (`5` голосов или `1` клик админа).
+//! Контекстные inline-кнопки для стикеров `/q` (`qt:s`, `qt:p`, `qt:v`, `qt:t`).
+//! На нативном macOS Telegram кнопки под самим стикером сразу не видны, поэтому
+//! бот отправляет стикер и отдельное текстовое сообщение с кнопками в ответ на него.
+//! Callbackdata кнопок панели несут id исходного стикера
+//! (`qt:<sticker_msg_id>:s|p|v|t|done`), а legacy-кнопки прямо на стикере
+//! (`qt:s`, `qt:p`, `qt:v`, `qt:t`) продолжают работать. Голосование участников за
+//! сохранение цитаты в стикерпак группы (`5` голосов или `1` клик админа).
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -16,8 +21,9 @@ use tokio::sync::Mutex;
 use tracing::warn;
 
 use crate::bot::telegram::{
-    interactive_panel_cleanup_ttl, is_chat_admin, is_group_chat, send_ephemeral_html_keep_parent,
-    send_png_document, send_png_photo, send_webp_sticker_with_markup,
+    CONTENT_AUTO_CLEANUP_SECS, is_chat_admin, is_group_chat, schedule_content_message_cleanup,
+    schedule_linked_message_cleanup, send_ephemeral_html_keep_parent, send_png_document,
+    send_png_photo, send_webp_sticker,
 };
 use crate::bot::{AppBot, AppState};
 use crate::db::archive::{self, ArchivedMessage};
@@ -33,6 +39,7 @@ pub(super) const PACK_VOTE_THRESHOLD: i64 = 5;
 const MAX_REGULAR_STICKERS_PER_PACK: i32 = 120;
 const QUOTE_CONTEXT_TTL_SECS: i64 = 24 * 3600;
 const QUOTE_ACTION_COOLDOWN_SECS: u64 = 10;
+const QUOTE_CONTROLS_TEXT: &str = "👇 Действия с цитатой";
 
 fn quote_action_cooldown_cache() -> &'static SyncCache<(i64, i32, u8), ()> {
     static CACHE: OnceLock<SyncCache<(i64, i32, u8), ()>> = OnceLock::new();
@@ -89,84 +96,227 @@ pub(super) fn dm_quote_keyboard() -> InlineKeyboardMarkup {
     ]])
 }
 
-/// Сохраняет контекст стикера `/q` в БД и планирует снятие временных кнопок по таймеру автоочистки.
-pub(super) async fn persist_and_schedule_quote_markup(
+/// Клавиатура панели-сообщения, отправляемого в ответ на стикер. Callbackdata
+/// несут id исходного стикера (`qt:<sticker_msg_id>:<action>`), чтобы колбэк
+/// надежно связывался именно с исходным стикером, а не с панелью кнопок.
+pub(super) fn quote_controls_keyboard(
+    sticker_msg_id: i32,
+    votes: i64,
+    saved: bool,
+    is_group: bool,
+) -> InlineKeyboardMarkup {
+    let prefix = format!("qt:{sticker_msg_id}:");
+    let pack_btn = if saved {
+        InlineKeyboardButton::callback("✅ В паке", format!("{prefix}done"))
+    } else {
+        InlineKeyboardButton::callback(
+            format!("📌 В пак ({votes}/{PACK_VOTE_THRESHOLD})"),
+            format!("{prefix}v"),
+        )
+    };
+    let buttons = if is_group {
+        vec![
+            InlineKeyboardButton::callback("📱 Story", format!("{prefix}s")),
+            InlineKeyboardButton::callback("🖼 PNG", format!("{prefix}p")),
+            pack_btn,
+        ]
+    } else {
+        vec![
+            InlineKeyboardButton::callback("📱 Story", format!("{prefix}s")),
+            InlineKeyboardButton::callback("🖼 PNG", format!("{prefix}p")),
+            InlineKeyboardButton::callback("✨ Стиль", format!("{prefix}t")),
+        ]
+    };
+    InlineKeyboardMarkup::new(vec![buttons])
+}
+
+/// Пересобирает клавиатуру в том же формате, в котором кнопки были отправлены:
+/// legacy-кнопки на стикере используют `qt:<action>`, панель — `qt:<id>:<action>`.
+fn quote_keyboard_for(
+    sticker_msg_id: i32,
+    legacy: bool,
+    is_group: bool,
+    votes: i64,
+    saved: bool,
+) -> InlineKeyboardMarkup {
+    if legacy {
+        if is_group {
+            group_quote_keyboard(votes, saved)
+        } else {
+            dm_quote_keyboard()
+        }
+    } else {
+        quote_controls_keyboard(sticker_msg_id, votes, saved, is_group)
+    }
+}
+
+/// Отправляет стикер `/q` и отдельное текстовое сообщение с кнопками, отвечающее
+/// на стикер. На нативном macOS Telegram кнопки под самим стикером сразу не видны,
+/// поэтому панель вынесена в reply-сообщение; контекст и автоочистка привязаны
+/// к id стикера, а кнопки панели ссылаются на него через callback data.
+///
+/// `command_msg_id`: id исходного сообщения с командой `/q` (в отличие от
+/// `reply_to`, которое может указывать на цитируемое сообщение). В групповом чате
+/// стикер, панель кнопок и сама команда связываются в единую цепочку автоочистки.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn send_quote_sticker_with_controls(
     bot: &AppBot,
     state: &AppState,
     chat_id: ChatId,
     thread_id: Option<ThreadId>,
-    sticker_msg_id: MessageId,
-    source_message_id: Option<i32>,
+    reply_to: Option<MessageId>,
+    bytes: Vec<u8>,
     ctx: &StoredQuoteContext,
-) {
-    if sticker_msg_id.0 <= 0 {
-        return;
+    source_message_id: Option<i32>,
+    command_msg_id: Option<MessageId>,
+) -> AppResult<()> {
+    let sent = send_webp_sticker(bot, &state.metrics, chat_id, thread_id, reply_to, bytes).await?;
+    let mut ctx_saved = false;
+    match serde_json::to_value(ctx) {
+        Ok(payload) => {
+            if let Err(err) = quotes::save_quote_sticker_context(
+                state.db.pool(),
+                chat_id.0,
+                sent.id.0,
+                source_message_id,
+                thread_id.map(|t| i64::from(t.0.0)),
+                &payload,
+                QUOTE_CONTEXT_TTL_SECS,
+            )
+            .await
+            {
+                warn!(chat_id = chat_id.0, error = %err, "failed saving quote sticker context");
+            } else {
+                ctx_saved = true;
+            }
+        }
+        Err(err) => {
+            warn!(chat_id = chat_id.0, error = %err, "failed serializing quote sticker context");
+        }
     }
-    if let Ok(payload) = serde_json::to_value(ctx)
-        && let Err(err) = quotes::save_quote_sticker_context(
-            state.db.pool(),
-            chat_id.0,
-            sticker_msg_id.0,
-            source_message_id,
-            thread_id.map(|t| i64::from(t.0.0)),
-            &payload,
-            QUOTE_CONTEXT_TTL_SECS,
+    let controls = if ctx_saved {
+        let kb = quote_controls_keyboard(sent.id.0, 0, false, ctx.is_group);
+        match super::send_html_kb_message(
+            bot,
+            &state.metrics,
+            chat_id,
+            thread_id,
+            Some(sent.id),
+            QUOTE_CONTROLS_TEXT,
+            kb,
         )
         .await
-    {
-        warn!(chat_id = chat_id.0, error = %err, "failed saving quote sticker context");
-    }
-
-    if !ctx.is_group {
-        return;
-    }
-    let cleanup_secs = state
-        .chat_settings()
-        .auto_cleanup_secs(chat_id.0)
-        .await
-        .unwrap_or(0);
-    let ttl = interactive_panel_cleanup_ttl(cleanup_secs);
-    if ttl.is_zero() {
-        return;
-    }
-    let bot_c = bot.clone();
-    let state_c = state.clone();
-    let shutdown = state.shutdown.clone();
-    state.tasks.spawn(async move {
-        tokio::select! {
-            _ = tokio::time::sleep(ttl) => {
-                let _ = bot_c
-                    .edit_message_reply_markup(chat_id, sticker_msg_id)
-                    .reply_markup(InlineKeyboardMarkup::default())
-                    .await
-                    .inspect_err(|err| {
-                        if !matches!(
-                            err,
-                            teloxide::RequestError::Api(teloxide::ApiError::MessageNotModified)
-                        ) {
-                            state_c.metrics.record_telegram_error(err);
-                        }
-                    });
+        {
+            Ok(controls) => Some(controls),
+            Err(err) => {
+                warn!(chat_id = chat_id.0, error = %err, "failed sending quote controls");
+                None
             }
-            _ = shutdown.cancelled() => {}
         }
-    });
+    } else {
+        None
+    };
+    if ctx.is_group
+        && state
+            .chat_settings()
+            .auto_cleanup_secs(chat_id.0)
+            .await
+            .unwrap_or(0)
+            > 0
+    {
+        let ttl = Duration::from_secs(CONTENT_AUTO_CLEANUP_SECS);
+        let group_root = command_msg_id.or(Some(sent.id));
+        if let Err(err) = schedule_linked_message_cleanup(
+            bot,
+            state,
+            chat_id,
+            sent.id,
+            ttl,
+            command_msg_id,
+            group_root,
+        )
+        .await
+        {
+            warn!(chat_id = chat_id.0, error = %err, "failed scheduling quote sticker cleanup");
+        }
+        if let Some(controls) = &controls
+            && let Err(err) = schedule_linked_message_cleanup(
+                bot,
+                state,
+                chat_id,
+                controls.id,
+                ttl,
+                command_msg_id,
+                group_root,
+            )
+            .await
+        {
+            warn!(chat_id = chat_id.0, error = %err, "failed scheduling quote controls cleanup");
+        }
+    }
+    Ok(())
 }
 
-/// Обрабатывает callback `qt:<s|p|v|t|done>` под стикером `/q`.
+/// Обрабатывает callback кнопок цитаты: `qt:<sticker_msg_id>:<s|p|v|t|done>` для
+/// панели-сообщения и legacy `qt:<s|p|v|t|done>` для старых кнопок на стикере.
 pub async fn handle_quote_action_callback(
     bot: &AppBot,
     state: &AppState,
     q: &CallbackQuery,
 ) -> AppResult<()> {
     let data = q.data.as_deref().unwrap_or("");
-    let Some(action) = data.strip_prefix("qt:") else {
+    let Some(rest) = data.strip_prefix("qt:") else {
         return Ok(());
     };
     let Some(msg) = q.regular_message() else {
         let _ = bot.answer_callback_query(q.id.clone()).await;
         return Ok(());
     };
+
+    // Панель-сообщение несет id исходного стикера в callback data:
+    // `qt:<sticker_msg_id>:<action>`. Если id нет — это legacy-кнопка прямо на
+    // стикере, и целью остается сообщение с кнопками (оно же стикер).
+    let (sticker_msg_id, legacy, action) = match rest.rsplit_once(':').and_then(|(id_str, act)| {
+        id_str
+            .parse::<i32>()
+            .ok()
+            .filter(|id| *id > 0)
+            .map(|id| (id, act))
+    }) {
+        Some((id, act)) => (id, false, act),
+        None => (msg.id.0, true, rest),
+    };
+
+    let chat_id = msg.chat.id;
+    let ctx_row =
+        quotes::get_quote_sticker_context(state.db.pool(), chat_id.0, sticker_msg_id).await?;
+
+    let valid_target = if legacy {
+        msg.sticker().is_some()
+    } else {
+        let reply_ok = match msg.reply_to_message() {
+            Some(reply)
+                if msg.is_topic_message && msg.thread_id.is_some_and(|t| t.0.0 == reply.id.0) =>
+            {
+                true
+            }
+            Some(reply) => reply.id.0 == sticker_msg_id,
+            None => true,
+        };
+        msg.sticker().is_none() && reply_ok && ctx_row.is_some()
+    };
+    if !valid_target || !matches!(action, "s" | "p" | "t" | "v" | "done") {
+        let _ = bot
+            .answer_callback_query(q.id.clone())
+            .text("Кнопка цитаты устарела.")
+            .await;
+        return Ok(());
+    }
+    let _ = super::super::telegram::cancel_message_cleanup(state, chat_id, msg.id).await;
+    let _ =
+        super::super::telegram::cancel_message_cleanup(state, chat_id, MessageId(sticker_msg_id))
+            .await;
+
     if action == "done" {
         let _ = bot
             .answer_callback_query(q.id.clone())
@@ -175,10 +325,9 @@ pub async fn handle_quote_action_callback(
         return Ok(());
     }
 
-    let chat_id = msg.chat.id;
     let thread_id = msg.thread_id;
-    let Some(row) = quotes::get_quote_sticker_context(state.db.pool(), chat_id.0, msg.id.0).await?
-    else {
+    let is_group = is_group_chat(&msg.chat);
+    let Some(row) = ctx_row else {
         let _ = bot
             .answer_callback_query(q.id.clone())
             .text("Контекст цитаты устарел. Вызовите /q еще раз.")
@@ -210,7 +359,7 @@ pub async fn handle_quote_action_callback(
                 "p" => 2u8,
                 _ => 3u8,
             };
-            let cd_key = (chat_id.0, msg.id.0, action_code);
+            let cd_key = (chat_id.0, sticker_msg_id, action_code);
             let cd_cache = quote_action_cooldown_cache();
             if cd_cache.get(&cd_key).is_some() {
                 let _ = bot
@@ -277,53 +426,58 @@ pub async fn handle_quote_action_callback(
             let rendered = state.renderer.render(job).await?;
             match rendered.format {
                 QuoteOutputFormat::StoryPhoto { .. } | QuoteOutputFormat::BackdropPhoto { .. } => {
-                    send_png_photo(
+                    let sent = send_png_photo(
                         bot,
                         &state.metrics,
                         chat_id,
                         thread_id,
-                        Some(msg.id),
+                        Some(MessageId(sticker_msg_id)),
                         rendered.bytes,
                     )
                     .await?;
+                    let _ = schedule_content_message_cleanup(
+                        bot,
+                        state,
+                        chat_id,
+                        sent.id,
+                        None,
+                        Some(sent.id),
+                    )
+                    .await;
                 }
                 QuoteOutputFormat::PngImage => {
-                    send_png_document(
+                    let sent = send_png_document(
                         bot,
                         &state.metrics,
                         chat_id,
                         thread_id,
-                        Some(msg.id),
+                        Some(MessageId(sticker_msg_id)),
                         rendered.bytes,
                     )
                     .await?;
+                    let _ = schedule_content_message_cleanup(
+                        bot,
+                        state,
+                        chat_id,
+                        sent.id,
+                        None,
+                        Some(sent.id),
+                    )
+                    .await;
                 }
                 QuoteOutputFormat::WebpSticker { .. } => {
-                    let kb = if is_group_chat(&msg.chat) {
-                        group_quote_keyboard(0, false)
-                    } else {
-                        dm_quote_keyboard()
-                    };
-                    let sent = send_webp_sticker_with_markup(
-                        bot,
-                        &state.metrics,
-                        chat_id,
-                        thread_id,
-                        Some(msg.id),
-                        rendered.bytes,
-                        Some(kb),
-                    )
-                    .await?;
-                    persist_and_schedule_quote_markup(
+                    send_quote_sticker_with_controls(
                         bot,
                         state,
                         chat_id,
                         thread_id,
-                        sent.id,
-                        row.source_message_id,
+                        Some(MessageId(sticker_msg_id)),
+                        rendered.bytes,
                         &stored,
+                        row.source_message_id,
+                        None,
                     )
-                    .await;
+                    .await?;
                 }
             }
         }
@@ -343,7 +497,7 @@ pub async fn handle_quote_action_callback(
             let (inserted, votes) = quotes::record_quote_pack_vote(
                 state.db.pool(),
                 chat_id.0,
-                msg.id.0,
+                sticker_msg_id,
                 q.from.id.0 as i64,
             )
             .await?;
@@ -361,18 +515,25 @@ pub async fn handle_quote_action_callback(
                     format!("Вы уже голосовали ({votes}/{PACK_VOTE_THRESHOLD}).")
                 };
                 if let Ok(Some((saved_now, votes_now))) =
-                    quotes::get_quote_pack_vote_state(state.db.pool(), chat_id.0, msg.id.0).await
+                    quotes::get_quote_pack_vote_state(state.db.pool(), chat_id.0, sticker_msg_id)
+                        .await
                 {
                     let _ = bot
                         .edit_message_reply_markup(chat_id, msg.id)
-                        .reply_markup(group_quote_keyboard(votes_now, saved_now))
+                        .reply_markup(quote_keyboard_for(
+                            sticker_msg_id,
+                            legacy,
+                            is_group,
+                            votes_now,
+                            saved_now,
+                        ))
                         .await;
                 }
                 let _ = bot.answer_callback_query(q.id.clone()).text(toast).await;
                 return Ok(());
             }
 
-            if !quotes::claim_quote_pack_save(state.db.pool(), chat_id.0, msg.id.0).await? {
+            if !quotes::claim_quote_pack_save(state.db.pool(), chat_id.0, sticker_msg_id).await? {
                 let _ = bot
                     .answer_callback_query(q.id.clone())
                     .text("Цитата уже сохраняется в стикерпак.")
@@ -403,7 +564,13 @@ pub async fn handle_quote_action_callback(
                 }) => {
                     let _ = bot
                         .edit_message_reply_markup(chat_id, msg.id)
-                        .reply_markup(group_quote_keyboard(votes.max(PACK_VOTE_THRESHOLD), true))
+                        .reply_markup(quote_keyboard_for(
+                            sticker_msg_id,
+                            legacy,
+                            is_group,
+                            votes.max(PACK_VOTE_THRESHOLD),
+                            true,
+                        ))
                         .await;
                     let html = format!(
                         "✅ Цитата добавлена в стикерпак <a href=\"https://t.me/addstickers/{}\">{}</a> ({count}/{MAX_REGULAR_STICKERS_PER_PACK}).",
@@ -422,10 +589,17 @@ pub async fn handle_quote_action_callback(
                 }
                 Ok(SaveVoteOutcome::NoActivePack) => {
                     let _ =
-                        quotes::unclaim_quote_pack_save(state.db.pool(), chat_id.0, msg.id.0).await;
+                        quotes::unclaim_quote_pack_save(state.db.pool(), chat_id.0, sticker_msg_id)
+                            .await;
                     let _ = bot
                         .edit_message_reply_markup(chat_id, msg.id)
-                        .reply_markup(group_quote_keyboard(votes, false))
+                        .reply_markup(quote_keyboard_for(
+                            sticker_msg_id,
+                            legacy,
+                            is_group,
+                            votes,
+                            false,
+                        ))
                         .await;
                     send_ephemeral_html_keep_parent(
                         bot,
@@ -439,10 +613,17 @@ pub async fn handle_quote_action_callback(
                 }
                 Ok(SaveVoteOutcome::PackFull { pack_title }) => {
                     let _ =
-                        quotes::unclaim_quote_pack_save(state.db.pool(), chat_id.0, msg.id.0).await;
+                        quotes::unclaim_quote_pack_save(state.db.pool(), chat_id.0, sticker_msg_id)
+                            .await;
                     let _ = bot
                         .edit_message_reply_markup(chat_id, msg.id)
-                        .reply_markup(group_quote_keyboard(votes, false))
+                        .reply_markup(quote_keyboard_for(
+                            sticker_msg_id,
+                            legacy,
+                            is_group,
+                            votes,
+                            false,
+                        ))
                         .await;
                     let html = format!(
                         "Пак «{}» заполнен (120/120). Админ может создать новый через /qpack.",
@@ -460,10 +641,17 @@ pub async fn handle_quote_action_callback(
                 }
                 Err(err) => {
                     let _ =
-                        quotes::unclaim_quote_pack_save(state.db.pool(), chat_id.0, msg.id.0).await;
+                        quotes::unclaim_quote_pack_save(state.db.pool(), chat_id.0, sticker_msg_id)
+                            .await;
                     let _ = bot
                         .edit_message_reply_markup(chat_id, msg.id)
-                        .reply_markup(group_quote_keyboard(votes, false))
+                        .reply_markup(quote_keyboard_for(
+                            sticker_msg_id,
+                            legacy,
+                            is_group,
+                            votes,
+                            false,
+                        ))
                         .await;
                     warn!(chat_id = chat_id.0, error = %err, "failed saving voted quote to pack");
                     send_ephemeral_html_keep_parent(

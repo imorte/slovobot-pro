@@ -19,9 +19,9 @@ use tracing::{Instrument, debug, error, info_span, warn};
 use crate::bot::telegram::{
     CollapseThresholds, EventNotice, MAX_TELEGRAM_HTML_UTF16,
     format_telegram_html_chunks_with_thresholds, interactive_panel_cleanup_ttl,
-    is_thread_not_found, schedule_interactive_panel_cleanup, schedule_message_cleanup,
-    schedule_trigger_cleanup, send_ephemeral_html, send_ephemeral_html_chunks, send_event_notice,
-    send_html, send_html_with_collapse_title, split_telegram_html,
+    is_thread_not_found, schedule_content_message_cleanup, schedule_linked_message_cleanup,
+    send_content_html_chunks, send_ephemeral_html_chunks, send_event_notice, send_html,
+    send_html_with_collapse_title, split_telegram_html,
 };
 use crate::bot::{AppBot, AppState};
 use crate::db::media_pool;
@@ -824,6 +824,27 @@ impl OutboundSender {
                     }
                     return;
                 }
+                if chat_id.0 < 0 {
+                    let chunks = match collapse {
+                        Some((title, thresholds)) => format_telegram_html_chunks_with_thresholds(
+                            &html,
+                            title.as_deref(),
+                            MAX_TELEGRAM_HTML_UTF16,
+                            thresholds,
+                        ),
+                        None => split_telegram_html(&html, MAX_TELEGRAM_HTML_UTF16),
+                    };
+                    if let Err(err) =
+                        send_content_html_chunks(bot, state, chat_id, thread_id, reply_to, &chunks)
+                            .await
+                    {
+                        state
+                            .metrics
+                            .record_handler_error(HandlerKind::OffloadedCommand, &err);
+                        warn!(chat_id = chat_id.0, error = %err, "outbound content HTML send or cleanup failed");
+                    }
+                    return;
+                }
                 let res = match collapse {
                     Some((title, thresholds)) => {
                         send_html_with_collapse_title(
@@ -864,16 +885,16 @@ impl OutboundSender {
                         } else {
                             delete_after
                         };
-                        schedule_message_cleanup(bot, state, chat_id, sent.id, ttl).await?;
-                        let _ = schedule_trigger_cleanup(
+                        schedule_linked_message_cleanup(
                             bot,
                             state,
                             chat_id,
-                            Some(sent.id),
-                            trigger_msg_id,
+                            sent.id,
                             ttl,
+                            trigger_msg_id,
+                            trigger_msg_id.or(Some(sent.id)),
                         )
-                        .await;
+                        .await?;
                         Ok::<(), crate::error::AppError>(())
                     }
                     .await;
@@ -931,29 +952,61 @@ impl OutboundSender {
                 let html = chunks
                     .pop()
                     .expect("HTML splitting always yields at least one chunk");
+                let orig_reply_to = reply_to;
+                let mut group_root = orig_reply_to;
                 let mut reply_to = reply_to;
                 for chunk in chunks {
-                    let result = if ephemeral || help_hub {
-                        send_ephemeral_html(bot, state, chat_id, thread_id, reply_to.take(), &chunk)
-                            .await
-                    } else {
-                        send_html(
-                            bot,
-                            &state.metrics,
-                            chat_id,
-                            thread_id,
-                            reply_to.take(),
-                            &chunk,
-                        )
-                        .await
-                        .map(|_| ())
+                    let sent_chunk = match send_html(
+                        bot,
+                        &state.metrics,
+                        chat_id,
+                        thread_id,
+                        reply_to.take(),
+                        &chunk,
+                    )
+                    .await
+                    {
+                        Ok(m) => m,
+                        Err(err) => {
+                            state
+                                .metrics
+                                .record_handler_error(HandlerKind::OffloadedCommand, &err);
+                            warn!(chat_id = chat_id.0, error = %err, "outbound markup send failed");
+                            return;
+                        }
                     };
-                    if let Err(err) = result {
-                        state
-                            .metrics
-                            .record_handler_error(HandlerKind::OffloadedCommand, &err);
-                        warn!(chat_id = chat_id.0, error = %err, "outbound markup send failed");
-                        return;
+                    if sent_chunk.chat.is_group() || sent_chunk.chat.is_supergroup() {
+                        let root = *group_root.get_or_insert(sent_chunk.id);
+                        if ephemeral || help_hub {
+                            let seconds = state
+                                .chat_settings()
+                                .auto_cleanup_secs(chat_id.0)
+                                .await
+                                .unwrap_or(0);
+                            let ttl = interactive_panel_cleanup_ttl(seconds);
+                            if !ttl.is_zero() {
+                                let _ = schedule_linked_message_cleanup(
+                                    bot,
+                                    state,
+                                    chat_id,
+                                    sent_chunk.id,
+                                    ttl,
+                                    orig_reply_to,
+                                    Some(root),
+                                )
+                                .await;
+                            }
+                        } else {
+                            let _ = schedule_content_message_cleanup(
+                                bot,
+                                state,
+                                chat_id,
+                                sent_chunk.id,
+                                orig_reply_to,
+                                Some(root),
+                            )
+                            .await;
+                        }
                     }
                 }
                 let started = Instant::now();
@@ -1003,30 +1056,48 @@ impl OutboundSender {
                     warn!(chat_id = chat_id.0, error = %err, "failed to record welcome_message_id");
                 }
                 if let Ok(ref sent) = res
-                    && (ephemeral || help_hub)
                     && (sent.chat.is_group() || sent.chat.is_supergroup())
                 {
-                    let seconds = state
-                        .chat_settings()
-                        .auto_cleanup_secs(chat_id.0)
-                        .await
-                        .unwrap_or(0);
-                    let ttl = interactive_panel_cleanup_ttl(seconds);
-                    if let Err(err) =
-                        schedule_trigger_cleanup(bot, state, chat_id, Some(sent.id), reply_to, ttl)
+                    let root = *group_root.get_or_insert(sent.id);
+                    if ephemeral || help_hub {
+                        let seconds = state
+                            .chat_settings()
+                            .auto_cleanup_secs(chat_id.0)
                             .await
+                            .unwrap_or(0);
+                        let ttl = interactive_panel_cleanup_ttl(seconds);
+                        if !ttl.is_zero()
+                            && let Err(err) = schedule_linked_message_cleanup(
+                                bot,
+                                state,
+                                chat_id,
+                                sent.id,
+                                ttl,
+                                orig_reply_to,
+                                Some(root),
+                            )
+                            .await
+                        {
+                            state
+                                .metrics
+                                .record_handler_error(HandlerKind::OffloadedCommand, &err);
+                            warn!(chat_id = chat_id.0, error = %err, "outbound markup cleanup scheduling failed");
+                        }
+                    } else if let Err(err) = schedule_content_message_cleanup(
+                        bot,
+                        state,
+                        chat_id,
+                        sent.id,
+                        orig_reply_to,
+                        Some(root),
+                    )
+                    .await
                     {
-                        warn!(chat_id = chat_id.0, error = %err, "outbound markup trigger cleanup failed");
+                        state
+                            .metrics
+                            .record_handler_error(HandlerKind::OffloadedCommand, &err);
+                        warn!(chat_id = chat_id.0, error = %err, "outbound content markup cleanup scheduling failed");
                     }
-                }
-                if let Ok(ref sent) = res
-                    && ephemeral
-                    && let Err(err) = schedule_interactive_panel_cleanup(bot, state, sent).await
-                {
-                    state
-                        .metrics
-                        .record_handler_error(HandlerKind::OffloadedCommand, &err);
-                    warn!(chat_id = chat_id.0, error = %err, "outbound markup cleanup scheduling failed");
                 }
                 if let Ok(ref sent) = res
                     && help_hub

@@ -75,7 +75,7 @@ async fn send_html_returning(
     }
 }
 
-async fn send_html_with_kb(
+async fn send_html_kb_message(
     bot: &AppBot,
     metrics: &Metrics,
     chat_id: ChatId,
@@ -83,7 +83,7 @@ async fn send_html_with_kb(
     reply_to: Option<teloxide::types::MessageId>,
     html: &str,
     kb: InlineKeyboardMarkup,
-) -> AppResult<()> {
+) -> AppResult<Message> {
     let no_preview = LinkPreviewOptions {
         is_disabled: true,
         url: None,
@@ -108,12 +108,25 @@ async fn send_html_with_kb(
     };
 
     match build(thread_id, kb.clone()).await {
-        Ok(_) => Ok(()),
+        Ok(m) => Ok(m),
         Err(err) if thread_id.is_some() && is_thread_not_found(&err) => {
             metrics.record_telegram_error(&err);
-            build(None, kb).await?;
-            Ok(())
+            Ok(build(None, kb).await?)
         }
         Err(err) => Err(err.into()),
     }
+}
+
+async fn send_html_with_kb(
+    bot: &AppBot,
+    metrics: &Metrics,
+    chat_id: ChatId,
+    thread_id: Option<ThreadId>,
+    reply_to: Option<teloxide::types::MessageId>,
+    html: &str,
+    kb: InlineKeyboardMarkup,
+) -> AppResult<()> {
+    send_html_kb_message(bot, metrics, chat_id, thread_id, reply_to, html, kb)
+        .await
+        .map(|_| ())
 }

@@ -16,7 +16,7 @@ use teloxide::types::{
 };
 use tracing::warn;
 
-use crate::bot::telegram::{is_chat_admin, send_html};
+use crate::bot::telegram::{is_chat_admin, send_content_html, send_content_html_keep_parent};
 use crate::bot::{AppBot, AppState};
 use crate::error::AppResult;
 use crate::features::profanity::contains_profanity;
@@ -314,9 +314,9 @@ pub async fn handle_words_top_command(
     args: &str,
 ) -> AppResult<()> {
     if msg.chat.is_private() {
-        send_html(
+        send_content_html(
             bot,
-            &state.metrics,
+            state,
             msg.chat.id,
             msg.thread_id,
             Some(msg.id),
@@ -430,9 +430,9 @@ pub async fn handle_words_dict_command(
     args: &str,
 ) -> AppResult<()> {
     if msg.chat.is_private() {
-        send_html(
+        send_content_html(
             bot,
-            &state.metrics,
+            state,
             msg.chat.id,
             msg.thread_id,
             Some(msg.id),
@@ -443,9 +443,9 @@ pub async fn handle_words_dict_command(
     }
     let tokens: Vec<&str> = args.split_whitespace().collect();
     if tokens.is_empty() {
-        send_html(
+        send_content_html(
             bot,
-            &state.metrics,
+            state,
             msg.chat.id,
             msg.thread_id,
             Some(msg.id),
@@ -460,9 +460,9 @@ pub async fn handle_words_dict_command(
     let Some(cat) = WordCategory::from_arg(tokens[0])
         .filter(|c| matches!(c, WordCategory::Slang | WordCategory::Toxic))
     else {
-        send_html(
+        send_content_html(
             bot,
-            &state.metrics,
+            state,
             msg.chat.id,
             msg.thread_id,
             Some(msg.id),
@@ -488,9 +488,9 @@ pub async fn handle_words_dict_command(
                 escape_html(&extra.join(", "))
             )
         };
-        send_html(
+        send_content_html(
             bot,
-            &state.metrics,
+            state,
             msg.chat.id,
             msg.thread_id,
             Some(msg.id),
@@ -509,9 +509,9 @@ pub async fn handle_words_dict_command(
         return Ok(());
     };
     if !is_chat_admin(bot, &state.metrics, msg.chat.id, caller.id).await {
-        send_html(
+        send_content_html(
             bot,
-            &state.metrics,
+            state,
             msg.chat.id,
             msg.thread_id,
             Some(msg.id),
@@ -522,9 +522,9 @@ pub async fn handle_words_dict_command(
     }
 
     let Some(raw_word) = tokens.get(2) else {
-        send_html(
+        send_content_html(
             bot,
-            &state.metrics,
+            state,
             msg.chat.id,
             msg.thread_id,
             Some(msg.id),
@@ -534,9 +534,9 @@ pub async fn handle_words_dict_command(
         return Ok(());
     };
     let Some(word) = normalize_word(raw_word) else {
-        send_html(
+        send_content_html(
             bot,
-            &state.metrics,
+            state,
             msg.chat.id,
             msg.thread_id,
             Some(msg.id),
@@ -556,9 +556,9 @@ pub async fn handle_words_dict_command(
             .fetch_one(state.db.pool())
             .await?;
             if cnt >= MAX_CUSTOM_DICT_WORDS {
-                send_html(
+                send_content_html(
                     bot,
-                    &state.metrics,
+                    state,
                     msg.chat.id,
                     msg.thread_id,
                     Some(msg.id),
@@ -580,9 +580,9 @@ pub async fn handle_words_dict_command(
             .bind(caller.id.0 as i64)
             .execute(state.db.pool())
             .await?;
-            send_html(
+            send_content_html(
                 bot,
-                &state.metrics,
+                state,
                 msg.chat.id,
                 msg.thread_id,
                 Some(msg.id),
@@ -615,20 +615,12 @@ pub async fn handle_words_dict_command(
                     escape_html(&word)
                 )
             };
-            send_html(
-                bot,
-                &state.metrics,
-                msg.chat.id,
-                msg.thread_id,
-                Some(msg.id),
-                &reply,
-            )
-            .await?;
+            send_content_html(bot, state, msg.chat.id, msg.thread_id, Some(msg.id), &reply).await?;
         }
         _ => {
-            send_html(
+            send_content_html(
                 bot,
-                &state.metrics,
+                state,
                 msg.chat.id,
                 msg.thread_id,
                 Some(msg.id),
@@ -664,9 +656,9 @@ pub async fn handle_taboo_command(
     args: &str,
 ) -> AppResult<()> {
     if msg.chat.is_private() {
-        send_html(
+        send_content_html(
             bot,
-            &state.metrics,
+            state,
             msg.chat.id,
             msg.thread_id,
             Some(msg.id),
@@ -739,9 +731,9 @@ pub async fn handle_taboo_command(
             .await?
             .unwrap_or(false);
     if admin_only && !is_chat_admin(bot, &state.metrics, msg.chat.id, caller.id).await {
-        send_html(
+        send_content_html(
             bot,
-            &state.metrics,
+            state,
             msg.chat.id,
             msg.thread_id,
             Some(msg.id),
@@ -753,9 +745,9 @@ pub async fn handle_taboo_command(
 
     let trimmed = args.trim();
     if trimmed.is_empty() {
-        send_html(
+        send_content_html(
             bot,
-            &state.metrics,
+            state,
             msg.chat.id,
             msg.thread_id,
             Some(msg.id),
@@ -783,9 +775,9 @@ pub async fn handle_taboo_command(
     };
 
     if spec.is_empty() {
-        send_html(
+        send_content_html(
             bot,
-            &state.metrics,
+            state,
             msg.chat.id,
             msg.thread_id,
             Some(msg.id),
@@ -811,9 +803,9 @@ pub async fn handle_taboo_command(
             WordCategory::Top => {
                 let top = load_top_chat_words(state, chat_id, 10).await?;
                 if top.len() < 3 {
-                    send_html(
+                    send_content_html(
                         bot,
-                        &state.metrics,
+                        state,
                         msg.chat.id,
                         msg.thread_id,
                         Some(msg.id),
@@ -835,9 +827,9 @@ pub async fn handle_taboo_command(
             }
         }
         if custom.is_empty() || custom.len() > 20 {
-            send_html(
+            send_content_html(
                 bot,
-                &state.metrics,
+                state,
                 msg.chat.id,
                 msg.thread_id,
                 Some(msg.id),
@@ -871,9 +863,9 @@ pub async fn handle_taboo_command(
     .fetch_optional(state.db.pool())
     .await?;
     let Some((round_id,)) = inserted_round else {
-        send_html(
+        send_content_html(
             bot,
-            &state.metrics,
+            state,
             msg.chat.id,
             msg.thread_id,
             Some(msg.id),
@@ -1222,9 +1214,9 @@ pub async fn record_word_categories_and_taboo(
     .await?;
     tx.commit().await?;
 
-    let _ = send_html(
+    let _ = send_content_html_keep_parent(
         bot,
-        &state.metrics,
+        state,
         msg.chat.id,
         msg.thread_id,
         Some(msg.id),
@@ -1346,7 +1338,7 @@ pub async fn run_taboo_rounds_expiry_tick(
                 .edit_message_reply_markup(chat_id, MessageId(ann_mid))
                 .await;
         }
-        if let Err(err) = send_html(bot, &state.metrics, chat_id, tid, None, &html).await {
+        if let Err(err) = send_content_html(bot, state, chat_id, tid, None, &html).await {
             warn!(chat_id = round.chat_id, round_id = round.id, error = %err, "failed to publish taboo results");
         }
     }

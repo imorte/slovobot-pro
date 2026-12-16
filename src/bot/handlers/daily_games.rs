@@ -16,7 +16,7 @@ use crate::bot::avatar::fetch_user_avatar;
 use crate::bot::commands::BotCommand;
 use crate::bot::telegram::{
     is_group_chat, is_message_from_chat_admin, is_thread_not_found, schedule_chat_message_cleanup,
-    send_html,
+    schedule_content_message_cleanup, send_content_html,
 };
 use crate::bot::{AppBot, AppState};
 use crate::db::archive::UserRow;
@@ -715,7 +715,7 @@ async fn deliver_roll_announcement(
             let reply = if idx == 0 { reply_to } else { None };
             match tokio::time::timeout(
                 SEND_STEP_TIMEOUT,
-                send_html(bot, &state.metrics, chat_id, thread_id, reply, step),
+                send_content_html(bot, state, chat_id, thread_id, reply, step),
             )
             .await
             {
@@ -833,7 +833,7 @@ async fn deliver_roll_announcement(
     // Bounded per-attempt timeout ensures delivery cannot outlive our 30s lease.
     let reveal_delivered = match tokio::time::timeout(
         SEND_STEP_TIMEOUT,
-        send_html(bot, &state.metrics, chat_id, thread_id, None, &reveal),
+        send_content_html(bot, state, chat_id, thread_id, None, &reveal),
     )
     .await
     {
@@ -850,7 +850,7 @@ async fn deliver_roll_announcement(
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 match tokio::time::timeout(
                     SEND_STEP_TIMEOUT,
-                    send_html(bot, &state.metrics, chat_id, thread_id, None, &reveal),
+                    send_content_html(bot, state, chat_id, thread_id, None, &reveal),
                 )
                 .await
                 {
@@ -973,7 +973,7 @@ async fn deliver_roll_announcement(
         let combo_msg = format_combo_callout(&record.winner.safe_display_name());
         match tokio::time::timeout(
             SEND_STEP_TIMEOUT,
-            send_html(bot, &state.metrics, chat_id, thread_id, None, &combo_msg),
+            send_content_html(bot, state, chat_id, thread_id, None, &combo_msg),
         )
         .await
         {
@@ -1128,9 +1128,16 @@ async fn send_daily_badge_sticker(
     state
         .metrics
         .record_telegram_send_duration_ms(started.elapsed().as_millis() as u64);
-    if let Err(err) = res {
-        state.metrics.record_telegram_error(&err);
-        warn!(chat_id = chat_id.0, error = %err, "failed to send daily game badge sticker");
+    match res {
+        Ok(sent) => {
+            let _ =
+                schedule_content_message_cleanup(bot, state, chat_id, sent.id, None, Some(sent.id))
+                    .await;
+        }
+        Err(err) => {
+            state.metrics.record_telegram_error(&err);
+            warn!(chat_id = chat_id.0, error = %err, "failed to send daily game badge sticker");
+        }
     }
 }
 

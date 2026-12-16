@@ -13,7 +13,7 @@ use tracing::warn;
 use crate::bot::telegram::{
     GROUP_ANONYMOUS_BOT_ID, cancel_message_cleanup, is_chat_admin, is_message_from_chat_admin,
     refresh_interactive_panel_cleanup, schedule_chat_message_cleanup,
-    schedule_interactive_panel_cleanup, send_ephemeral_html, send_html,
+    schedule_interactive_panel_cleanup, send_content_html, send_ephemeral_html, send_html,
 };
 use crate::bot::{AppBot, AppState};
 use crate::db::quotes::{self, LinkPackOutcome, StickerPackRow};
@@ -207,9 +207,9 @@ pub async fn handle_quote_pack_command(
                         .metrics
                         .record_sticker_pack_op(StickerPackOp::Rename, StickerPackOutcome::Ok);
                     drop(_pack_guard);
-                    send_html(
+                    send_content_html(
                         bot,
-                        &state.metrics,
+                        state,
                         chat_id,
                         thread_id,
                         Some(msg.id),
@@ -358,9 +358,9 @@ pub async fn handle_quote_pack_command(
             } else {
                 ""
             };
-            send_html(
+            send_content_html(
                 bot,
-                &state.metrics,
+                state,
                 chat_id,
                 thread_id,
                 Some(msg.id),
@@ -452,9 +452,9 @@ pub async fn handle_quote_pack_command(
             {
                 Ok(pack) => {
                     drop(_pack_guard);
-                    send_html(
+                    send_content_html(
                         bot,
-                        &state.metrics,
+                        state,
                         chat_id,
                         thread_id,
                         Some(msg.id),
@@ -631,9 +631,9 @@ pub async fn handle_quote_pack_command(
 
                 match outcome {
                     LinkPackOutcome::Linked(pack) => {
-                        send_html(
+                        send_content_html(
                             bot,
-                            &state.metrics,
+                            state,
                             chat_id,
                             thread_id,
                             Some(msg.id),
@@ -649,9 +649,9 @@ pub async fn handle_quote_pack_command(
                         .await?;
                     }
                     LinkPackOutcome::Reactivated(pack) => {
-                        send_html(
+                        send_content_html(
                             bot,
-                            &state.metrics,
+                            state,
                             chat_id,
                             thread_id,
                             Some(msg.id),
@@ -950,7 +950,7 @@ async fn publish_pack_confirmation(
     {
         return Ok(());
     }
-    send_html(bot, &state.metrics, chat_id, thread_id, None, html)
+    send_content_html(bot, state, chat_id, thread_id, None, html)
         .await
         .map(|_| ())
 }
