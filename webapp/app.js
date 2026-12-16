@@ -1,9 +1,15 @@
 const tg = window.Telegram?.WebApp;
+function syncColorScheme() {
+  const scheme = tg?.colorScheme || (window.matchMedia?.('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+  document.documentElement.dataset.scheme = scheme;
+}
+syncColorScheme();
 if (tg) {
   tg.ready();
   tg.expand();
   try {
     tg.disableVerticalSwipes?.();
+    tg.onEvent?.('themeChanged', syncColorScheme);
   } catch (_) {}
 }
 

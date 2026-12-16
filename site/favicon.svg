@@ -1,13 +1,29 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#0ea5e9"/>
-      <stop offset="100%" stop-color="#2563eb"/>
-    </linearGradient>
-  </defs>
-  <rect width="64" height="64" rx="16" fill="url(#bg)"/>
-  <path d="M16 20c0-3.3 2.7-6 6-6h20c3.3 0 6 2.7 6 6v16c0 3.3-2.7 6-6 6H29l-9 8v-8h2c-3.3 0-6-2.7-6-6V20z" fill="#ffffff"/>
-  <rect x="23" y="23" width="18" height="4" rx="2" fill="#0f172a"/>
-  <rect x="23" y="31" width="12" height="4" rx="2" fill="#2563eb"/>
-  <circle cx="43" cy="21" r="6" fill="#f59e0b" stroke="#0f172a" stroke-width="2"/>
+  <style>
+    .head { fill: #16171C; stroke: #2B3340; stroke-width: 1.8; stroke-linejoin: round; }
+    .ear-in { fill: #2E252B; }
+    .eye { fill: #9EF0D2; }
+    .pupil { fill: #0B0C0F; }
+    .catch { fill: #FFFFFF; }
+    .nose { fill: #3B4150; }
+    @media (prefers-color-scheme: dark) {
+      .head { stroke: #9EF0D2; stroke-width: 2.2; }
+    }
+  </style>
+  <!-- Pointed tufted ears + chubby round cat head silhouette -->
+  <path class="head" d="M12 10 L17 15 L23 21 C26 19.6 29 19 32 19 C35 19 38 19.6 41 21 L47 15 L52 10 L50 18 L51 28 C55.5 32.5 57.5 38 56.5 43.5 C55.2 51 45.8 56 32 56 C18.2 56 8.8 51 7.5 43.5 C6.5 38 8.5 32.5 13 28 L14 18 Z"/>
+  <!-- Subtle inner ears -->
+  <path class="ear-in" d="M15.5 17.5 L22 23.5 L16 26.5 Z"/>
+  <path class="ear-in" d="M48.5 17.5 L42 23.5 L48 26.5 Z"/>
+  <!-- Expressive deadpan almond eyes (slightly lowered upper lid) -->
+  <path class="eye" d="M15.5 34.5 C19.5 32.8 25.5 33.4 27.8 36.2 C26.2 40.4 20.4 41.6 16.5 39.2 C15.2 38.2 14.9 36 15.5 34.5 Z"/>
+  <path class="eye" d="M48.5 34.5 C44.5 32.8 38.5 33.4 36.2 36.2 C37.8 40.4 43.6 41.6 47.5 39.2 C48.8 38.2 49.1 36 48.5 34.5 Z"/>
+  <!-- Vertical pupils -->
+  <ellipse class="pupil" cx="22.3" cy="36.8" rx="2.3" ry="3.3"/>
+  <ellipse class="pupil" cx="41.7" cy="36.8" rx="2.3" ry="3.3"/>
+  <!-- Single top-left catchlight in each eye -->
+  <circle class="catch" cx="20.6" cy="35.5" r="1.15"/>
+  <circle class="catch" cx="40.0" cy="35.5" r="1.15"/>
+  <!-- Small charcoal nose -->
+  <path class="nose" d="M29.4 43.5 Q32 42.7 34.6 43.5 L32 46.2 Z"/>
 </svg>

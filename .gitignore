@@ -12,8 +12,11 @@ output/
 !tests/fixtures/*.webp
 !assets/daily_badges/*.webp
 !docs/diagrams/*.png
+!docs/assets/*.png
 !site/*.png
 !site/assets/img/*.webp
 !site/assets/img/*.png
 !webapp/assets/*.webp
+__pycache__/
+*.py[cod]
 .DS_Store

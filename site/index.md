@@ -30,7 +30,7 @@ Try it · Send `/stat` for group activity with period tabs, `/me` for your own c
 - Tap the Card button under `/me` to render a dark-glass PNG summary card on demand.
 - In a DM with the bot, `/me` aggregates your stats across shared groups.
 - Word counts skip commands, links, and short filler words so `/top` stays readable.
-- Admins toggle the Stats module and Sunday weekly chat digest (20:00 chat time) in private `/settings`.
+- Admins toggle the Stats module, daily 21:55 chat summaries, and Sunday weekly digests (20:00 chat time) in private `/settings`.
 
 ### Reputation (`#reputation`)
 
@@ -46,7 +46,7 @@ Try it · Reply to any message with `+`, `-`, `+3`, or `5/10`, react with 👍 o
 
 ### Quotes & Stickers (`#quotes`)
 
-Turn chat moments into crisp quote stickers rendered directly on CPU. Every group sticker replies to the original message, removes the `/q` trigger when cleanup is on, and adds quick Story, PNG, and Save-to-Pack buttons.
+Turn chat moments into crisp quote stickers rendered directly on CPU. Every group sticker replies to the original message, removes the `/q` trigger when cleanup is on, and adds a cross-client controls panel (including native macOS Telegram) with Story, PNG, and Save-to-Pack buttons.
 
 Try it · Reply `/q` to any memorable message (or `/q 3` to chain three messages) to turn it into a tight WebP sticker.
 
@@ -94,27 +94,27 @@ Try it · Fetch a Russian joke with `/anek` (or `/anek best`), pull a GIF with `
 
 ### Mini App & Quiz (`#miniapp`)
 
-An optional Telegram Mini App embedded inside the same Rust binary: play a daily Wordle-style Guess the Quote round from your chat's own lore, or explore period stats, top members, a 7x24 activity heatmap, and shareable personal PNG cards.
+A Telegram Mini App embedded inside the same Rust binary: daily Guess the Quote and group games, period stats, reputation, Gold Pool quote search, privacy controls, and admin settings in one interface.
 
-Try it · Run `/app` in any group where Mini App is enabled to open Guess the Quote and Chat Wrapped directly over the chat.
+Try it · Run `/app` in any group to open the 5-tab Mini App (Home, Stats, Play, Quotes, More) directly over the chat.
 
+- Five tabs (Home, Stats, Play, Quotes, More) bring stats, reputation, daily games, `/nomat`, quote search, `/privacy`, and `/admin/settings` into one native HUD.
 - Daily 5-quote rounds use the same deterministic seed for every member, with speed bonus, streaks, 50/50 hints, and anti-copy QuotLy glass cards.
 - Party mode adds unlimited 3-life runs with Gold Pool (stickerpack quotes, available even with `archive_texts = FALSE`), Fresh, and Archaeology filters.
-- Wrapped stats include word category leaderboards and a per-chat Gold Pool quote search with one-tap sticker sharing back to the chat.
-- Privacy stays fail-closed: `initData` HMAC verification, live `getChatMember` checks, `/quiz_off` personal opt-out, and instant `/forget_me` scrubbing.
-- Enabled as the 7th independent module in `/settings` (off by default in brand-new groups); admins can also toggle the quiz profanity filter.
+- Privacy stays fail-closed: `initData` HMAC verification, live `getChatMember` checks, `/quiz_off` opt-out, and instant `/forget_me` scrubbing (including quote sticker contexts).
+- `/app` lives in the Core module and respects per-module toggles; admins can manage chat settings directly inside the Mini App or in private `/settings`.
 
 ### Bot & Privacy (`#core`)
 
-New groups start clean with Stats, Quotes, and Reputation enabled; admins turn other modules on or off in a private DM panel so group chats stay uncluttered. Phone numbers from contacts and exact GPS coordinates from shared locations are never written to the database.
+New groups start clean with Stats, Quotes, and Reputation enabled; admins turn other modules on or off in private `/settings` or the Mini App so group chats stay uncluttered. Phone numbers from contacts and exact GPS coordinates from shared locations are never written to the database.
 
-Try it · Open `/help` for the module menu with quick-launch buttons, `/settings` for private admin controls in DM, or `/privacy` for data rules.
+Try it · Open `/help` for the module menu with quick-launch buttons, `/app` for the Mini App, `/settings` for private admin controls, or `/privacy` for data rules.
 
-- Private `/settings` moves every admin toggle into DM with the bot and posts a short grouped audit summary back to the chat.
+- Universal DB-backed auto-cleanup removes untouched group bot replies after 7 minutes and their trigger commands 20 seconds later. Any reaction, reply, or content button tap cancels deletion.
+- Private `/settings` and `/app` use Bot API 10.2 user-only ephemeral replies (with safe fallback) and a one-shot Share-to-Chat button for private responses.
+- Daily 21:55 chat summaries (computed locally from PostgreSQL without external LLMs) and Sunday 20:00 weekly digests keep active groups recapped without noise.
 - Any member can wipe all of their archived message texts in a chat (or pick a chat in DM) with `/forget_me` while keeping aggregate counters intact.
-- Noisy replies and their trigger commands auto-delete after 45 seconds by default; interactive menus stay open for at least two minutes after the last tap.
-- Weekly Sunday digests (20:00 chat time) summarize active chats using only enabled modules and stay silent in quiet groups.
-- Admins configure modules, privacy, auto-cleanup, home topic, digests, and cooldowns from private `/settings` (or `/privacy`, `/cleanup`, `/cooldown`, `/changelog_post`).
+- Admins configure modules, privacy, auto-cleanup, daily summaries, home topic, digests, and cooldowns from private `/settings` or the Mini App.
 
 ## Complete command reference grouped by module
 
@@ -152,7 +152,6 @@ Try it · Open `/help` for the module menu with quick-launch buttons, `/settings
 | `/gif` | Jokes & Memes | Everyone | Send an approved GIF from the shared server pool (`/gif new` for unrated voting). |
 | `/gif_off` | Jokes & Memes | Admin | Disable or re-enable GIF commands in the group. |
 | `/sticker` | Jokes & Memes | Everyone | Send a sticker from the chat pool (`/sticker top` for frequent stickers). |
-| `/app` | Mini App & Quiz | Everyone | Open the Telegram Mini App (Guess the Quote game and Chat Wrapped stats). |
 | `/quiz_off` | Mini App & Quiz | Everyone | Opt your messages out of (or back into) the Guess the Quote game. |
 | `/start` | Bot & Privacy | Everyone | Show the welcome card in a group or quick guide in DM. |
 | `/help` | Bot & Privacy | Everyone | Open the interactive module menu with quick-launch buttons. |
@@ -164,6 +163,7 @@ Try it · Open `/help` for the module menu with quick-launch buttons, `/settings
 | `/privacy` | Bot & Privacy | Everyone | Inspect or change text archiving, stats-only mode, and wipe-on-leave. |
 | `/forget_me` | Bot & Privacy | Everyone | Erase all of your archived message texts in the current chat (or pick a chat in DM). |
 | `/cleanup` | Bot & Privacy | Everyone | Inspect or configure the auto-delete timer for noisy bot replies. |
+| `/app` | Bot & Privacy | Everyone | Open the Telegram Mini App (Guess the Quote game and Chat Wrapped stats). |
 
 ## Self-hosting and technical stack
 

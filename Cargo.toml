@@ -1,6 +1,6 @@
 [package]
 name = "slovobot-pro"
-version = "1.7.3"
+version = "1.8.0"
 edition = "2024"
 description = "Rust Telegram bot combining Slovobot analytics, reputation, toxic hidden mechanics, anti-profanity, jokes, media pools, and native QuotLy quote rendering"
 license = "MIT"

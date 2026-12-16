@@ -378,18 +378,35 @@ html, body {
   display: flex;
   align-items: center;
   gap: 14px;
-  background: linear-gradient(135deg, rgba(59, 130, 246, 0.16), rgba(139, 92, 246, 0.14));
-  border: 1px solid var(--border);
+  background: linear-gradient(135deg, rgba(158, 240, 210, 0.14), rgba(59, 130, 246, 0.12));
+  border: 1px solid rgba(158, 240, 210, 0.28);
   border-radius: 18px;
   padding: 16px;
   margin-bottom: 12px;
 }
 
 .hero-mascot {
-  width: 68px;
-  height: 68px;
+  width: 74px;
+  height: 74px;
   object-fit: contain;
   flex-shrink: 0;
+  filter: drop-shadow(0 6px 14px rgba(0, 0, 0, 0.18));
+}
+
+[data-scheme="dark"] .hero-mascot {
+  filter: drop-shadow(0 0 1px rgba(158, 240, 210, 0.55))
+          drop-shadow(0 0 16px rgba(158, 240, 210, 0.24));
+}
+
+.empty-box img,
+.empty-state img {
+  filter: drop-shadow(0 6px 14px rgba(0, 0, 0, 0.18));
+}
+
+[data-scheme="dark"] .empty-box img,
+[data-scheme="dark"] .empty-state img {
+  filter: drop-shadow(0 0 1px rgba(158, 240, 210, 0.5))
+          drop-shadow(0 0 14px rgba(158, 240, 210, 0.22));
 }
 
 .hud-grid {

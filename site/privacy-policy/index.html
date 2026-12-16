@@ -57,7 +57,7 @@
   <main id="main">
     <article class="wrap policy-article">
       <h1>Privacy Policy</h1>
-      <p class="sub-cta">Last updated 2026-12-14 (Slovobot v1.7.3)</p>
+      <p class="sub-cta">Last updated 2026-12-17 (Slovobot v1.8.0)</p>
       <h2>1. Scope and operator</h2>
       <p>This policy covers the hosted Telegram bot <code>@slovobot_pro_bot</code> operated by Alexander Goncharov (<code>websanya</code>). If you run your own self-hosted copy from GitHub, your server operator controls that database.</p>
       <p>Contact the operator directly via <a href="https://t.me/websanya">Telegram</a> for privacy or full data-deletion requests. Use <a href="https://github.com/websanya/slovobot-pro/security">GitHub Security Advisories</a> only for security vulnerability reports.</p>
@@ -66,7 +66,7 @@
       <p>Media files are not bulk-mirrored to disk. Assets for quote stickers are fetched from Telegram on demand and kept only briefly in bounded cache. GIFs shared in groups feed the server-wide GIF pool (<code>GIF_POOL_SCOPE=global</code>), while stickers stay scoped per chat.</p>
       <h2>3. Third-party processors and what is never stored</h2>
       <p>Phone numbers from shared Telegram contacts and exact GPS coordinates from shared locations are stripped and never written to PostgreSQL. Plain-text messages remain subject to group archiving unless stats-only mode is enabled.</p>
-      <p>All bot traffic passes through Telegram Bot API. If the optional <code>/ia</code> command is configured with an OpenAI-compatible API key, only the prompt topic sent to <code>/ia</code> is forwarded to that configured model provider. The bot does not sell data or run ad trackers.</p>
+      <p>All bot traffic passes through Telegram Bot API. Daily 21:55 chat summaries and weekly digests are computed strictly locally in PostgreSQL from aggregate counters and top words, without sending chat messages to any external AI or LLM. If the optional <code>/ia</code> command is configured with an OpenAI-compatible API key, only the prompt topic sent to <code>/ia</code> is forwarded to that configured model provider. The bot does not sell data or run ad trackers.</p>
       <h2>4. Your controls inside Telegram</h2>
       <p>Any chat member can run <code>/forget_me</code> in a group to immediately erase all of their archived message texts in that chat while preserving aggregate counters. User ID and display name records for counters can be removed by contacting the operator.</p>
       <p>Group administrators can run <code>/privacy</code> to switch the chat to stats-only mode (stopping text archiving), wipe archived message texts for the chat on demand, or enable automatic archive redaction if the bot is removed from the group.</p>

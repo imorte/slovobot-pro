@@ -18,9 +18,9 @@ CARGO_PATH = ROOT / "Cargo.toml"
 CHANGELOG_PATH = ROOT / "CHANGELOG.md"
 MODULES_PATH = SITE_DIR / "modules.json"
 
-VERSION = "1.7.3"
-RELEASE_DATE = "2026-12-15"
-PRIVACY_UPDATED = "2026-12-14"
+VERSION = "1.8.0"
+RELEASE_DATE = "2026-12-17"
+PRIVACY_UPDATED = "2026-12-17"
 FIRST_PUBLISHED = "2026-12-06"
 
 REPO_URL = "https://github.com/websanya/slovobot-pro"
@@ -76,7 +76,7 @@ MODULE_DETAILS = {
                 "In a DM with the bot, `/me` aggregates your stats across shared groups.",
                 "Word counts skip commands, links, and short filler words so `/top` stays readable.",
             ],
-            "admin_note": "Admins toggle the Stats module and Sunday weekly chat digest (20:00 chat time) in private `/settings`.",
+            "admin_note": "Admins toggle the Stats module, daily 21:55 chat summaries, and Sunday weekly digests (20:00 chat time) in private `/settings`.",
         },
         "reputation": {
             "try_now": "Reply to any message with `+`, `-`, `+3`, or `5/10`, react with 👍 or 👎, then check `/rating`.",
@@ -96,7 +96,7 @@ MODULE_DETAILS = {
             "try_now": "Reply `/q` to any memorable message (or `/q 3` to chain three messages) to turn it into a tight WebP sticker.",
             "body": (
                 "Turn chat moments into crisp quote stickers rendered directly on CPU. "
-                "Every group sticker replies to the original message, removes the `/q` trigger when cleanup is on, and adds quick Story, PNG, and Save-to-Pack buttons."
+                "Every group sticker replies to the original message, removes the `/q` trigger when cleanup is on, and adds a cross-client controls panel (including native macOS Telegram) with Story, PNG, and Save-to-Pack buttons."
             ),
             "items": [
                 "Five unique member votes (or one admin tap) save any `/q` quote straight into the group's sticker pack.",
@@ -147,32 +147,32 @@ MODULE_DETAILS = {
             "admin_note": "Admins can turn group GIF commands off or back on with `/gif_off`, or disable the whole module in private `/settings`.",
         },
         "miniapp": {
-            "try_now": "Run `/app` in any group where Mini App is enabled to open Guess the Quote and Chat Wrapped directly over the chat.",
+            "try_now": "Run `/app` in any group to open the 5-tab Mini App (Home, Stats, Play, Quotes, More) directly over the chat.",
             "body": (
-                "An optional Telegram Mini App embedded inside the same Rust binary: play a daily Wordle-style Guess the Quote round from your chat's own lore, "
-                "or explore period stats, top members, a 7x24 activity heatmap, and shareable personal PNG cards."
+                "A Telegram Mini App embedded inside the same Rust binary: daily Guess the Quote and group games, period stats, reputation, "
+                "Gold Pool quote search, privacy controls, and admin settings in one interface."
             ),
             "items": [
+                "Five tabs (Home, Stats, Play, Quotes, More) bring stats, reputation, daily games, `/nomat`, quote search, `/privacy`, and `/admin/settings` into one native HUD.",
                 "Daily 5-quote rounds use the same deterministic seed for every member, with speed bonus, streaks, 50/50 hints, and anti-copy QuotLy glass cards.",
                 "Party mode adds unlimited 3-life runs with Gold Pool (stickerpack quotes, available even with `archive_texts = FALSE`), Fresh, and Archaeology filters.",
-                "Wrapped stats include word category leaderboards and a per-chat Gold Pool quote search with one-tap sticker sharing back to the chat.",
-                "Privacy stays fail-closed: `initData` HMAC verification, live `getChatMember` checks, `/quiz_off` personal opt-out, and instant `/forget_me` scrubbing.",
+                "Privacy stays fail-closed: `initData` HMAC verification, live `getChatMember` checks, `/quiz_off` opt-out, and instant `/forget_me` scrubbing (including quote sticker contexts).",
             ],
-            "admin_note": "Enabled as the 7th independent module in `/settings` (off by default in brand-new groups); admins can also toggle the quiz profanity filter.",
+            "admin_note": "`/app` lives in the Core module and respects per-module toggles; admins can manage chat settings directly inside the Mini App or in private `/settings`.",
         },
         "core": {
-            "try_now": "Open `/help` for the module menu with quick-launch buttons, `/settings` for private admin controls in DM, or `/privacy` for data rules.",
+            "try_now": "Open `/help` for the module menu with quick-launch buttons, `/app` for the Mini App, `/settings` for private admin controls, or `/privacy` for data rules.",
             "body": (
-                "New groups start clean with Stats, Quotes, and Reputation enabled; admins turn other modules on or off in a private DM panel so group chats stay uncluttered. "
+                "New groups start clean with Stats, Quotes, and Reputation enabled; admins turn other modules on or off in private `/settings` or the Mini App so group chats stay uncluttered. "
                 "Phone numbers from contacts and exact GPS coordinates from shared locations are never written to the database."
             ),
             "items": [
-                "Private `/settings` moves every admin toggle into DM with the bot and posts a short grouped audit summary back to the chat.",
+                "Universal DB-backed auto-cleanup removes untouched group bot replies after 7 minutes and their trigger commands 20 seconds later. Any reaction, reply, or content button tap cancels deletion.",
+                "Private `/settings` and `/app` use Bot API 10.2 user-only ephemeral replies (with safe fallback) and a one-shot Share-to-Chat button for private responses.",
+                "Daily 21:55 chat summaries (computed locally from PostgreSQL without external LLMs) and Sunday 20:00 weekly digests keep active groups recapped without noise.",
                 "Any member can wipe all of their archived message texts in a chat (or pick a chat in DM) with `/forget_me` while keeping aggregate counters intact.",
-                "Noisy replies and their trigger commands auto-delete after 45 seconds by default; interactive menus stay open for at least two minutes after the last tap.",
-                "Weekly Sunday digests (20:00 chat time) summarize active chats using only enabled modules and stay silent in quiet groups.",
             ],
-            "admin_note": "Admins configure modules, privacy, auto-cleanup, home topic, digests, and cooldowns from private `/settings` (or `/privacy`, `/cleanup`, `/cooldown`, `/changelog_post`).",
+            "admin_note": "Admins configure modules, privacy, auto-cleanup, daily summaries, home topic, digests, and cooldowns from private `/settings` or the Mini App.",
         },
     },
     "ru": {
@@ -188,7 +188,7 @@ MODULE_DETAILS = {
                 "В личке с ботом команда `/me` собирает сводку по всем общим чатам.",
                 "Словарь пропускает команды, ссылки и служебные слова, поэтому `/top` остается живым.",
             ],
-            "admin_note": "Админы включают или выключают модуль и воскресный дайджест чата (20:00) в приватной панели `/settings`.",
+            "admin_note": "Админы включают или выключают модуль, ежедневные итоги дня в 21:55 и воскресный дайджест чата (20:00) в приватной панели `/settings`.",
         },
         "reputation": {
             "try_now": "Ответьте на сообщение `+`, `-`, `+3` или `5/10`, поставьте реакцию 👍 или 👎 и откройте `/rating`.",
@@ -208,7 +208,7 @@ MODULE_DETAILS = {
             "try_now": "Ответьте `/q` на легендарное сообщение (или `/q 3` на цепочку из трех постов), чтобы получить компактный WebP-стикер.",
             "body": (
                 "Превращает лучшие реплики чата в стикеры прямо на CPU без браузера и сторонних сервисов. "
-                "Стикер отвечает прямо на исходное сообщение, убирает лишнюю команду `/q` и добавляет кнопки Story, PNG и «В пак»."
+                "Стикер отвечает прямо на исходное сообщение, убирает лишнюю команду `/q` и выводит панель кнопок Story, PNG и «В пак» (работает одинаково и на нативном Telegram для macOS)."
             ),
             "items": [
                 "Пять голосов участников (или один клик админа) добавляют цитату прямо в стикерпак группы.",
@@ -260,32 +260,32 @@ MODULE_DETAILS = {
             "admin_note": "Админы отключают гифки командой `/gif_off` или выключают весь модуль целиком в приватной панели `/settings`.",
         },
         "miniapp": {
-            "try_now": "Отправьте `/app` в группе, чтобы открыть игру «Угадай цитату» и вкладку «Статистика / Wrapped» прямо поверх чата.",
+            "try_now": "Отправьте `/app` в группе, чтобы открыть 5-вкладочный Mini App (Сегодня, Статистика, Игры, Цитаты, Еще) прямо поверх чата.",
             "body": (
-                "Опциональный Telegram Mini App внутри того же Rust-бинаря: ежедневная викторина по цитатам вашего чата, бесконечный режим Пати "
-                "и интерактивная сводка с тепловой картой активности и PNG-карточкой."
+                "Telegram Mini App внутри того же Rust-бинаря: сводка дня, статистика и репутация, викторина «Угадай цитату» и ежедневные игры, "
+                "поиск по Золотому фонду цитат, приватность и настройки админа в одном интерфейсе."
             ),
             "items": [
+                "Пять вкладок («Сегодня», «Статистика», «Игры», «Цитаты», «Еще») собирают статистику, репутацию, `/nomat`, игры дня, цитаты, `/privacy` и `/admin/settings` в одном нативном HUD.",
                 "«Цитата дня» дает 5 общих вопросов на весь чат, бонусы за скорость и серии, подсказку 50/50 и карточки QuotLy без имени автора.",
                 "Режим Пати работает на 3 жизни с фильтрами «Золотой фонд» (стикерпаки работают даже при выключенном архиве текстов), «Свежак» и «Археология».",
-                "Во вкладке «Статистика» доступны рейтинги по категориям слов и поиск по Золотому фонду цитат чата с отправкой стикера в один клик.",
-                "Доступ fail-closed: проверка `initData` по HMAC-SHA256, живой `getChatMember`, личный отказ `/quiz_off` и мгновенная очистка по `/forget_me`.",
+                "Доступ fail-closed: проверка `initData` по HMAC-SHA256, живой `getChatMember`, личный отказ `/quiz_off` и мгновенная очистка по `/forget_me` (включая контекст цитат).",
             ],
-            "admin_note": "Отдельный 7-й модуль в `/settings` (в новых чатах выключен по умолчанию); админ может включить фильтр мата для вопросов.",
+            "admin_note": "Команда `/app` перенесена в базовый модуль и учитывает включенные модули чата; админы могут менять настройки прямо в Mini App или в `/settings`.",
         },
         "core": {
-            "try_now": "Откройте `/help` для выбора модуля с кнопками запуска, `/settings` для настроек в личке или `/privacy` для проверки архива.",
+            "try_now": "Откройте `/help` для выбора модуля с кнопками запуска, `/app` для Mini App, `/settings` для настроек в личке или `/privacy` для проверки архива.",
             "body": (
-                "Новые чаты стартуют с тремя базовыми модулями (статистика, цитаты и репутация), а остальные админ включает в личке с ботом, не засоряя переписку. "
+                "Новые чаты стартуют с тремя базовыми модулями (статистика, цитаты и репутация), а остальные админ включает в личке с ботом или в Mini App, не засоряя переписку. "
                 "Телефоны из контактов и точные координаты геолокаций в базу не записываются."
             ),
             "items": [
-                "Команда `/settings` открывает всю панель управления в личке и шлет в группу короткую сводку изменений.",
+                "Универсальное автоудаление убирает любые сообщения бота в группе через 7 минут без взаимодействия, а вызвавшую их команду через 20 секунд после этого. Реакция, ответ или нажатие кнопки контента отменяют удаление.",
+                "Приватные ответы (`/app`, `/settings`) используют Bot API 10.2 ephemeral-сообщения (с безопасным фолбэком) и одноразовую кнопку «Поделиться в чат».",
+                "Ежедневное саммари чата в 21:55 (считается локально по PostgreSQL без внешних LLM) и воскресный дайджест в 20:00 подводят итоги только по активным чатам.",
                 "Любой участник стирает тексты своих сообщений командой `/forget_me` в группе или через выбор чата в личке, не ломая общую статистику.",
-                "Шумные ответы и сами команды-триггеры удаляются через 45 секунд по умолчанию, а открытые меню живут минимум две минуты после нажатия.",
-                "Воскресный дайджест (20:00) подводит итоги недели только по включенным модулям и не беспокоит тихие чаты.",
             ],
-            "admin_note": "Админы управляют модулями, приватностью, автоочисткой, темой форума, дайджестом и кулдаунами через `/settings` (или `/privacy`, `/cleanup`, `/cooldown`, `/changelog_post`).",
+            "admin_note": "Админы управляют модулями, приватностью, автоочисткой, саммари в 21:55, темой форума, дайджестом и кулдаунами через `/settings` или Mini App.",
         },
     },
 }
@@ -399,7 +399,7 @@ CONTENT = {
         "privacy_href": "privacy-policy/",
         "md_href": "index.md",
         "og_image": f"{BASE_URL}og-image.png",
-        "og_alt": "Slovobot open-source Telegram group bot with sample quote and daily award stickers",
+        "og_alt": "Slovobot open-source Telegram group bot featuring its black cat mascot, quote stickers, and Mini App",
         "title": "Slovobot, an Open-Source Telegram Bot for Group Chats",
         "description": "Free MIT-licensed Telegram group bot. Modular stats, reputation votes, native quote stickers, daily awards, auto-cleanup, and privacy controls.",
         "brand": "Slovobot",
@@ -582,7 +582,7 @@ CONTENT = {
         "privacy_href": "privacy-policy/",
         "md_href": "index.md",
         "og_image": f"{BASE_URL}og-image-ru.png",
-        "og_alt": "Словобот, открытый Telegram-бот для групповых чатов с примерами стикеров игр дня",
+        "og_alt": "Словобот, открытый Telegram-бот для групповых чатов с черной кошкой-маскотом, стикерами и Mini App",
         "title": "Словобот, бесплатный Telegram-бот для групповых чатов",
         "description": "Бесплатный Telegram-бот для групп. Статистика, репутация, цитаты-стикеры, игры дня, автоочистка чата и настройки приватности.",
         "brand": "Словобот",
@@ -796,7 +796,7 @@ PRIVACY_CONTENT = {
                 "3. Third-party processors and what is never stored",
                 [
                     "Phone numbers from shared Telegram contacts and exact GPS coordinates from shared locations are stripped and never written to PostgreSQL. Plain-text messages remain subject to group archiving unless stats-only mode is enabled.",
-                    "All bot traffic passes through Telegram Bot API. If the optional `/ia` command is configured with an OpenAI-compatible API key, only the prompt topic sent to `/ia` is forwarded to that configured model provider. The bot does not sell data or run ad trackers.",
+                    "All bot traffic passes through Telegram Bot API. Daily 21:55 chat summaries and weekly digests are computed strictly locally in PostgreSQL from aggregate counters and top words, without sending chat messages to any external AI or LLM. If the optional `/ia` command is configured with an OpenAI-compatible API key, only the prompt topic sent to `/ia` is forwarded to that configured model provider. The bot does not sell data or run ad trackers.",
                 ],
             ),
             (
@@ -855,7 +855,7 @@ PRIVACY_CONTENT = {
                 "3. Сторонние сервисы и что бот никогда не записывает",
                 [
                     "Номера телефонов из пересланных контактов и точные GPS-координаты геолокаций отбрасываются и в базу PostgreSQL не попадают. Обычные текстовые сообщения попадают в архив чата, пока админ не включил режим только статистики.",
-                    "Весь обмен идет через Telegram Bot API. Если на сервере настроен ключ OpenAI-совместимого API для команды `/ia`, стороннему провайдеру передается только текст темы из вызова `/ia`. Бот не продает данные и не использует рекламные трекеры.",
+                    "Весь обмен идет через Telegram Bot API. Ежедневное саммари в 21:55 и воскресный дайджест считаются строго локально в PostgreSQL по счетчикам и частым словам, без отправки переписки во внешние ИИ или LLM. Если на сервере настроен ключ OpenAI-совместимого API для команды `/ia`, стороннему провайдеру передается только текст темы из вызова `/ia`. Бот не продает данные и не использует рекламные трекеры.",
                 ],
             ),
             (
@@ -1321,6 +1321,9 @@ def render_page(data: dict, modules_data: dict) -> str:
           </p>{lang_notice_html}
         </div>
         <div class="hero-stage">
+          <div class="hero-mascot-wrap">
+            <img class="hero-mascot-img" src="{ab}assets/img/mascot-cat.webp" alt="{html.escape(data["brand"], quote=True)}" width="512" height="512" fetchpriority="high" decoding="async">
+          </div>
           <div class="hero-stickers">
 {stickers_html}
           </div>

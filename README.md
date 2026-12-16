@@ -1,18 +1,30 @@
-# Словобот (`slovobot-pro`)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/mascot-dark.png">
+    <img src="docs/assets/mascot-light.png" width="160" alt="Маскот Словобот, черная кошка">
+  </picture>
+</p>
 
-[![CI](https://github.com/websanya/slovobot-pro/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/websanya/slovobot-pro/actions/workflows/ci.yml)
-[![Security](https://github.com/websanya/slovobot-pro/actions/workflows/security.yml/badge.svg?branch=main)](https://github.com/websanya/slovobot-pro/actions/workflows/security.yml)
-[![Release](https://img.shields.io/github/v/release/websanya/slovobot-pro)](https://github.com/websanya/slovobot-pro/releases/latest)
-[![Container](https://img.shields.io/badge/GHCR-container-2188ff)](https://github.com/websanya/slovobot-pro/pkgs/container/slovobot-pro)
-[![License](https://img.shields.io/github/license/websanya/slovobot-pro)](LICENSE)
+<h1 align="center">Словобот (<code>slovobot-pro</code>)</h1>
 
-[Сайт на русском](https://websanya.github.io/slovobot-pro/ru/) · [English site](https://websanya.github.io/slovobot-pro/) · [Добавить бота в чат](https://t.me/slovobot_pro_bot?startgroup=landing&admin=delete_messages)
+<p align="center">
+  <a href="https://github.com/websanya/slovobot-pro/actions/workflows/ci.yml"><img src="https://github.com/websanya/slovobot-pro/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="https://github.com/websanya/slovobot-pro/actions/workflows/security.yml"><img src="https://github.com/websanya/slovobot-pro/actions/workflows/security.yml/badge.svg?branch=main" alt="Security"></a>
+  <a href="https://github.com/websanya/slovobot-pro/releases/latest"><img src="https://img.shields.io/github/v/release/websanya/slovobot-pro" alt="Release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/websanya/slovobot-pro" alt="License"></a>
+</p>
+
+<p align="center">
+  <a href="https://websanya.github.io/slovobot-pro/ru/">Сайт на русском</a> ·
+  <a href="https://websanya.github.io/slovobot-pro/">English site</a> ·
+  <a href="https://t.me/slovobot_pro_bot?startgroup=landing&admin=delete_messages">Добавить бота в чат</a>
+</p>
 
 Открытый Telegram-бот для групповых чатов на Rust (`teloxide` + PostgreSQL 19 + нативный рендер `tiny-skia` / `cosmic-text` / `webp`). Объединяет статистику и репутацию в духе `@Slov0bot`, генератор цитат **QuotLy** (`@QuotLyBot`) и ежедневные игры со стикерами в одном контейнере.
 
 ## Возможности
 
-`/help` открывает модульный каталог команд, `/settings` открывает приватную панель настроек группы в ЛС, а `/changelog` показывает историю версий.
+`/help` открывает модульный каталог команд с кнопками быстрого запуска, `/app` открывает 5-вкладочный Mini App, `/settings` открывает приватную панель настроек группы в ЛС, а `/changelog` показывает историю версий. Все групповые сообщения бота без взаимодействия автоматически удаляются через 7 минут (а вызвавшая их команда через 20 секунд после последнего сообщения бота); любая реакция, ответ или кнопка контента отменяют удаление. В 21:55 по времени чата бот может присылать локальное саммари дня.
 
 ### Аналитика и история чата (PostgreSQL 19, бессрочный архив)
 - `/stat` показывает статистику группы (сообщения, стикеры, GIF, видео, фото, голосовые, файлы, рейтинг активности, период наблюдения).
@@ -46,10 +58,10 @@
 - `/gif [1-12]`, `/gif new [1-12]`, `/gif_off`, `/sticker [1-12]`, `/sticker new [1-12]` берут гифки из общего серверного пула (`GIF_POOL_SCOPE=global` по умолчанию) и стикеры из пула чата (`MEDIA_POOL_SCOPE=chat`) с кнопками оценки и переключения.
 
 ### Telegram Mini App (`/app` и `/quiz_off`)
-- `/app` открывает встроенное веб-приложение прямо поверх чата по подписанной ссылке Direct Link (`WEBAPP_ENABLED=true`, 7-й независимый модуль `module_miniapp` в `/settings`).
-- Вкладка **«Угадай цитату»**: ежедневный раунд «Цитата дня» из 5 цитат (один на чат в сутки, общий рейтинг дня и тихий вечерний итог в 21:00 при >= 3 игроках) и режим «Пати» на 3 жизни с фильтрами «Золотой фонд» (цитаты из стикерпаков чата работают даже при `archive_texts = false`), «Свежак» и «Археология», подсказкой 50/50 и карточками цитат через нативный `QuoteRenderer`.
-- Вкладка **«Статистика / Wrapped»**: сводка чата за периоды `Сегодня / 7 дней / 30 дней / Все время`, топ участников, топ слов, топ репутации, тепловая карта активности 7x24 и личная dark-glass PNG-карточка с кнопкой «Поделиться в чат».
-- `/quiz_off` включает или отключает личный opt-out: цитаты участника перестают попадать в игру «Угадай цитату».
+- `/app` входит в базовый модуль и открывает 5-вкладочный веб-интерфейс прямо поверх чата по подписанной ссылке Direct Link (`WEBAPP_ENABLED=true`).
+- Вкладки **«Сегодня»**, **«Статистика»** (сводка, тепловая карта 7x24, репутация, PNG-карточка), **«Игры»** («Угадай цитату» дня и Пати, `/human`, `/pidor`, `/nomat`), **«Цитаты»** (поиск по Золотому фонду стикерпаков) и **«Еще»** (`/privacy`, `/quiz_off`, `/forget_me`, панель `/admin/settings` для админов).
+- Приватные ответы в группах используют Bot API 10.2 ephemeral-сообщения (с безопасным фолбэком) и одноразовую кнопку «Поделиться в чат».
+- `/quiz_off` включает или отключает личный opt-out (цитаты участника перестают попадать в игру «Угадай цитату»).
 
 ## Быстрый старт (Docker Compose + PostgreSQL 19)
 

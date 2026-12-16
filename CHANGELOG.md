@@ -2,6 +2,26 @@
 
 Изменения разложены по версиям. Формат опирается на [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), номера версий следуют [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0] - 2026-12-17
+
+### Для пользователей
+
+- Все сообщения бота в группах без взаимодействия удаляются через 7 минут, а команда через 20 секунд; реакция, ответ или кнопка отменяют удаление.
+- Появилось ежедневное саммари чата в 21:55 по времени группы (сообщения, активные участники, частые слова и события дня); настраивается в /settings.
+- Кнопки под стикером цитаты /q выносятся отдельной панелью сразу под стикером и одинаково работают на телефонах, в вебе и в нативном Telegram для macOS.
+- Личные ответы на команды вроде /app и /settings видны только вызвавшему участнику (Bot API 10.2), а под ними появилась одноразовая кнопка «Поделиться в чат».
+- Каталог команд при вводе / и меню /help покрывают все функции бота с быстрым запуском по кнопкам, а команда /app перенесена в базовый набор.
+- Mini App (/app) расширен до 5 вкладок («Сегодня», «Статистика», «Игры», «Цитаты», «Еще») с приватностью, админкой и новым маскотом черной кошки.
+
+### Технические изменения
+
+- Миграция `0023` (`migrations/0023_cleanup_and_daily_summary.sql`): добавлены поля `trigger_message_id`, `group_root_id`, `trigger_delay_secs`, `cancelled` в `bot_event_notice_deletions` и `daily_summary_enabled`, `daily_summary_last_sent_date` в `chats`.
+- Универсальная DB-очередь автоудаления (`CONTENT_AUTO_CLEANUP_SECS = 420`, `TRIGGER_CLEANUP_DELAY_SECS = 20`) в `src/bot/telegram.rs` и всех обработчиках (`outbound.rs`, `schedulers.rs`, `releases.rs`, `daily_games.rs`, `tag_votes.rs`, `taboo.rs`, `packs.rs`, `actions.rs`, `render.rs`) с отменой через рекурсивный CTE и tombstone `cancelled` по реакциям (включая `actor_chat` анонимных админов), ответам и кнопкам контента.
+- Добавлены `run_daily_summary_tick` и `build_daily_summary_html` (`src/bot/schedulers.rs`, локальный расчет по PostgreSQL без внешних LLM) с переключателем в `src/bot/dm_settings.rs`.
+- Реализованы `send_user_only_html` (`ephemeral_message_parameters` Bot API 10.2 с безопасным фолбэком) и `ShareSnapshot` (`sh:<id>`, одноразовый TTL 15 мин) в `src/bot/telegram.rs`, обновлены `setMyCommands` (20/27, с LLM 21/28) и `render_help_page` (`hrun:*`) в `src/bot/modules.rs`.
+- Расширен API Mini App (`src/webapp/hub.rs`, `mod.rs`, `auth.rs`: `/today`, `/reputation`, `/games`, `/games/reg`, `/games/nomat`, `/publish` с общим `CommandCooldowns`, `/quotes`, `/privacy`, `/privacy/quiz-opt-out`, `/privacy/forget-me` с очисткой `quote_sticker_contexts`, `/admin/settings` GET/PATCH) и переписан фронтенд `webapp/` (SafeArea, превью перед публикацией, новые WebP-ассеты маскота).
+- Обновлены лендинг (`scripts/build-site.py`, `site/` EN/RU, `favicon.svg`, `og-image.png`, `og-image-ru.png`, `privacy-policy`), `README.md` и документация (`docs/USER_GUIDE.md`, `docs/ADMIN_GUIDE.md`, `docs/ROADMAP.md`).
+
 ## [1.7.3] - 2026-12-15
 
 ### Для пользователей
