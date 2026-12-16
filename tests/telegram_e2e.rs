@@ -426,7 +426,7 @@ async fn group_anek_collapses_long_jokes_and_cleans_up_errors() {
         assert_eq!(text.contains("<blockquote expandable>"), id == 901);
         assert_eq!(
             cleanup_ttl(ctx.pool(), GROUP, id).await,
-            (id == 902).then_some(120)
+            Some(if id == 901 { 420 } else { 120 })
         );
     }
     source.finish().await;
@@ -3835,8 +3835,8 @@ async fn ephemeral_messages_are_persisted_for_cleanup_but_about_and_stat_are_not
         (906, EventNotice::GifVote, Some(45)),
         (907, EventNotice::StickerVote, Some(45)),
         (908, EventNotice::ToxicRejected, Some(45)),
-        (909, EventNotice::Toxic, None),
-        (910, EventNotice::NoFuck, None),
+        (909, EventNotice::Toxic, Some(420)),
+        (910, EventNotice::NoFuck, Some(420)),
     ] {
         ctx.mock
             .set_response("sendMessage", message(GROUP, id, BOT_ID, "Notice"));
@@ -3864,8 +3864,8 @@ async fn ephemeral_messages_are_persisted_for_cleanup_but_about_and_stat_are_not
     .fetch_all(ctx.pool())
     .await
     .unwrap();
-    // Message 2 is the user's `/commands` trigger command scheduled via paired cleanup.
-    assert_eq!(scheduled, vec![2, 901, 904, 906, 907, 908]);
+    // All group bot messages are persisted for auto-cleanup; trigger command 2 is linked via trigger_message_id on row 901.
+    assert_eq!(scheduled, vec![901, 904, 906, 907, 908, 909, 910]);
     for (id, command) in [(902, "/stat"), (903, "/start")] {
         ctx.mock
             .set_response("sendMessage", message(GROUP, id, BOT_ID, "Reply"));
@@ -3879,6 +3879,8 @@ async fn ephemeral_messages_are_persisted_for_cleanup_but_about_and_stat_are_not
     }
     ctx.mock
         .set_response("sendSticker", message(GROUP, 905, BOT_ID, ""));
+    ctx.mock
+        .set_response("sendMessage", message(GROUP, 915, BOT_ID, "Controls"));
     ctx.mock.take_requests();
     ctx.send(reply(
         message(GROUP, 1005, USER, "/q"),
@@ -3897,8 +3899,11 @@ async fn ephemeral_messages_are_persisted_for_cleanup_but_about_and_stat_are_not
     .fetch_all(ctx.pool())
     .await
     .unwrap();
-    // Message 2 is the user's `/commands` trigger command scheduled via paired cleanup.
-    assert_eq!(scheduled, vec![2, 901, 904, 906, 907, 908]);
+    // /stat (902), /start (903), /q sticker (905), and /q controls (915) are also scheduled for 7m auto-cleanup.
+    assert_eq!(
+        scheduled,
+        vec![901, 902, 903, 904, 905, 906, 907, 908, 909, 910, 915]
+    );
     ctx.state.shutdown.cancel();
 }
 
@@ -4731,26 +4736,36 @@ async fn v1_5_wave4_quote_actions_voting_and_stats_tabs() {
     ctx.send(source.clone()).await;
     ctx.send(message(GROUP, 11, BOB, "Поддерживаю фразу")).await;
 
-    // 1. /q replies to source message (10), attaches contextual buttons, and deletes trigger (12)
+    // 1. /q replies to source message (10), sends separate macOS-compatible controls panel (501),
+    // and links trigger (12) to the 7m auto-cleanup group.
     ctx.mock.take_requests();
     ctx.mock
         .set_response("sendSticker", message(GROUP, 500, BOT_ID, ""));
+    ctx.mock
+        .set_response("sendMessage", message(GROUP, 501, BOT_ID, "Controls"));
     ctx.send(reply(message(GROUP, 12, BOB, "/q"), source.clone()))
         .await;
     ctx.drain().await;
 
     let sticker_req = only_request(&ctx.mock, "sendSticker");
     assert_eq!(sticker_req.fields["reply_parameters"]["message_id"], 10);
-    let sticker_kb = sticker_req.fields["reply_markup"].to_string();
-    assert!(sticker_kb.contains("qt:s"), "{sticker_kb}");
-    assert!(sticker_kb.contains("qt:p"), "{sticker_kb}");
-    assert!(sticker_kb.contains("qt:v"), "{sticker_kb}");
-    assert!(
-        ctx.mock
-            .requests("deleteMessage")
-            .iter()
-            .any(|r| r.fields["message_id"] == 12),
-        "trigger /q message must be deleted when delete_trigger_commands is enabled"
+    let controls_req = only_request(&ctx.mock, "sendMessage");
+    assert_eq!(controls_req.fields["reply_parameters"]["message_id"], 500);
+    let controls_kb = controls_req.fields["reply_markup"].to_string();
+    assert!(controls_kb.contains("qt:s"), "{controls_kb}");
+    assert!(controls_kb.contains("qt:p"), "{controls_kb}");
+    assert!(controls_kb.contains("qt:v"), "{controls_kb}");
+    let linked_trigger: Option<i32> = sqlx::query_scalar(
+        "SELECT trigger_message_id FROM bot_event_notice_deletions WHERE chat_id = $1 AND message_id = 500",
+    )
+    .bind(GROUP)
+    .fetch_one(ctx.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        linked_trigger,
+        Some(12),
+        "trigger /q message must be linked to the quote cleanup group"
     );
 
     // 2. Non-admin vote updates counter 1/5, duplicate vote stays 1/5, admin saves immediately
@@ -4770,8 +4785,8 @@ async fn v1_5_wave4_quote_actions_voting_and_stats_tabs() {
     ctx.mock
         .set_response("getChatMember", member(BOB, "member"));
     ctx.mock
-        .set_response("editMessageReplyMarkup", message(GROUP, 500, BOT_ID, ""));
-    ctx.callback("vote_bob_1", BOB, "qt:v", message(GROUP, 500, BOT_ID, ""))
+        .set_response("editMessageReplyMarkup", message(GROUP, 501, BOT_ID, ""));
+    ctx.callback("vote_bob_1", BOB, "qt:v", message(GROUP, 501, BOT_ID, ""))
         .await;
     let edit_kb =
         only_request(&ctx.mock, "editMessageReplyMarkup").fields["reply_markup"].to_string();
@@ -4781,7 +4796,7 @@ async fn v1_5_wave4_quote_actions_voting_and_stats_tabs() {
     ctx.mock.take_requests();
     ctx.mock
         .set_response("getChatMember", member(BOB, "member"));
-    ctx.callback("vote_bob_2", BOB, "qt:v", message(GROUP, 500, BOT_ID, ""))
+    ctx.callback("vote_bob_2", BOB, "qt:v", message(GROUP, 501, BOT_ID, ""))
         .await;
     let dup_toast = only_request(&ctx.mock, "answerCallbackQuery").fields["text"]
         .as_str()
@@ -4791,14 +4806,14 @@ async fn v1_5_wave4_quote_actions_voting_and_stats_tabs() {
 
     // Admin 1-tap saves immediately into active pack.
     // Even with auto_cleanup_secs > 0 and delete_trigger_commands = true, the confirmation
-    // reply must NOT schedule the bot's own quote sticker (500) for deletion.
+    // reply (502) gets auto-cleaned, while the quote sticker (500) was preserved by interaction.
     ctx.state.auto_cleanup_secs.insert(GROUP, 1);
     ctx.mock.take_requests();
     ctx.mock
         .set_response("getChatMember", member(ADMIN, "administrator"));
     ctx.mock.set_response("addStickerToSet", json!(true));
     ctx.mock
-        .set_response("sendMessage", message(GROUP, 501, BOT_ID, "Added"));
+        .set_response("sendMessage", message(GROUP, 502, BOT_ID, "Added"));
     ctx.mock.set_response(
         "getStickerSet",
         json!({
@@ -4808,21 +4823,27 @@ async fn v1_5_wave4_quote_actions_voting_and_stats_tabs() {
             "stickers": [sticker("st_new", Some("pack_wave4_by_testbot"))]
         }),
     );
-    ctx.callback("vote_admin", ADMIN, "qt:v", message(GROUP, 500, BOT_ID, ""))
+    ctx.callback("vote_admin", ADMIN, "qt:v", message(GROUP, 501, BOT_ID, ""))
         .await;
     assert_eq!(ctx.mock.requests("addStickerToSet").len(), 1);
     let saved_kb =
         only_request(&ctx.mock, "editMessageReplyMarkup").fields["reply_markup"].to_string();
     assert!(saved_kb.contains("qt:done"), "{saved_kb}");
     assert_eq!(
-        cleanup_ttl(ctx.pool(), GROUP, 501).await,
+        cleanup_ttl(ctx.pool(), GROUP, 502).await,
         Some(1),
         "confirmation notice should still be auto-cleaned"
     );
-    assert_eq!(
-        cleanup_ttl(ctx.pool(), GROUP, 500).await,
-        None,
-        "quote sticker must NEVER be scheduled for trigger deletion"
+    let sticker_cancelled: bool = sqlx::query_scalar(
+        "SELECT cancelled FROM bot_event_notice_deletions WHERE chat_id = $1 AND message_id = 500",
+    )
+    .bind(GROUP)
+    .fetch_one(ctx.pool())
+    .await
+    .unwrap();
+    assert!(
+        sticker_cancelled,
+        "quote sticker auto-cleanup must be cancelled after user interaction"
     );
     ctx.state.auto_cleanup_secs.insert(GROUP, 0);
 
