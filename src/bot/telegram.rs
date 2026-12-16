@@ -879,7 +879,19 @@ pub async fn send_event_notice(
     )
     .await?;
     match kind {
-        EventNotice::Toxic | EventNotice::NoFuck => return Ok(()),
+        EventNotice::Toxic | EventNotice::NoFuck => {
+            if let Err(err) =
+                schedule_content_message_cleanup(bot, state, chat_id, sent.id, None, Some(sent.id))
+                    .await
+            {
+                warn!(
+                    chat_id = chat_id.0,
+                    error_kind = err.kind_str(),
+                    "could not schedule bot notice cleanup"
+                );
+            }
+            return Ok(());
+        }
         EventNotice::Reputation(_)
         | EventNotice::ReputationRejected
         | EventNotice::GifVote

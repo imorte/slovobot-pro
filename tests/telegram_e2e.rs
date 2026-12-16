@@ -4752,9 +4752,9 @@ async fn v1_5_wave4_quote_actions_voting_and_stats_tabs() {
     let controls_req = only_request(&ctx.mock, "sendMessage");
     assert_eq!(controls_req.fields["reply_parameters"]["message_id"], 500);
     let controls_kb = controls_req.fields["reply_markup"].to_string();
-    assert!(controls_kb.contains("qt:s"), "{controls_kb}");
-    assert!(controls_kb.contains("qt:p"), "{controls_kb}");
-    assert!(controls_kb.contains("qt:v"), "{controls_kb}");
+    assert!(controls_kb.contains("qt:500:s"), "{controls_kb}");
+    assert!(controls_kb.contains("qt:500:p"), "{controls_kb}");
+    assert!(controls_kb.contains("qt:500:v"), "{controls_kb}");
     let linked_trigger: Option<i32> = sqlx::query_scalar(
         "SELECT trigger_message_id FROM bot_event_notice_deletions WHERE chat_id = $1 AND message_id = 500",
     )
@@ -4786,8 +4786,13 @@ async fn v1_5_wave4_quote_actions_voting_and_stats_tabs() {
         .set_response("getChatMember", member(BOB, "member"));
     ctx.mock
         .set_response("editMessageReplyMarkup", message(GROUP, 501, BOT_ID, ""));
-    ctx.callback("vote_bob_1", BOB, "qt:v", message(GROUP, 501, BOT_ID, ""))
-        .await;
+    ctx.callback(
+        "vote_bob_1",
+        BOB,
+        "qt:500:v",
+        message(GROUP, 501, BOT_ID, ""),
+    )
+    .await;
     let edit_kb =
         only_request(&ctx.mock, "editMessageReplyMarkup").fields["reply_markup"].to_string();
     assert!(edit_kb.contains("(1/5)"), "{edit_kb}");
@@ -4796,8 +4801,13 @@ async fn v1_5_wave4_quote_actions_voting_and_stats_tabs() {
     ctx.mock.take_requests();
     ctx.mock
         .set_response("getChatMember", member(BOB, "member"));
-    ctx.callback("vote_bob_2", BOB, "qt:v", message(GROUP, 501, BOT_ID, ""))
-        .await;
+    ctx.callback(
+        "vote_bob_2",
+        BOB,
+        "qt:500:v",
+        message(GROUP, 501, BOT_ID, ""),
+    )
+    .await;
     let dup_toast = only_request(&ctx.mock, "answerCallbackQuery").fields["text"]
         .as_str()
         .unwrap()
@@ -4823,12 +4833,17 @@ async fn v1_5_wave4_quote_actions_voting_and_stats_tabs() {
             "stickers": [sticker("st_new", Some("pack_wave4_by_testbot"))]
         }),
     );
-    ctx.callback("vote_admin", ADMIN, "qt:v", message(GROUP, 501, BOT_ID, ""))
-        .await;
+    ctx.callback(
+        "vote_admin",
+        ADMIN,
+        "qt:500:v",
+        message(GROUP, 501, BOT_ID, ""),
+    )
+    .await;
     assert_eq!(ctx.mock.requests("addStickerToSet").len(), 1);
     let saved_kb =
         only_request(&ctx.mock, "editMessageReplyMarkup").fields["reply_markup"].to_string();
-    assert!(saved_kb.contains("qt:done"), "{saved_kb}");
+    assert!(saved_kb.contains("qt:500:done"), "{saved_kb}");
     assert_eq!(
         cleanup_ttl(ctx.pool(), GROUP, 502).await,
         Some(1),
