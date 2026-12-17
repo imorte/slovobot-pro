@@ -2,6 +2,22 @@
 
 Изменения разложены по версиям. Формат опирается на [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), номера версий следуют [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.8] - 2026-12-17
+
+### Для пользователей
+
+- Оценить одно сообщение репутацией (текстом или реакцией) теперь можно только один раз: повторный «+» больше не накручивает баллы.
+- В стандартный набор эмодзи репутации добавлены популярные позитивные и негативные реакции, они подхватываются автоматически для чатов на базовых настройках.
+- Быстрые уведомления о репутации, /reg и /unreg больше не заспамливают чат: бот группирует их в одном сообщении и заменяет старые уведомления новыми.
+- Исправлена автоочистка таблицы /nomat и других интерактивных панелей: нажатия на кнопки теперь продлевают таймер, а повторный вызов команды заменяет старую панель.
+
+### Технические изменения
+
+- В `src/db/rep.rs` (`apply_reputation_change`, `apply_reputation_change_inner`) и `src/bot/handlers/ingest.rs` добавлена единая дедупликация голосов по `(chat_id, rated_message_id, giver_id)` через `rep_reaction_votes` и новый `RepChangeOutcome::AlreadyVoted`.
+- В `src/db/rep.rs` расширены `DEFAULT_POS_EMOJIS` (15 позитивных реакций) и `DEFAULT_NEG_EMOJIS` (10 негативных реакций).
+- В `src/bot/telegram.rs`, `src/bot/outbound.rs` и `src/bot/handlers/daily_games.rs` добавлены `SlotPolicy` с `min_visible_secs`, `replace_slot_message`, `OutboundJob::AggregatedNotice` и `send_or_edit_aggregated_notice` (репутация, `/reg`, `/unreg`, `toxic`, `nomat_event`, `cooldown`, `hint`).
+- В `src/bot/handlers/mod.rs`, `commands.rs` и `qtop.rs` клики по интерактивным панелям (`nm`, `st`, `tp`, `daystats`, `qtop`, `wt`) переведены на `refresh_interactive_panel_cleanup`, а повторные вызовы `/nomat`, `/stat`, `/top`, `/day_stats`, `/qtop` заменяют предыдущую панель в слоте `panel:<cmd>`.
+
 ## [1.8.7] - 2026-12-17
 
 ### Для пользователей
