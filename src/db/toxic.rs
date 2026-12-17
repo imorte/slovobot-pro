@@ -489,3 +489,49 @@ pub async fn try_passive_toxic_interaction(
         roll_bps: roll_contagion_bps,
     })
 }
+
+/// Atomically read and clear the stored tag backup for the previous toxic holder.
+pub async fn take_toxic_tag_restore(
+    pool: &PgPool,
+    chat_id: i64,
+) -> AppResult<Option<(i64, Option<String>)>> {
+    let mut tx = pool.begin().await?;
+    let row: Option<(Option<i64>, Option<String>)> = sqlx::query_as(
+        "SELECT tag_user_id, previous_tag FROM toxic_state WHERE chat_id = $1 FOR UPDATE",
+    )
+    .bind(chat_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((Some(uid), prev_tag)) = row else {
+        tx.commit().await?;
+        return Ok(None);
+    };
+    sqlx::query(
+        "UPDATE toxic_state SET tag_user_id = NULL, previous_tag = NULL WHERE chat_id = $1",
+    )
+    .bind(chat_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some((uid, prev_tag)))
+}
+
+/// Persist the previous tag for the active toxic holder after `setChatMemberTag("токсик")` succeeds.
+pub async fn save_toxic_tag_backup(
+    pool: &PgPool,
+    chat_id: i64,
+    user_id: i64,
+    previous_tag: Option<&str>,
+) -> AppResult<()> {
+    sqlx::query(
+        "UPDATE toxic_state
+         SET tag_user_id = $2, previous_tag = $3
+         WHERE chat_id = $1 AND current_user_id = $2",
+    )
+    .bind(chat_id)
+    .bind(user_id)
+    .bind(previous_tag)
+    .execute(pool)
+    .await?;
+    Ok(())
+}

@@ -103,6 +103,8 @@ impl<const N: usize> FixedHistogram<N> {
     }
 }
 
+const WEBAPP_BOUNDS: [u64; 8] = [5, 15, 30, 75, 150, 300, 750, 2000];
+
 pub struct Metrics {
     pub updates_total: AtomicU64,
     pub commands_total: AtomicU64,
@@ -122,6 +124,12 @@ pub struct Metrics {
     pub bot_digest_sent_total: AtomicU64,
     pub bot_autodraw_sent_total: AtomicU64,
     pub bot_quote_pack_votes_total: AtomicU64,
+    pub bot_daily_summary_sent_total: AtomicU64,
+    pub webapp_requests_total: AtomicU64,
+    pub webapp_errors_total: AtomicU64,
+    pub cleanup_deleted_total: AtomicU64,
+    pub cleanup_cancelled_total: AtomicU64,
+    pub inline_queries_total: AtomicU64,
     ready: AtomicBool,
     started: Instant,
     runtime_probe: OnceLock<Arc<dyn Fn() -> RuntimeSnapshot + Send + Sync>>,
@@ -129,6 +137,7 @@ pub struct Metrics {
     command_duration: FixedHistogram<12>,
     command_duration_by_name: [FixedHistogram<6>; BotCommand::ALL.len()],
     db_duration: FixedHistogram<11>,
+    webapp_duration: FixedHistogram<8>,
     update_lag_secs: FixedHistogram<7>,
     outbound_queue_wait_ms: FixedHistogram<7>,
     telegram_send_duration_ms: FixedHistogram<8>,
@@ -171,6 +180,12 @@ impl Default for Metrics {
             bot_digest_sent_total: AtomicU64::new(0),
             bot_autodraw_sent_total: AtomicU64::new(0),
             bot_quote_pack_votes_total: AtomicU64::new(0),
+            bot_daily_summary_sent_total: AtomicU64::new(0),
+            webapp_requests_total: AtomicU64::new(0),
+            webapp_errors_total: AtomicU64::new(0),
+            cleanup_deleted_total: AtomicU64::new(0),
+            cleanup_cancelled_total: AtomicU64::new(0),
+            inline_queries_total: AtomicU64::new(0),
             ready: AtomicBool::new(false),
             started: Instant::now(),
             runtime_probe: OnceLock::new(),
@@ -178,6 +193,7 @@ impl Default for Metrics {
             command_duration: FixedHistogram::default(),
             command_duration_by_name: std::array::from_fn(|_| FixedHistogram::default()),
             db_duration: FixedHistogram::default(),
+            webapp_duration: FixedHistogram::default(),
             update_lag_secs: FixedHistogram::default(),
             outbound_queue_wait_ms: FixedHistogram::default(),
             telegram_send_duration_ms: FixedHistogram::default(),
@@ -315,6 +331,27 @@ impl Metrics {
     pub fn record_otel_export_error(&self) {
         self.otel_errors.fetch_add(1, Ordering::Relaxed);
     }
+    pub fn record_webapp_request(&self, ms: u64, status_code: u16) {
+        self.webapp_requests_total.fetch_add(1, Ordering::Relaxed);
+        if status_code >= 400 {
+            self.webapp_errors_total.fetch_add(1, Ordering::Relaxed);
+        }
+        self.webapp_duration.record(&WEBAPP_BOUNDS, ms);
+    }
+    pub fn record_cleanup_deleted(&self, count: u64) {
+        self.cleanup_deleted_total
+            .fetch_add(count, Ordering::Relaxed);
+    }
+    pub fn record_cleanup_cancelled(&self) {
+        self.cleanup_cancelled_total.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn record_daily_summary_sent(&self) {
+        self.bot_daily_summary_sent_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn record_inline_query(&self) {
+        self.inline_queries_total.fetch_add(1, Ordering::Relaxed);
+    }
     pub fn record_command_duration_ms(&self, ms: u64) {
         self.command_duration.record(&COMMAND_BOUNDS, ms);
     }
@@ -417,6 +454,39 @@ impl Metrics {
             .render(&mut output, "slovobot_command_duration_ms", &COMMAND_BOUNDS);
         self.db_duration
             .render(&mut output, "slovobot_db_ingest_duration_ms", &DB_BOUNDS);
+        self.webapp_duration.render(
+            &mut output,
+            "slovobot_webapp_request_duration_ms",
+            &WEBAPP_BOUNDS,
+        );
+        for (name, value) in [
+            (
+                "slovobot_webapp_requests_total",
+                self.webapp_requests_total.load(Ordering::Relaxed),
+            ),
+            (
+                "slovobot_webapp_errors_total",
+                self.webapp_errors_total.load(Ordering::Relaxed),
+            ),
+            (
+                "slovobot_cleanup_deleted_total",
+                self.cleanup_deleted_total.load(Ordering::Relaxed),
+            ),
+            (
+                "slovobot_cleanup_cancelled_total",
+                self.cleanup_cancelled_total.load(Ordering::Relaxed),
+            ),
+            (
+                "bot_daily_summary_sent_total",
+                self.bot_daily_summary_sent_total.load(Ordering::Relaxed),
+            ),
+            (
+                "slovobot_inline_queries_total",
+                self.inline_queries_total.load(Ordering::Relaxed),
+            ),
+        ] {
+            writeln!(output, "# TYPE {name} counter\n{name} {value}").unwrap();
+        }
         self.update_lag_secs.render(
             &mut output,
             "slovobot_update_lag_seconds",

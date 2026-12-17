@@ -20,7 +20,7 @@ use crate::bot::{AppBot, AppState};
 use crate::webapp::auth::{LaunchTab, encode_startapp_token, verify_startapp_token};
 use crate::webapp::middleware::{
     ApiError, MemberAccess, VerifiedWebAppUser, WebAppRuntime, api_error,
-    security_headers_middleware, verify_chat_member,
+    security_headers_middleware, telemetry_middleware, verify_chat_member,
 };
 
 const BODY_LIMIT_BYTES: usize = 64 * 1024;
@@ -98,6 +98,10 @@ pub fn build_router_with_webhook(
         .merge(quiz::quiz_routes())
         .merge(stats::stats_routes())
         .layer(DefaultBodyLimit::max(BODY_LIMIT_BYTES))
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&rt),
+            telemetry_middleware,
+        ))
         .layer(axum::middleware::from_fn(security_headers_middleware))
         .with_state(rt);
 

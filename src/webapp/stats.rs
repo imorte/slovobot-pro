@@ -113,7 +113,7 @@ async fn overview_handler(
         FROM rep_balances rb
         JOIN users u ON u.user_id = rb.user_id
         WHERE rb.chat_id = $1 AND rb.balance > 0
-        ORDER BY rb.balance DESC, rb.updated_at ASC
+        ORDER BY rb.balance DESC, u.updated_at ASC, u.user_id ASC
         LIMIT 10
         "#,
     )

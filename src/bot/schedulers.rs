@@ -617,6 +617,7 @@ pub async fn run_daily_summary_tick(
         match send_content_html(bot, state, cid, tid, None, &html).await {
             Ok(_) => {
                 sent += 1;
+                state.metrics.record_daily_summary_sent();
                 state
                     .metrics
                     .bot_digest_sent_total

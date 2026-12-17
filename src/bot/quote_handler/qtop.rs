@@ -14,7 +14,7 @@ use crate::db::quotes::{self, StickerUsageRow, TopPackUsageRow};
 use crate::error::AppResult;
 use crate::features::text::escape_html;
 
-use super::send_html_with_kb;
+use super::send_html_kb_message;
 
 const QTOP_SEND_COOLDOWN_SECS: u64 = 15;
 
@@ -83,7 +83,7 @@ pub async fn handle_sticker_top_command(
 
     let filter = parse_qtop_filter(args);
     let (html, kb) = build_qtop_ui(state, chat_id.0, filter).await?;
-    send_html_with_kb(
+    let sent = send_html_kb_message(
         bot,
         &state.metrics,
         chat_id,
@@ -92,7 +92,17 @@ pub async fn handle_sticker_top_command(
         &html,
         kb,
     )
-    .await
+    .await?;
+    let _ = crate::bot::telegram::schedule_content_message_cleanup(
+        bot,
+        state,
+        chat_id,
+        sent.id,
+        Some(msg.id),
+        Some(msg.id),
+    )
+    .await;
+    Ok(())
 }
 
 /// Handle `qtop:<chat_id>:<filter>:<view|send3|send5>` inline callbacks.
@@ -183,6 +193,7 @@ pub async fn handle_qtop_callback(
                 .inspect_err(|err| state.metrics.record_telegram_error(err));
 
             let bot_c = bot.clone();
+            let state_c = state.clone();
             let metrics = state.metrics.clone();
             state.tasks.spawn(async move {
                 for (idx, row) in rows.into_iter().enumerate() {
@@ -197,14 +208,14 @@ pub async fn handle_qtop_callback(
                     if let Some(tid) = thread_id {
                         req = req.message_thread_id(tid);
                     }
-                    match req.await {
-                        Ok(_) => {}
+                    let sent_res = match req.await {
+                        Ok(sent) => Ok(sent),
                         Err(err) if thread_id.is_some() && is_thread_not_found(&err) => {
                             metrics.record_telegram_error(&err);
-                            let _ = bot_c
+                            bot_c
                                 .send_sticker(chat_id, InputFile::file_id(FileId(row.file_id)))
                                 .await
-                                .inspect_err(|err| metrics.record_telegram_error(err));
+                                .inspect_err(|err| metrics.record_telegram_error(err))
                         }
                         Err(err) => {
                             metrics.record_telegram_error(&err);
@@ -214,7 +225,19 @@ pub async fn handle_qtop_callback(
                                 chat_id = chat_id.0,
                                 "failed sending qtop sticker"
                             );
+                            Err(err)
                         }
+                    };
+                    if let Ok(sent) = sent_res {
+                        let _ = crate::bot::telegram::schedule_content_message_cleanup(
+                            &bot_c,
+                            &state_c,
+                            chat_id,
+                            sent.id,
+                            None,
+                            Some(sent.id),
+                        )
+                        .await;
                     }
                 }
             });

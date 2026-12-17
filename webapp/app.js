@@ -95,8 +95,18 @@ function haptic(type, val) {
   } catch (_) {}
 }
 
+function getInitData() {
+  if (tg?.initData) return tg.initData;
+  try {
+    const hash = window.location.hash.startsWith('#') ? window.location.hash.slice(1) : '';
+    const fromHash = new URLSearchParams(hash).get('tgWebAppData');
+    if (fromHash) return fromHash;
+  } catch (_) {}
+  return '';
+}
+
 function authHeaders(extra = {}) {
-  const initData = tg?.initData || '';
+  const initData = getInitData();
   return {
     Authorization: `tma ${initData}`,
     ...extra,

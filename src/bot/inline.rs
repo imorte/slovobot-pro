@@ -13,7 +13,7 @@ use teloxide::types::{
     InlineQuery, InlineQueryResult, InlineQueryResultArticle, InlineQueryResultCachedGif,
     InputMessageContent, InputMessageContentText, ParseMode,
 };
-use tracing::warn;
+use tracing::{Instrument, field, info_span, warn};
 
 use crate::bot::{AppBot, AppState};
 use crate::error::AppResult;
@@ -31,12 +31,42 @@ pub async fn handle_inline_query(
 ) -> ResponseResult<()> {
     state.metrics.record_poll_ok();
     state.metrics.record_update(UpdateKind::CallbackQuery);
-    if let Err(err) = process_inline_query(&bot, &q, &state).await {
-        state
-            .metrics
-            .record_handler_error(HandlerKind::CallbackQuery, &err);
-        warn!(error = %err, "error handling inline query");
+    state.metrics.record_inline_query();
+    let raw = q.query.trim();
+    let lower = raw.to_lowercase();
+    let mode = if raw.starts_with("q ")
+        || raw.starts_with("Q ")
+        || raw.starts_with("ц ")
+        || raw.starts_with("Ц ")
+    {
+        "quote"
+    } else if lower == "anek"
+        || lower.starts_with("anek ")
+        || lower == "анек"
+        || lower.starts_with("анек ")
+    {
+        "anek"
+    } else if lower.is_empty() || lower == "gif" || lower == "гиф" {
+        "gif"
+    } else {
+        "default"
+    };
+    let span = info_span!(
+        "tg.inline_query",
+        otel.kind = "server",
+        inline.mode = mode,
+        inline.results = field::Empty,
+    );
+    async {
+        if let Err(err) = process_inline_query(&bot, &q, &state).await {
+            state
+                .metrics
+                .record_handler_error(HandlerKind::CallbackQuery, &err);
+            warn!(error = %err, "error handling inline query");
+        }
     }
+    .instrument(span)
+    .await;
     Ok(())
 }
 
@@ -110,6 +140,7 @@ async fn process_inline_query(bot: &AppBot, q: &InlineQuery, state: &AppState) -
         append_anek_results(state, raw, &mut results).await?;
     }
 
+    tracing::Span::current().record("inline.results", results.len() as i64);
     bot.answer_inline_query(q.id.clone(), results)
         .cache_time(15)
         .is_personal(true)
@@ -127,7 +158,7 @@ async fn append_gif_results(
         r#"
         SELECT id, file_id
         FROM media_pool
-        WHERE media_type = 'gif'
+        WHERE pool_kind = 'gif'
           AND status = 'approved'
         ORDER BY rank_score DESC, rand_key ASC
         LIMIT $1

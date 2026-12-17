@@ -490,6 +490,68 @@ async fn async_main(healthcheck: bool) -> Result<()> {
         state.clone(),
         shutdown.clone(),
     );
+    {
+        let sync_bot = bot.clone();
+        let sync_state = state.clone();
+        let sync_shutdown = shutdown.clone();
+        state.tasks.spawn(async move {
+            type StartupChatModulesRow = (i64, bool, bool, bool, bool, bool, bool, bool);
+            let rows: Result<Vec<(i64, modules::ChatModules)>, _> = sqlx::query_as(
+                "SELECT chat_id, module_stats, module_reputation, module_quotes, module_daily, \
+                        module_challenges, module_fun, module_miniapp \
+                 FROM chats \
+                 WHERE chat_type IN ('group', 'supergroup') \
+                   AND bot_status NOT IN ('left', 'kicked') \
+                 ORDER BY updated_at DESC \
+                 LIMIT 200",
+            )
+            .fetch_all(sync_state.db.pool())
+            .await
+            .map(|list: Vec<StartupChatModulesRow>| {
+                list.into_iter()
+                    .map(|(cid, s, r, q, d, c, f, m)| {
+                        (
+                            cid,
+                            modules::ChatModules {
+                                stats: s,
+                                reputation: r,
+                                quotes: q,
+                                daily: d,
+                                challenges: c,
+                                fun: f,
+                                miniapp: m,
+                            },
+                        )
+                    })
+                    .collect()
+            });
+            let chats = match rows {
+                Ok(chats) => chats,
+                Err(err) => {
+                    warn!(error = %err, "startup chat command sync failed loading active chats");
+                    return;
+                }
+            };
+            for (chat_id, mods) in chats {
+                if sync_shutdown.is_cancelled() {
+                    break;
+                }
+                if let Err(err) =
+                    modules::sync_chat_commands(&sync_bot, &sync_state, ChatId(chat_id), mods).await
+                {
+                    warn!(
+                        chat_id,
+                        error_kind = err.kind_str(),
+                        "startup chat command sync failed"
+                    );
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                    _ = sync_shutdown.cancelled() => break,
+                }
+            }
+        });
+    }
 
     #[cfg(feature = "miniapp")]
     let (webhook_rx, webapp_server_task) = {

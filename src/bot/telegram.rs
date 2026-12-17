@@ -510,6 +510,7 @@ pub(crate) async fn cancel_message_cleanup(
         }
     }
     if cancelled {
+        state.metrics.record_cleanup_cancelled();
         cancel_cleanup_timer(state, chat_id, message_id);
         if let Some((_, trigger_id)) = state
             .outbound
@@ -1085,6 +1086,7 @@ async fn delete_due_event_notices_inner(
                     .bind(message_id)
                     .execute(pool)
                     .await?;
+                metrics.record_cleanup_deleted(1);
                 let deleted_row = sqlx::query_as::<_, (Option<i32>, i32, bool)>(
                     "DELETE FROM bot_event_notice_deletions
                      WHERE chat_id = $1 AND message_id = $2 AND next_attempt_at = $3

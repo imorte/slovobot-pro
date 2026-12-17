@@ -1142,10 +1142,10 @@ pub async fn migrate_chat_id(
         r#"
         INSERT INTO toxic_state (
             chat_id, current_user_id, assigned_by_user_id, assigned_at,
-            cooldown_until, last_event_kind, updated_at
+            cooldown_until, last_event_kind, updated_at, tag_user_id, previous_tag
         )
         SELECT $2, current_user_id, assigned_by_user_id, assigned_at,
-               cooldown_until, last_event_kind, updated_at
+               cooldown_until, last_event_kind, updated_at, tag_user_id, previous_tag
         FROM toxic_state
         WHERE chat_id = $1
         ON CONFLICT (chat_id) DO NOTHING

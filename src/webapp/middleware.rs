@@ -118,6 +118,80 @@ impl WebAppRuntime {
     }
 }
 
+fn normalize_webapp_route(path: &str) -> &'static str {
+    if path == "/healthz" {
+        return "healthz";
+    }
+    if path == "/telegram/webhook" {
+        return "webhook";
+    }
+    if path == "/" || path == "/style.css" || path == "/app.js" || path.starts_with("/assets/") {
+        return "static";
+    }
+    if path == "/api/v1/bootstrap" {
+        return "bootstrap";
+    }
+    if path.starts_with("/api/v1/quiz/") {
+        return "quiz";
+    }
+    if path.starts_with("/api/v1/stats/") {
+        return "stats";
+    }
+    if path.starts_with("/api/v1/quotes/") {
+        return "quotes";
+    }
+    if path.starts_with("/api/v1/chats/") {
+        if path.ends_with("/today") {
+            return "today";
+        }
+        if path.ends_with("/reputation") {
+            return "reputation";
+        }
+        if path.contains("/games") {
+            return "games";
+        }
+        if path.contains("/quotes") {
+            return "quotes";
+        }
+        if path.contains("/privacy") {
+            return "privacy";
+        }
+        if path.ends_with("/admin/settings") {
+            return "admin_settings";
+        }
+        if path.ends_with("/publish") {
+            return "publish";
+        }
+    }
+    "other"
+}
+
+pub async fn telemetry_middleware(
+    axum::extract::State(rt): axum::extract::State<Arc<WebAppRuntime>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    use tracing::Instrument;
+    let method = req.method().as_str().to_owned();
+    let route = normalize_webapp_route(req.uri().path());
+    let span = tracing::info_span!(
+        "webapp.request",
+        otel.kind = "server",
+        http.method = %method,
+        http.route = route,
+        http.status_code = tracing::field::Empty,
+    );
+    let started = Instant::now();
+    let resp = next.run(req).instrument(span.clone()).await;
+    let status = resp.status().as_u16();
+    span.record("http.status_code", status as i64);
+    if route != "healthz" {
+        let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        rt.state.metrics.record_webapp_request(elapsed_ms, status);
+    }
+    resp
+}
+
 pub async fn security_headers_middleware(req: Request, next: Next) -> Response {
     let is_api = req.uri().path().starts_with("/api/");
     let mut resp = next.run(req).await;

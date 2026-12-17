@@ -2,6 +2,22 @@
 
 Изменения разложены по версиям. Формат опирается на [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), номера версий следуют [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.4] - 2026-12-17
+
+### Для пользователей
+
+- При назначении участника токсиком (командой или случайно) бот теперь автоматически ставит ему тег «токсик», а после снятия статуса возвращает прежний актуальный тег (#42).
+- Ответы /qtop и отправленные по кнопкам «Топ-3 / Топ-5» стикеры теперь тоже попадают под 7-минутное автоудаление, если с ними не взаимодействовали.
+- Списки команд в / синхронизируются для активных групп сразу при старте бота, а Mini App получил резервное чтение initData из URL в веб-клиентах.
+- Исправлены ошибки в топе репутации Mini App, в inline-поиске гифок и в справке /help по репутации.
+
+### Технические изменения
+
+- Миграция `0024` (`migrations/0024_toxic_member_tag.sql`): добавлены `tag_user_id` и `previous_tag` в `toxic_state` (с переносом в `migrate_chat_id`), реализованы `take_toxic_tag_restore`, `save_toxic_tag_backup` (`src/db/toxic.rs`) и `sync_toxic_member_tags` (`src/bot/tag_votes.rs`), подключенные ко всем переходам короны в `commands.rs` и `ingest.rs` (#42).
+- Исправлены 3 продакшн-бага из логов Loki/PostgreSQL: `rb.updated_at` -> `u.updated_at` (`src/webapp/stats.rs`), `media_type` -> `pool_kind` (`src/bot/inline.rs`), экранирование `&lt;тег&gt;` (`src/bot/modules.rs`).
+- Подключено автоудаление в `src/bot/quote_handler/qtop.rs`, добавлена фоновая синхронизация `/` при старте (`src/main.rs`), фолбэк `tgWebAppData` в `webapp/app.js` и hot-path фильтр `cancel_message_cleanup` в `src/bot/handlers/ingest.rs`.
+- Расширена телеметрия Tempo и Prometheus (`src/observability/otel.rs`, `metrics.rs`, `src/webapp/middleware.rs`, `inline.rs`, `telegram.rs`, `schedulers.rs`): спаны `webapp.request`, `tg.inline_query`, `outbound.chat_worker`, `scheduler.*`, `message_reaction` и метрики `slovobot_webapp_*`, `slovobot_cleanup_*`, `bot_daily_summary_sent_total`, `slovobot_inline_queries_total`.
+
 ## [1.8.3] - 2026-12-17
 
 ### Для пользователей

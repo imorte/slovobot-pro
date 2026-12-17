@@ -235,7 +235,7 @@ const MODULES: &[Module] = &[
         title_en: "Reputation",
         short_ru: "Оценки сообщений, реакции и рейтинг участников.",
         short_en: "Message votes, reactions and member rankings.",
-        help: "/rating покажет рейтинг.\n/rating_commands покажет слова и реакции для оценок.\n/rating_switch переключает уведомления (для админов).\n/tag <тег> в ответ на сообщение запустит голосование за тег участника, /untag снимет тег.\n\nОтветьте на сообщение «+», «-», «+3» или реакцией 👍 / 👎.",
+        help: "/rating покажет рейтинг.\n/rating_commands покажет слова и реакции для оценок.\n/rating_switch переключает уведомления (для админов).\n/tag &lt;тег&gt; в ответ на сообщение запустит голосование за тег участника, /untag снимет тег.\n\nОтветьте на сообщение «+», «-», «+3» или реакцией 👍 / 👎.",
     },
     Module {
         feature: FeatureModule::Quotes,
@@ -825,7 +825,7 @@ const GROUP_COMMANDS: &[(BotCommand, &str)] = {
 const ADMIN_COMMANDS: &[(BotCommand, &str)] = {
     use BotCommand::*;
     &[
-        (Settings, "Приватная панель настроек в ЛС"),
+        (Settings, "Настройки чата (панель админа)"),
         (Privacy, "Архив текстов и приватность чата"),
         (Cleanup, "Автоудаление ответов и команд"),
         (Cooldown, "Кулдауны команд в чате"),

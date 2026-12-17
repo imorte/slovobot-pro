@@ -193,6 +193,92 @@ pub async fn set_chat_member_tag(
     Ok(())
 }
 
+/// Automatically restore the previous toxic holder's saved Telegram member tag (if applied by bot)
+/// and set `"токсик"` on the new toxic holder after saving their fresh current tag.
+/// Gracefully no-ops if the bot lacks `can_manage_tags` or if the target is an admin/creator.
+#[cfg(all(feature = "reputation", feature = "challenges"))]
+pub async fn sync_toxic_member_tags(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: i64,
+    new_holder_id: Option<i64>,
+) {
+    if chat_id >= 0 {
+        return;
+    }
+    const TOXIC_TAG: &str = "токсик";
+
+    // 1. Restore previous toxic holder's tag if we applied `"токсик"` to them.
+    match crate::db::toxic::take_toxic_tag_restore(state.db.pool(), chat_id).await {
+        Ok(Some((prev_uid, prev_tag))) => {
+            if Some(prev_uid) == new_holder_id {
+                let _ = crate::db::toxic::save_toxic_tag_backup(
+                    state.db.pool(),
+                    chat_id,
+                    prev_uid,
+                    prev_tag.as_deref(),
+                )
+                .await;
+                return;
+            }
+            if let Ok(uid) = u64::try_from(prev_uid) {
+                let restore = prev_tag.as_deref().unwrap_or("");
+                if let Err(err) = set_chat_member_tag(bot, state, chat_id, uid, restore).await {
+                    warn!(
+                        chat_id,
+                        user_id = prev_uid,
+                        error = %err,
+                        "failed restoring previous member tag after toxic status ended"
+                    );
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            warn!(chat_id, error = %err, "failed reading previous toxic tag backup");
+        }
+    }
+
+    // 2. Apply `"токсик"` to the new holder after fetching their fresh current tag.
+    let Some(new_uid) = new_holder_id else {
+        return;
+    };
+    let Ok(uid) = u64::try_from(new_uid) else {
+        return;
+    };
+    let Ok(member) = get_chat_member_raw(bot, state, chat_id, uid).await else {
+        return;
+    };
+    let fresh_prev = member.tag.filter(|t| t.trim().to_lowercase() != TOXIC_TAG);
+    match set_chat_member_tag(bot, state, chat_id, uid, TOXIC_TAG).await {
+        Ok(()) => {
+            if let Err(err) = crate::db::toxic::save_toxic_tag_backup(
+                state.db.pool(),
+                chat_id,
+                new_uid,
+                fresh_prev.as_deref(),
+            )
+            .await
+            {
+                warn!(
+                    chat_id,
+                    user_id = new_uid,
+                    error = %err,
+                    "failed saving previous member tag backup for toxic holder"
+                );
+            }
+        }
+        Err(err) => {
+            tracing::debug!(
+                chat_id,
+                user_id = new_uid,
+                error = %err,
+                "could not set toxic member tag (missing can_manage_tags or admin/creator)"
+            );
+        }
+    }
+}
+
 fn is_disallowed_tag_char(ch: char) -> bool {
     if ch.is_control() {
         return true;

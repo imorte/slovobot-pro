@@ -188,6 +188,13 @@ fn known_span(name: &str) -> bool {
             | "dm.batch.render"
             | "http.anekdot_ru"
             | "llm.chat_completions"
+            | "webapp.request"
+            | "tg.inline_query"
+            | "outbound.chat_worker"
+            | "scheduler.cleanup"
+            | "scheduler.daily_summary"
+            | "scheduler.weekly_digest"
+            | "scheduler.daily_games"
     )
 }
 pub(super) fn captures_span(meta: &tracing::Metadata<'_>) -> bool {
@@ -214,6 +221,19 @@ fn allowed_key(span: &str, key: &str) -> bool {
                         | "quotly.smart_crop"
                 )
                 | ("dm.batch.render", "quotly.items" | "quotly.bubbles")
+                | (
+                    "webapp.request",
+                    "http.method" | "http.route" | "http.status_code"
+                )
+                | ("tg.inline_query", "inline.mode" | "inline.results")
+                | (
+                    "scheduler.cleanup",
+                    "cleanup.deleted" | "cleanup.triggers_armed"
+                )
+                | (
+                    "scheduler.daily_summary" | "scheduler.weekly_digest" | "scheduler.daily_games",
+                    "scheduler.sent"
+                )
         )
 }
 
@@ -226,8 +246,32 @@ fn allowed_string(key: &str, value: &str) -> bool {
         ),
         "telegram.update_kind" => matches!(
             value,
-            "message" | "edited_message" | "my_chat_member" | "callback_query"
+            "message"
+                | "edited_message"
+                | "my_chat_member"
+                | "callback_query"
+                | "message_reaction"
+                | "inline_query"
         ),
+        "http.method" => matches!(value, "GET" | "POST" | "PATCH" | "DELETE" | "HEAD"),
+        "http.route" => matches!(
+            value,
+            "bootstrap"
+                | "today"
+                | "stats"
+                | "reputation"
+                | "games"
+                | "quotes"
+                | "quiz"
+                | "privacy"
+                | "admin_settings"
+                | "publish"
+                | "static"
+                | "healthz"
+                | "webhook"
+                | "other"
+        ),
+        "inline.mode" => matches!(value, "gif" | "anek" | "quote" | "default"),
         "telegram.chat_type" => matches!(
             value,
             "private" | "group" | "supergroup" | "channel" | "unknown"

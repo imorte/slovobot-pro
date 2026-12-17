@@ -2425,16 +2425,21 @@ pub(super) async fn handle_toxic_nomination(
         .toxic_events_total
         .fetch_add(1, Ordering::Relaxed);
 
+    let mut tag_sync_new_holder: Option<Option<i64>> = None;
     match &outcome {
         toxic::ToxicNominationOutcome::SelfNominated { .. }
         | toxic::ToxicNominationOutcome::Backfired { .. } => {
             state
                 .toxic_holders
                 .insert(msg.chat.id.0, Some(actor.id.0 as i64));
+            tag_sync_new_holder = Some(Some(actor.id.0 as i64));
         }
         toxic::ToxicNominationOutcome::Assigned { target_id }
-        | toxic::ToxicNominationOutcome::Stolen { target_id, .. }
-        | toxic::ToxicNominationOutcome::TargetIsAlreadyToxic { target_id } => {
+        | toxic::ToxicNominationOutcome::Stolen { target_id, .. } => {
+            state.toxic_holders.insert(msg.chat.id.0, Some(*target_id));
+            tag_sync_new_holder = Some(Some(*target_id));
+        }
+        toxic::ToxicNominationOutcome::TargetIsAlreadyToxic { target_id } => {
             state.toxic_holders.insert(msg.chat.id.0, Some(*target_id));
         }
         toxic::ToxicNominationOutcome::ActorIsAlreadyToxic => {
@@ -2444,6 +2449,12 @@ pub(super) async fn handle_toxic_nomination(
         }
         toxic::ToxicNominationOutcome::Cooldown { .. } => {}
     }
+    #[cfg(all(feature = "reputation", feature = "challenges"))]
+    if let Some(new_holder) = tag_sync_new_holder {
+        crate::bot::tag_votes::sync_toxic_member_tags(bot, state, msg.chat.id.0, new_holder).await;
+    }
+    #[cfg(not(all(feature = "reputation", feature = "challenges")))]
+    let _ = tag_sync_new_holder;
 
     let prev_mention = match &outcome {
         toxic::ToxicNominationOutcome::Stolen { prev_toxic_id, .. } => {

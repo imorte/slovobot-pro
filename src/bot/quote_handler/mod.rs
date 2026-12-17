@@ -116,17 +116,3 @@ async fn send_html_kb_message(
         Err(err) => Err(err.into()),
     }
 }
-
-async fn send_html_with_kb(
-    bot: &AppBot,
-    metrics: &Metrics,
-    chat_id: ChatId,
-    thread_id: Option<ThreadId>,
-    reply_to: Option<teloxide::types::MessageId>,
-    html: &str,
-    kb: InlineKeyboardMarkup,
-) -> AppResult<()> {
-    send_html_kb_message(bot, metrics, chat_id, thread_id, reply_to, html, kb)
-        .await
-        .map(|_| ())
-}

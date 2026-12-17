@@ -1,0 +1,3 @@
+ALTER TABLE toxic_state
+    ADD COLUMN IF NOT EXISTS tag_user_id BIGINT NULL,
+    ADD COLUMN IF NOT EXISTS previous_tag TEXT NULL;

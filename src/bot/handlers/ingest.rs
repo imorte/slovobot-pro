@@ -144,7 +144,8 @@ async fn process_message(bot: &AppBot, msg: &Message, state: &AppState) -> AppRe
     #[cfg(any(feature = "reputation", feature = "fun"))]
     let thread_id = msg.thread_id;
     let is_group = is_group_chat(&msg.chat);
-    // Any user (including anonymous group admins) reply or quote to a bot message preserves it.
+    // Any user (including anonymous group admins) reply or quote to a bot message (or trigger command) preserves it.
+    // Fast-path filter: skip DB round-trip for ordinary human-to-human replies that cannot be in the cleanup queue.
     if is_group
         && msg
             .from
@@ -152,6 +153,14 @@ async fn process_message(bot: &AppBot, msg: &Message, state: &AppState) -> AppRe
             .is_none_or(|u| !u.is_bot || u.id.0 == crate::bot::telegram::GROUP_ANONYMOUS_BOT_ID)
         && let Some(replied) = msg.reply_to_message()
         && !(msg.is_topic_message && Some(replied.id.0) == msg.thread_id.map(|t| t.0.0))
+        && (replied
+            .from
+            .as_ref()
+            .is_some_and(|u| u.id.0 == state.bot_user_id as u64)
+            || replied
+                .text()
+                .or_else(|| replied.caption())
+                .is_some_and(|t| t.trim_start().starts_with('/')))
     {
         let _ = crate::bot::telegram::cancel_message_cleanup(state, chat_id, replied.id).await;
     }
@@ -633,9 +642,19 @@ async fn apply_passive_toxic(
     match &passive {
         toxic::PassiveToxicOutcome::KnockedOff { .. } => {
             state.toxic_holders.insert(chat_id.0, None);
+            #[cfg(all(feature = "reputation", feature = "challenges"))]
+            crate::bot::tag_votes::sync_toxic_member_tags(bot, state, chat_id.0, None).await;
         }
         toxic::PassiveToxicOutcome::Contagion { new_toxic_id, .. } => {
             state.toxic_holders.insert(chat_id.0, Some(*new_toxic_id));
+            #[cfg(all(feature = "reputation", feature = "challenges"))]
+            crate::bot::tag_votes::sync_toxic_member_tags(
+                bot,
+                state,
+                chat_id.0,
+                Some(*new_toxic_id),
+            )
+            .await;
         }
         toxic::PassiveToxicOutcome::None => {}
     }
