@@ -238,6 +238,24 @@ pub async fn edit_chat_triggers(
                     item.trim().to_lowercase()
                 };
                 if !norm.is_empty() {
+                    if is_emoji {
+                        let stripped = norm.replace('\u{FE0F}', "");
+                        let exists: bool = sqlx::query_scalar(
+                            "SELECT EXISTS (
+                                 SELECT 1 FROM rep_triggers
+                                 WHERE chat_id = $1 AND is_emoji = TRUE AND delta = $2
+                                   AND REPLACE(trigger_text, E'\\uFE0F', '') = $3
+                             )",
+                        )
+                        .bind(chat_id)
+                        .bind(delta)
+                        .bind(&stripped)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                        if exists {
+                            continue;
+                        }
+                    }
                     insert_trigger_tx(&mut tx, chat_id, &norm, delta, is_emoji).await?;
                 }
             }
@@ -250,18 +268,33 @@ pub async fn edit_chat_triggers(
                     item.trim().to_lowercase()
                 };
                 if !norm.is_empty() {
-                    sqlx::query(
-                        r#"
-                        DELETE FROM rep_triggers
-                        WHERE chat_id = $1 AND is_emoji = $2 AND delta = $3 AND trigger_text = $4
-                        "#,
-                    )
-                    .bind(chat_id)
-                    .bind(is_emoji)
-                    .bind(delta)
-                    .bind(&norm)
-                    .execute(&mut *tx)
-                    .await?;
+                    if is_emoji {
+                        let stripped = norm.replace('\u{FE0F}', "");
+                        sqlx::query(
+                            r#"
+                            DELETE FROM rep_triggers
+                            WHERE chat_id = $1 AND is_emoji = TRUE AND delta = $2
+                              AND REPLACE(trigger_text, E'\uFE0F', '') = $3
+                            "#,
+                        )
+                        .bind(chat_id)
+                        .bind(delta)
+                        .bind(&stripped)
+                        .execute(&mut *tx)
+                        .await?;
+                    } else {
+                        sqlx::query(
+                            r#"
+                            DELETE FROM rep_triggers
+                            WHERE chat_id = $1 AND is_emoji = FALSE AND delta = $2 AND trigger_text = $3
+                            "#,
+                        )
+                        .bind(chat_id)
+                        .bind(delta)
+                        .bind(&norm)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
                 }
             }
         }

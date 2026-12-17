@@ -1,4 +1,5 @@
 use rand::RngExt;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::db::rep::{ChatRepTriggers, RatingEntry, RepChangeOutcome, TriggerEditOp};
 use crate::features::text::{escape_html, format_ru_duration_accusative, plural_ru};
@@ -68,16 +69,18 @@ fn match_rep_trigger_with(
     }
 }
 
+fn emoji_eq(a: &str, b: &str) -> bool {
+    a.chars()
+        .filter(|&ch| ch != '\u{FE0F}')
+        .eq(b.chars().filter(|&ch| ch != '\u{FE0F}'))
+}
+
 /// Match a native Telegram reaction against this chat’s configured emoji only.
 pub fn match_rep_emoji<'a>(emoji: &str, triggers: &'a ChatRepTriggers) -> Option<(i32, &'a str)> {
     let find = |items: &'a [String]| {
         items
             .iter()
-            .find(|item| {
-                item.chars()
-                    .filter(|&ch| ch != '\u{FE0F}')
-                    .eq(emoji.chars().filter(|&ch| ch != '\u{FE0F}'))
-            })
+            .find(|item| emoji_eq(item, emoji))
             .map(String::as_str)
     };
     match (find(&triggers.pos_emojis), find(&triggers.neg_emojis)) {
@@ -100,7 +103,7 @@ fn find_trigger<'a>(
 ) -> Option<&'a str> {
     emojis
         .iter()
-        .find(|emoji| emoji.as_str() == text)
+        .find(|emoji| emoji_eq(emoji, text))
         .or_else(|| {
             words
                 .iter()
@@ -185,11 +188,15 @@ pub fn parse_rating_commands_args(args: &str) -> RatingCommandsAction {
     };
 
     let remaining: String = tokens.collect::<Vec<_>>().join(" ");
-    let items: Vec<String> = remaining
-        .split(',')
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let items: Vec<String> = if is_emoji {
+        parse_emoji_items(&remaining)
+    } else {
+        remaining
+            .split(',')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
 
     if items.is_empty() {
         return RatingCommandsAction::InvalidUsage;
@@ -201,6 +208,37 @@ pub fn parse_rating_commands_args(args: &str) -> RatingCommandsAction {
         op,
         items,
     }
+}
+
+fn is_emoji_grapheme(g: &str) -> bool {
+    if g.is_empty()
+        || g.chars()
+            .any(|ch| ch.is_alphabetic() || ch.is_ascii_punctuation())
+    {
+        return false;
+    }
+    if g.chars().all(|ch| ch.is_ascii_digit()) {
+        return false;
+    }
+    true
+}
+
+fn parse_emoji_items(input: &str) -> Vec<String> {
+    let mut items: Vec<String> = Vec::new();
+    for segment in input.split([',', ';']) {
+        for piece in segment.split_whitespace() {
+            for grapheme in piece.graphemes(true) {
+                let g = grapheme.trim();
+                if !is_emoji_grapheme(g) {
+                    return Vec::new();
+                }
+                if !items.iter().any(|existing| emoji_eq(existing, g)) {
+                    items.push(g.to_owned());
+                }
+            }
+        }
+    }
+    items
 }
 
 fn parse_sign(s: &str) -> Option<i32> {
@@ -249,7 +287,7 @@ pub fn format_triggers_message(triggers: &ChatRepTriggers, updated_banner: bool)
          Добавить: <code>/rating_commands + add база, топ</code>\n\
          Убрать: <code>/rating_commands - remove кринж</code>\n\
          Заменить список: <code>/rating_commands + set спасибо</code>\n\
-         Для эмодзи добавьте <code>emoji</code>: <code>/rating_commands emoji + add 🔥</code>\n\
+         Для эмодзи добавьте <code>emoji</code>: <code>/rating_commands emoji + add 🔥 ❤️</code>\n\
          Сбросить: <code>/rating_commands reset</code> (или <code>reset +</code> / <code>reset -</code>)",
         display(&triggers.pos_words),
         display(&triggers.pos_emojis),
@@ -445,8 +483,58 @@ mod tests {
             }
         );
         assert_eq!(
+            parse_rating_commands_args("emoji + add 👍 🔥 ❤️"),
+            RatingCommandsAction::Edit {
+                is_emoji: true,
+                delta: 1,
+                op: TriggerEditOp::Add,
+                items: vec!["👍".into(), "🔥".into(), "❤️".into()],
+            }
+        );
+        assert_eq!(
+            parse_rating_commands_args("emoji + add 👍, 🔥 ❤️; 👏👍🏽🇷🇺👨‍💻 ❤"),
+            RatingCommandsAction::Edit {
+                is_emoji: true,
+                delta: 1,
+                op: TriggerEditOp::Add,
+                items: vec![
+                    "👍".into(),
+                    "🔥".into(),
+                    "❤️".into(),
+                    "👏".into(),
+                    "👍🏽".into(),
+                    "🇷🇺".into(),
+                    "👨‍💻".into(),
+                ],
+            }
+        );
+        assert_eq!(
+            parse_rating_commands_args("emoji + add ok"),
+            RatingCommandsAction::InvalidUsage
+        );
+        assert_eq!(
+            parse_rating_commands_args("emoji + add 123"),
+            RatingCommandsAction::InvalidUsage
+        );
+        assert_eq!(
             parse_rating_commands_args("reset -"),
             RatingCommandsAction::Reset { delta: Some(-1) }
+        );
+    }
+
+    #[test]
+    fn emoji_matching_ignores_variation_selector_in_text_and_reactions() {
+        let triggers = ChatRepTriggers {
+            pos_words: vec![],
+            neg_words: vec![],
+            pos_emojis: vec!["❤️".into()],
+            neg_emojis: vec!["👎".into()],
+        };
+        assert_eq!(match_rep_emoji("❤", &triggers), Some((1, "❤️")));
+        assert_eq!(match_rep_emoji("❤️", &triggers), Some((1, "❤️")));
+        assert_eq!(
+            match_rep_trigger("❤", &triggers, 10),
+            Some((1, "❤️".into()))
         );
     }
 

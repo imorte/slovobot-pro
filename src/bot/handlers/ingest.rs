@@ -9,7 +9,7 @@ use teloxide::prelude::*;
 use teloxide::types::MessageEntityKind;
 use teloxide::types::MessageReactionUpdated;
 #[cfg(feature = "reputation")]
-use teloxide::types::{Chat, MessageId, ReactionType, ThreadId, User};
+use teloxide::types::{Chat, CustomEmojiId, MessageId, ReactionType, ThreadId, User};
 #[cfg(feature = "challenges")]
 use tracing::info;
 use tracing::{Instrument, Span, field, info_span, warn};
@@ -425,6 +425,65 @@ async fn process_message_reaction(
 }
 
 #[cfg(feature = "reputation")]
+async fn resolve_custom_emoji_aliases(
+    bot: &AppBot,
+    state: &AppState,
+    custom_ids: &[CustomEmojiId],
+) -> Vec<String> {
+    let mut resolved: Vec<String> = Vec::new();
+    let mut missing: Vec<CustomEmojiId> = Vec::new();
+    for id in custom_ids {
+        if let Some(cached) = state.custom_emoji_aliases.get(&id.0) {
+            if let Some(alias) = cached {
+                resolved.push(alias);
+            }
+        } else if !missing.iter().any(|m| m.0 == id.0) {
+            missing.push(id.clone());
+        }
+    }
+
+    if !missing.is_empty() {
+        for chunk in missing.chunks(200) {
+            match bot.get_custom_emoji_stickers(chunk.to_vec()).await {
+                Ok(stickers) => {
+                    let mut returned = std::collections::HashMap::with_capacity(stickers.len());
+                    for st in stickers {
+                        if let Some(cid) = st.custom_emoji_id() {
+                            let alias = st
+                                .emoji
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned);
+                            returned.insert(cid.0.clone(), alias);
+                        }
+                    }
+                    for id in chunk {
+                        let alias = returned.remove(&id.0).flatten();
+                        state
+                            .custom_emoji_aliases
+                            .insert(id.0.clone(), alias.clone());
+                        if let Some(a) = alias {
+                            resolved.push(a);
+                        }
+                    }
+                }
+                Err(err) => {
+                    state.metrics.record_telegram_error(&err);
+                    warn!(
+                        error = %err,
+                        count = chunk.len(),
+                        "failed resolving custom emoji stickers for reputation reaction"
+                    );
+                }
+            }
+        }
+    }
+
+    resolved
+}
+
+#[cfg(feature = "reputation")]
 async fn apply_reaction_reputation(
     bot: &AppBot,
     reaction: &MessageReactionUpdated,
@@ -433,25 +492,41 @@ async fn apply_reaction_reputation(
     let Some(actor) = reaction.user().filter(|actor| !actor.is_bot) else {
         return Ok(());
     };
-    let added = reaction
-        .new_reaction
-        .iter()
-        .filter_map(|kind| match kind {
-            ReactionType::Emoji { emoji } if !reaction.old_reaction.contains(kind) => {
-                Some(emoji.as_str())
+    let mut added_standard: Vec<&str> = Vec::new();
+    let mut added_custom: Vec<CustomEmojiId> = Vec::new();
+    for kind in &reaction.new_reaction {
+        if reaction.old_reaction.contains(kind) {
+            continue;
+        }
+        match kind {
+            ReactionType::Emoji { emoji } => added_standard.push(emoji.as_str()),
+            ReactionType::CustomEmoji { custom_emoji_id } => {
+                added_custom.push(custom_emoji_id.clone());
             }
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    if added.is_empty() {
+            _ => {}
+        }
+    }
+    if added_standard.is_empty() && added_custom.is_empty() {
         return Ok(());
     }
     let chat_id = reaction.chat.id;
     let triggers = get_cached_rep_triggers(state, chat_id.0).await?;
-    let Some((delta, trigger)) = added
+    let matched = added_standard
         .into_iter()
-        .find_map(|emoji| match_rep_emoji(emoji, &triggers))
-    else {
+        .find_map(|emoji| match_rep_emoji(emoji, &triggers));
+    let matched = match matched {
+        Some(m) => Some(m),
+        None if !added_custom.is_empty()
+            && (!triggers.pos_emojis.is_empty() || !triggers.neg_emojis.is_empty()) =>
+        {
+            let aliases = resolve_custom_emoji_aliases(bot, state, &added_custom).await;
+            aliases
+                .iter()
+                .find_map(|alias| match_rep_emoji(alias, &triggers))
+        }
+        None => None,
+    };
+    let Some((delta, trigger)) = matched else {
         return Ok(());
     };
     let pool = state.db.pool();

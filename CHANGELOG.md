@@ -2,6 +2,22 @@
 
 Изменения разложены по версиям. Формат опирается на [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), номера версий следуют [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.7] - 2026-12-17
+
+### Для пользователей
+
+- Особая благодарность LuckyCoders (github.com/LuckyCoders): оригинальная идея Словобота и большинства механик принадлежит ему, ссылка есть на сайте и в боте.
+- В репутации теперь учитываются реакции с кастомными (Premium) эмодзи: бот автоматически сопоставляет их с базовым эмодзи-алиасом из настроек чата.
+- В команде /rating_commands emoji можно добавлять и удалять сразу несколько эмодзи через пробел, запятую или слитно, а не только через запятую.
+- Исправлен вызов /del без ответа в супергруппах с топиками (форумах): раньше бот принимал корневое сообщение ветки за ответ чужому участнику.
+
+### Технические изменения
+
+- Указано авторство оригинальной идеи Словобота и большинства механик за [LuckyCoders](https://github.com/LuckyCoders) в `README.md`, `docs/USER_GUIDE.md`, `scripts/build-site.py` (лендинг EN/RU, футер, `llms.txt`, `.md`-зеркала), `src/message_defaults/private_help.html` и `webapp/app.js`.
+- В `src/bot/handlers/ingest.rs` (`apply_reaction_reputation`, `resolve_custom_emoji_aliases`) добавлена поддержка `ReactionType::CustomEmoji` с батч-резолвом через `getCustomEmojiStickers` (чанки по 200) и 24-часовым кэшем `custom_emoji_aliases` в `AppState` (включая negative-кэш и пропуск запросов при пустых списках эмодзи).
+- В `src/features/reputation.rs` и `src/db/rep.rs` добавлен разбор эмодзи по запятым, пробелам и графемным кластерам (`parse_emoji_items`, с отсевом не-эмодзи токенов) и унифицировано `\u{FE0F}`-независимое сравнение при матчинге, добавлении и удалении триггеров.
+- В `src/bot/handlers/commands.rs` (`handle_delete_command`) отфильтрован неявный `reply_to_message` на корень форум-топика (`msg.is_topic_message && r.id == msg.thread_id`).
+
 ## [1.8.6] - 2026-12-17
 
 ### Для пользователей

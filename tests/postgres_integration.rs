@@ -1699,6 +1699,7 @@ fn test_bot_state(db: &Database) -> (AppBot, AppState) {
         known_chats: Cache::new(10),
         known_users: Cache::new(10),
         rep_triggers: Cache::new(10),
+        custom_emoji_aliases: Cache::new(10),
         chat_cooldowns: Cache::new(10),
         rating_enabled: Cache::new(10),
         gif_enabled: Cache::new(10),

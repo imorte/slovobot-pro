@@ -123,6 +123,7 @@ pub struct AppState {
     pub known_users: SyncCache<i64, UserMeta>,
     pub archive_texts: SyncCache<i64, bool>,
     pub rep_triggers: SyncCache<i64, Arc<ChatRepTriggers>>,
+    pub custom_emoji_aliases: SyncCache<String, Option<String>>,
     pub chat_cooldowns: SyncCache<i64, Arc<ChatCooldownSettings>>,
     pub rating_enabled: SyncCache<i64, bool>,
     pub gif_enabled: SyncCache<i64, bool>,

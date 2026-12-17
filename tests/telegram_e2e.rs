@@ -121,6 +121,7 @@ impl TestContext {
             known_chats: Cache::new(100),
             known_users: Cache::new(100),
             rep_triggers: Cache::new(100),
+            custom_emoji_aliases: Cache::new(100),
             chat_cooldowns: Cache::new(100),
             auto_cleanup_secs: Cache::new(100),
             chat_modules: Cache::new(100),

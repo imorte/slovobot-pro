@@ -461,6 +461,10 @@ async fn async_main(healthcheck: bool) -> Result<()> {
         known_chats,
         known_users,
         rep_triggers,
+        custom_emoji_aliases: SyncCache::builder()
+            .max_capacity(10_000)
+            .time_to_live(Duration::from_secs(24 * 3600))
+            .build(),
         chat_cooldowns,
         rating_enabled,
         gif_enabled,
