@@ -1510,6 +1510,14 @@ async function renderPrivacySubTab(gen) {
         },
       })
     );
+    $content.appendChild(
+      el('div', { class: 'card muted' }, [
+        el('div', {
+          style: 'font-size:13px;line-height:1.45',
+          text: 'Оригинальная идея Словобота и большинства его механик принадлежит LuckyCoders.',
+        }),
+      ])
+    );
   } catch (err) {
     if (gen !== state.viewGen) return;
     card.textContent = err.message;

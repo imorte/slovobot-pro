@@ -20,7 +20,7 @@
   <a href="https://t.me/slovobot_pro_bot?startgroup=landing&admin=delete_messages">Добавить бота в чат</a>
 </p>
 
-Открытый Telegram-бот для групповых чатов на Rust (`teloxide` + PostgreSQL 19 + нативный рендер `tiny-skia` / `cosmic-text` / `webp`). Объединяет статистику и репутацию в духе `@Slov0bot`, генератор цитат **QuotLy** (`@QuotLyBot`) и ежедневные игры со стикерами в одном контейнере.
+Открытый Telegram-бот для групповых чатов на Rust (`teloxide` + PostgreSQL 19 + нативный рендер `tiny-skia` / `cosmic-text` / `webp`). Оригинальная идея Словобота и большинства его механик принадлежит **LuckyCoders**; эта открытая версия написана на Rust и объединяет статистику, репутацию, генератор цитат **QuotLy** (`@QuotLyBot`), ежедневные игры и Mini App в одном контейнере.
 
 ## Возможности
 
@@ -95,3 +95,7 @@
 - [Нагрузочное тестирование и прогноз диска](docs/LOADTEST_REPORT.md): стенд [compose.loadtest.yml](compose.loadtest.yml), замеры на PostgreSQL 19 (`512m`) и расчет роста базы на 30/90/365 дней.
 - Стек v1.0 и план дальнейших работ. [Архитектурный аудит и дорожная карта](docs/ROADMAP.md).
 - [Редактируемые схемы draw.io](docs/diagrams/slovobot-pro.drawio) (экспорт PNG/SVG и генератор [build_diagrams.py](docs/diagrams/build_diagrams.py)).
+
+## Происхождение и авторы
+
+Оригинальная идея Словобота и большинства его механик принадлежит **LuckyCoders**. Текущую открытую реализацию на Rust поддерживает Александр Гончаров (`websanya`) под лицензией MIT.

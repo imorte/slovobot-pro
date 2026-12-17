@@ -201,9 +201,9 @@ docker compose up -d --build
 
 Spotted a bug, a false positive in the profanity rules, or have an idea for a new command? Open an issue or send a pull request. Stars also help other group admins find the bot.
 
-### Maintained by websanya
+### Credits and license
 
-I'm Alexander Goncharov (websanya). I build and maintain Slovobot in my own time under the MIT license.
+The original idea of Slovobot and most of its mechanics belong to LuckyCoders. This open-source Rust rewrite is built and maintained by Alexander Goncharov (websanya) under the MIT license.
 
 Every module stays free and open. Check the changelog on GitHub or open `/changelog` inside Telegram to follow releases.
 

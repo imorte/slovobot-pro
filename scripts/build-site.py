@@ -530,9 +530,10 @@ CONTENT = {
             "Open an issue or send a pull request. Stars also help other group admins find the bot."
         ),
         "support_col1_cta": "Open repository",
-        "support_col2_h3": "Maintained by websanya",
+        "support_col2_h3": "Credits and license",
         "support_col2_p1": (
-            "I'm Alexander Goncharov (websanya). I build and maintain Slovobot in my own time under the MIT license."
+            "The original idea of Slovobot and most of its mechanics belong to LuckyCoders. "
+            "This open-source Rust rewrite is built and maintained by Alexander Goncharov (websanya) under the MIT license."
         ),
         "support_col2_p2": (
             "Every module stays free and open. Check the changelog on GitHub or open `/changelog` inside Telegram to follow releases."
@@ -561,7 +562,7 @@ CONTENT = {
             ),
         ],
         "lightbox_close": "Close",
-        "footer_note": f"MIT License · Alexander Goncharov (websanya) · v{VERSION}",
+        "footer_note": f"MIT License · Original idea by LuckyCoders · Maintained by websanya · v{VERSION}",
         "footer_links": [
             (REPO_URL, "GitHub"),
             (f"{REPO_URL}/releases", "Releases"),
@@ -713,9 +714,10 @@ CONTENT = {
             "Заводите issue или присылайте pull request. Звездочка на GitHub помогает другим админам найти бота."
         ),
         "support_col1_cta": "Открыть репозиторий",
-        "support_col2_h3": "Автор и лицензия",
+        "support_col2_h3": "Авторы и лицензия",
         "support_col2_p1": (
-            "Я Александр Гончаров (websanya). Пишу и поддерживаю Словобот в свободное время под лицензией MIT."
+            "Оригинальная идея Словобота и большинства его механик принадлежит LuckyCoders. "
+            "Эту открытую версию на Rust пишет и поддерживает Александр Гончаров (websanya) под лицензией MIT."
         ),
         "support_col2_p2": (
             "Все модули бесплатны и открыты. За обновлениями удобно следить в релизах на GitHub или командой `/changelog` прямо в чате."
@@ -744,7 +746,7 @@ CONTENT = {
             ),
         ],
         "lightbox_close": "Закрыть",
-        "footer_note": f"Лицензия MIT · Александр Гончаров (websanya) · v{VERSION}",
+        "footer_note": f"Лицензия MIT · Идея LuckyCoders · Поддержка websanya · v{VERSION}",
         "footer_links": [
             (REPO_URL, "GitHub"),
             (f"{REPO_URL}/releases", "Релизы"),
@@ -1591,7 +1593,7 @@ def render_llms_txt(modules_data: dict) -> str:
 
 ### Disambiguation
 
-Slovobot (`websanya/slovobot-pro`, Telegram handle `@slovobot_pro_bot`) is an independent open-source Rust rewrite inspired by classic Russian group chat bots (`@Slov0bot` and `@QuotLyBot`). It is not affiliated with any commercial SaaS bot or paid subscription service.
+Slovobot (`websanya/slovobot-pro`, Telegram handle `@slovobot_pro_bot`) is an independent open-source Rust rewrite. The original idea of Slovobot and most of its mechanics belong to LuckyCoders; the project also adds native QuotLy-style quote stickers (`@QuotLyBot`). It is not affiliated with any commercial SaaS bot or paid subscription service.
 
 ### Operational boundaries and non-goals
 

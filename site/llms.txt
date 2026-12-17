@@ -4,7 +4,7 @@
 
 ### Disambiguation
 
-Slovobot (`websanya/slovobot-pro`, Telegram handle `@slovobot_pro_bot`) is an independent open-source Rust rewrite inspired by classic Russian group chat bots (`@Slov0bot` and `@QuotLyBot`). It is not affiliated with any commercial SaaS bot or paid subscription service.
+Slovobot (`websanya/slovobot-pro`, Telegram handle `@slovobot_pro_bot`) is an independent open-source Rust rewrite. The original idea of Slovobot and most of its mechanics belong to LuckyCoders; the project also adds native QuotLy-style quote stickers (`@QuotLyBot`). It is not affiliated with any commercial SaaS bot or paid subscription service.
 
 ### Operational boundaries and non-goals
 
