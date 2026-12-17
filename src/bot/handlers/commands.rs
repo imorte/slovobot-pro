@@ -89,8 +89,6 @@ use super::spawn_heavy_command;
 use super::user_display_name;
 
 #[cfg(feature = "fun")]
-const AI_NOT_CONFIGURED_REPLY: &str = "ИИ-анекдоты еще не настроены. Пока можно попробовать /anek.";
-#[cfg(feature = "fun")]
 const AI_UPSTREAM_ERROR_REPLIES: &[&str] = &[
     "ИИ решил устроить глобальный шатдаун, лишь бы не придумывать этот анекдот.",
     "Нейросеть увидела запрос и выдернула вилку из розетки. Попробуйте позже.",
@@ -1031,7 +1029,7 @@ async fn run_command(
                     chat_id,
                     thread_id,
                     Some(msg.id),
-                    AI_NOT_CONFIGURED_REPLY,
+                    "Разработчик зажал денег на нейросеть. Пока остается только бесплатный /anek.",
                 );
                 return Ok(());
             }
@@ -1161,7 +1159,7 @@ async fn run_command(
                             chat_id,
                             thread_id,
                             Some(msg_id),
-                            AI_NOT_CONFIGURED_REPLY,
+                            "Разработчик зажал денег на нейросеть. Пока остается только бесплатный /anek.",
                         );
                     }
                     AiJokeOutcome::Cooldown(secs) => {

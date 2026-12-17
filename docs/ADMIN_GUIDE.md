@@ -179,9 +179,9 @@
 | `MESSAGE_TEXT_RETENTION_DAYS` | `storage.message_text_retention_days` | `0` | Автоочистка сохраненных текстов старше N дней (`0` отключает; проверяется каждые 6 часов) |
 | `IMAGE_DECODE_SLOTS` | переменная среды | `1` | Число параллельных слотов декодирования изображений (`1..=4`, защищает 512 МБ cgroup от пиковых аллокаций) |
 | нет | `storage.gif_approval_score` | `1` | Минимальный суммарный рейтинг GIF для `/gif`, целое число от 1. При запуске бот применяет порог и к ранее сохраненным GIF. Для стикеров порог всегда равен 1 |
-| `LLM_BASE_URL` | `llm.base_url` | `https://api.openai.com/v1` | Базовый URL OpenAI-совместимого API. В шаблоне указан Z.AI (`https://api.z.ai/api/paas/v4`). HTTP-редиректы отключены |
-| `LLM_API_KEY` | `llm.api_key` | пусто | Bearer-ключ выбранного API для `/ia`. При подключении по loopback ключ можно опустить |
-| `LLM_MODEL` | `llm.model` | `gpt-4o-mini` | Имя модели. В шаблоне указан `glm-5.3-flash` (`timeout_secs = 25`, `user_cooldown_secs = 30`) |
+| `LLM_BASE_URL` | `llm.base_url` | `https://api.openai.com/v1` | OpenAI-совместимый endpoint (`/chat/completions`); HTTP-редиректы отключены |
+| `LLM_API_KEY` | `llm.api_key` | пусто | Bearer-ключ для `/ia`. При подключении по loopback ключ можно опустить |
+| `LLM_MODEL` | `llm.model` | `gpt-4o-mini` | Имя модели (`timeout_secs = 25`, `user_cooldown_secs = 30`) |
 | `LLM_DAILY_CHAT_LIMIT` | `llm.daily_chat_limit` | `50` | Суточный лимит запросов `/ia` на один чат (`0` снимает лимит) |
 | `WEBAPP_ENABLED` | `webapp.enabled` | `false` | Включает встроенный HTTP-сервер Telegram Mini App (`/app`, `/quiz_off`) |
 | `WEBAPP_BIND` | `webapp.bind` | `0.0.0.0:8080` | Адрес прослушивания HTTP-сервера Mini App внутри контейнера |
@@ -312,5 +312,5 @@ histogram_quantile(0.99, sum by (le) (rate(slovobot_quote_render_duration_ms_buc
 - Бот отвечает только на команды, но не видит обычные сообщения и не строит `/stat` и `/top`: не отключен Group Privacy в `@BotFather` (`/setprivacy -> Disable`) и бот не назначен админом группы.
 - Ошибка `409 Conflict: terminated by other getUpdates request`: запущено два экземпляра бота с одним `TELOXIDE_TOKEN` (например локально и на VPS одновременно).
 - Контейнер `postgres` падает при старте на существующем томе после обновления с PG 17: смонтирован старый путь `/var/lib/postgresql/data` вместо `/var/lib/postgresql` либо в томе лежат бинарные файлы формата PG 17 (нужен перенос через `pg_dump`).
-- Если `/ia` отвечает, что ИИ-анекдоты еще не настроены, укажите ключ выбранного API в `LLM_API_KEY`. При подключении по loopback ключ можно опустить.
+- Команда `/ia` отвечает, что ИИ-анекдоты не настроены: для удаленного URL нужен `LLM_API_KEY`. При подключении по loopback ключ можно опустить.
 - Команда `/qs` просит нажать `/start` в ЛС: Telegram запрещает боту создавать стикерпак от имени пользователя, с которым у бота еще не было личного диалога.

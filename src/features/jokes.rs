@@ -28,11 +28,8 @@ const ANEKDOT_USER_AGENT: &str = concat!(
     " (+https://github.com/websanya/slovobot-pro)"
 );
 const MAX_ANEKDOT_HTML_BYTES: usize = 2 * 1024 * 1024;
-const ZAI_BASE_URL: &str = "https://api.z.ai/api/paas/v4";
-const ZAI_JOKE_MODEL: &str = "glm-5.3-flash";
 const MAX_LLM_RESPONSE_BYTES: usize = 512 * 1024;
 const MAX_LLM_TOPIC_CHARS: usize = 200;
-const MAX_LLM_JOKE_CHARS: usize = 600;
 
 static BOX_SEL: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("div.topicbox[data-id]").expect("valid css selector"));
@@ -459,8 +456,6 @@ struct ChatCompletionRequest {
     messages: Vec<ChatMessage>,
     temperature: f32,
     max_tokens: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning_effort: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -477,7 +472,6 @@ struct ChatCompletionResponse {
 #[derive(Deserialize)]
 struct ChatChoice {
     message: ChatChoiceMessage,
-    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -543,7 +537,40 @@ pub async fn generate_ai_joke(
         return AiJokeOutcome::Cooldown(wait);
     }
 
-    let req = ai_joke_request(http, cfg, topic);
+    let user_prompt = match topic.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t) => {
+            let clean_topic: String = t.chars().take(MAX_LLM_TOPIC_CHARS).collect();
+            format!("Придумай короткий остроумный анекдот на тему: {clean_topic}")
+        }
+        None => "Придумай короткий остроумный анекдот на случайную жизненную или айтишную тему."
+            .to_owned(),
+    };
+
+    let endpoint = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
+    let body = ChatCompletionRequest {
+        model: cfg.model.clone(),
+        messages: vec![
+            ChatMessage {
+                role: "system",
+                content: "Ты остроумный автор коротких анекдотов на русском языке. Отвечай ТОЛЬКО текстом самого анекдота (2-6 строк), без вступлений, пояснений и кавычек. Пиши е во всех словах, где возможен такой вариант.".to_owned(),
+            },
+            ChatMessage {
+                role: "user",
+                content: user_prompt,
+            },
+        ],
+        temperature: 0.95,
+        max_tokens: 280,
+    };
+
+    let mut req = http
+        .post(&endpoint)
+        .timeout(Duration::from_secs(cfg.timeout_secs))
+        .json(&body);
+    if !cfg.api_key.trim().is_empty() {
+        req = req.bearer_auth(cfg.api_key.trim());
+    }
+
     async {
         let outcome = request_ai_joke(req).await;
         if matches!(&outcome, AiJokeOutcome::UpstreamError(_)) {
@@ -559,86 +586,36 @@ pub async fn generate_ai_joke(
     .await
 }
 
-fn ai_joke_request(
-    http: &reqwest::Client,
-    cfg: &LlmConfig,
-    topic: Option<&str>,
-) -> reqwest::RequestBuilder {
-    let user_prompt = match topic.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(topic) => topic.chars().take(MAX_LLM_TOPIC_CHARS).collect(),
-        None => "Выбери тему сам. Подойдет бытовая, рабочая или абсурдная ситуация.".to_owned(),
-    };
-
-    let base_url = cfg.base_url.trim_end_matches('/');
-    let zai_flash = base_url == ZAI_BASE_URL && cfg.model == ZAI_JOKE_MODEL;
-    let body = ChatCompletionRequest {
-        model: cfg.model.clone(),
-        messages: vec![
-            ChatMessage {
-                role: "system",
-                content: format!(
-                    "Придумай один смешной анекдот на естественном разговорном русском языке. \
-                     Текст пользователя задает тему. Напиши короткий анекдот в 1–3 предложениях \
-                     или средний до 8 коротких предложений или реплик. Весь текст должен занимать \
-                     не больше {MAX_LLM_JOKE_CHARS} символов. Начни сразу с ситуации или диалога \
-                     и закончи неожиданной смешной развязкой. Избегай заезженных шуток и кальки \
-                     с английского. Выведи только текст анекдота, без заголовка и пояснений."
-                ),
-            },
-            ChatMessage {
-                role: "user",
-                content: user_prompt,
-            },
-        ],
-        temperature: 0.95,
-        // Flash uses part of its token budget for reasoning before returning the joke.
-        max_tokens: if zai_flash { 2048 } else { 400 },
-        reasoning_effort: zai_flash.then_some("low"),
-    };
-
-    let mut req = http
-        .post(format!("{base_url}/chat/completions"))
-        .timeout(Duration::from_secs(cfg.timeout_secs))
-        .json(&body);
-    if !cfg.api_key.trim().is_empty() {
-        req = req.bearer_auth(cfg.api_key.trim());
-    }
-    req
-}
-
 async fn request_ai_joke(req: reqwest::RequestBuilder) -> AiJokeOutcome {
-    let resp = match req.send().await {
-        Ok(resp) => resp,
-        Err(err) => return AiJokeOutcome::UpstreamError(err.without_url().to_string()),
-    };
-    if !resp.status().is_success() {
-        return AiJokeOutcome::UpstreamError(format!("HTTP {}", resp.status()));
+    match req.send().await {
+        Ok(resp) => {
+            if !resp.status().is_success() {
+                let code = resp.status();
+                return AiJokeOutcome::UpstreamError(format!("HTTP {code}"));
+            }
+            let Some(bytes) = read_response_bytes_limited(resp, MAX_LLM_RESPONSE_BYTES).await
+            else {
+                return AiJokeOutcome::UpstreamError("ответ модели превышает лимит".to_owned());
+            };
+            match serde_json::from_slice::<ChatCompletionResponse>(&bytes) {
+                Ok(parsed) => {
+                    let text = parsed
+                        .choices
+                        .into_iter()
+                        .next()
+                        .and_then(|c| c.message.content)
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty());
+                    match text {
+                        Some(j) => AiJokeOutcome::Joke(j),
+                        None => AiJokeOutcome::UpstreamError("пустой ответ модели".to_owned()),
+                    }
+                }
+                Err(err) => AiJokeOutcome::UpstreamError(format!("invalid JSON response: {err}")),
+            }
+        }
+        Err(err) => AiJokeOutcome::UpstreamError(err.without_url().to_string()),
     }
-    let Some(bytes) = read_response_bytes_limited(resp, MAX_LLM_RESPONSE_BYTES).await else {
-        return AiJokeOutcome::UpstreamError("ответ модели превышает лимит".to_owned());
-    };
-    parse_ai_joke_response(&bytes)
-}
-
-fn parse_ai_joke_response(bytes: &[u8]) -> AiJokeOutcome {
-    let parsed = match serde_json::from_slice::<ChatCompletionResponse>(bytes) {
-        Ok(parsed) => parsed,
-        Err(err) => return AiJokeOutcome::UpstreamError(format!("invalid JSON response: {err}")),
-    };
-    let Some(choice) = parsed.choices.into_iter().next() else {
-        return AiJokeOutcome::UpstreamError("пустой ответ модели".to_owned());
-    };
-    if !matches!(choice.finish_reason.as_deref(), None | Some("stop")) {
-        return AiJokeOutcome::UpstreamError("модель не закончила анекдот".to_owned());
-    }
-    let text = choice.message.content.as_deref().unwrap_or_default().trim();
-    if text.is_empty() {
-        return AiJokeOutcome::UpstreamError("пустой ответ модели".to_owned());
-    }
-    if text.chars().count() > MAX_LLM_JOKE_CHARS {
-        return AiJokeOutcome::UpstreamError("анекдот превышает лимит длины".to_owned());
-    }
-    AiJokeOutcome::Joke(text.to_owned())
 }
 
 #[cfg(test)]
@@ -648,87 +625,6 @@ mod anek_mock;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn ai_joke_request_sets_zai_parameters_and_omits_them_for_other_providers() {
-        let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        let cfg = LlmConfig {
-            base_url: format!("{ZAI_BASE_URL}/"),
-            model: ZAI_JOKE_MODEL.to_owned(),
-            api_key: "fixture-key".to_owned(),
-            ..LlmConfig::default()
-        };
-        let request = ai_joke_request(&http, &cfg, Some("  коты и мыши  "))
-            .build()
-            .unwrap();
-        assert_eq!(request.method(), reqwest::Method::POST);
-        assert_eq!(
-            request.url().as_str(),
-            "https://api.z.ai/api/paas/v4/chat/completions"
-        );
-        assert_eq!(
-            request.headers()[reqwest::header::AUTHORIZATION],
-            "Bearer fixture-key"
-        );
-        let body: serde_json::Value =
-            serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
-        assert_eq!(body["model"], "glm-5.3-flash");
-        assert_eq!(body["reasoning_effort"], "low");
-        assert_eq!(body["messages"][1]["content"], "коты и мыши");
-
-        let cfg = LlmConfig {
-            api_key: "fixture-openai-key".to_owned(),
-            ..LlmConfig::default()
-        };
-        let request = ai_joke_request(&http, &cfg, Some("  ")).build().unwrap();
-        assert_eq!(
-            request.url().as_str(),
-            "https://api.openai.com/v1/chat/completions"
-        );
-        assert_eq!(
-            request.headers()[reqwest::header::AUTHORIZATION],
-            "Bearer fixture-openai-key"
-        );
-        let body: serde_json::Value =
-            serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
-        assert_eq!(body["model"], "gpt-4o-mini");
-        assert!(body.get("reasoning_effort").is_none());
-        assert!(
-            body["messages"][1]["content"]
-                .as_str()
-                .unwrap()
-                .contains("Выбери тему сам")
-        );
-    }
-
-    #[test]
-    fn ai_joke_response_requires_a_complete_bounded_joke() {
-        let response = |content: Option<&str>, finish_reason: &str| {
-            serde_json::to_vec(&serde_json::json!({"choices": [{
-                "message": {"content": content, "reasoning_content": "Внутренние рассуждения"},
-                "finish_reason": finish_reason
-            }]}))
-            .unwrap()
-        };
-        let joke =
-            "Кот устроился сторожем в рыбный магазин. За ночь ничего не пропало, кроме улик.";
-        assert!(matches!(
-            parse_ai_joke_response(&response(Some(joke), "stop")),
-            AiJokeOutcome::Joke(text) if text == joke
-        ));
-
-        let long = "а".repeat(MAX_LLM_JOKE_CHARS + 1);
-        for (content, finish_reason) in [
-            (Some(joke), "length"),
-            (None, "stop"),
-            (Some(long.as_str()), "stop"),
-        ] {
-            assert!(matches!(
-                parse_ai_joke_response(&response(content, finish_reason)),
-                AiJokeOutcome::UpstreamError(_)
-            ));
-        }
-    }
 
     #[test]
     fn scrapes_anekdot_ru_html_boxes() {
