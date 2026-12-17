@@ -263,10 +263,22 @@ impl PendingAuditState {
         let mut pending = self.pending.lock().await;
         if let Some(audit) = pending.get_mut(&chat_id) {
             audit.has_major |= major;
-            if audit.lines.len() < MAX_AUDIT_LINES && !audit.lines.contains(&line) {
+            // Replace previous state of the same setting (prefix before `:`) so rapid toggles show only the final value.
+            if let Some((prefix, _)) = line.split_once(':') {
+                let needle = format!("{prefix}:");
+                if let Some(existing) = audit.lines.iter_mut().find(|l| l.starts_with(&needle)) {
+                    *existing = line;
+                } else if audit.lines.len() < MAX_AUDIT_LINES {
+                    audit.lines.push(line);
+                }
+            } else if audit.lines.len() < MAX_AUDIT_LINES && !audit.lines.contains(&line) {
                 audit.lines.push(line);
             }
-            None
+            // True debounce: reset the 15s timer on every new change so rapid edits coalesce into one notice.
+            audit.cancel.cancel();
+            let cancel = CancellationToken::new();
+            audit.cancel = cancel.clone();
+            Some(cancel)
         } else {
             let cancel = CancellationToken::new();
             pending.insert(
@@ -1153,7 +1165,7 @@ pub async fn flush_all_audit_notices(bot: &AppBot, state: &AppState) -> AppResul
     Ok(())
 }
 
-async fn record_audit_change(
+pub(crate) async fn record_audit_change(
     bot: &AppBot,
     state: &AppState,
     chat_id: i64,
@@ -1203,9 +1215,9 @@ async fn send_audit_notice(bot: &AppBot, state: &AppState, audit: &PendingAudit)
         .filter(|&id| id > 0)
         .map(|id| ThreadId(MessageId(id)));
     if audit.has_major {
-        crate::bot::telegram::send_html(
+        crate::bot::telegram::send_content_html_keep_parent(
             bot,
-            &state.metrics,
+            state,
             ChatId(audit.chat_id),
             thread_id,
             None,

@@ -793,54 +793,72 @@ pub fn llm_configured(cfg: &crate::config::LlmConfig) -> bool {
 const GROUP_COMMANDS: &[(BotCommand, &str)] = {
     use BotCommand::*;
     &[
-        (Help, "Возможности и команды"),
-        (App, "Mini App: игра, стата и настройки"),
-        (Quote, "Сделать цитату"),
-        (Stat, "Статистика чата"),
-        (Me, "Моя активность и слова"),
-        (Top, "Частые слова чата"),
-        (Rating, "Рейтинг репутации"),
-        (Tag, "Поставить тег участнику"),
-        (QuoteTop, "Топ стикеров чата"),
-        (Pidor, "Пидор дня"),
-        (Human, "Человек дня"),
-        (Reg, "Записаться в игры дня"),
-        (DayStats, "Статистика игр дня"),
-        (Toxic, "Токсик чата"),
-        (Nomat, "Серия «Без мата»"),
+        (Help, "Каталог команд и быстрый запуск"),
+        (App, "Mini App: стата, игры и настройки"),
+        (Quote, "Сделать стикер-цитату (ответ на пост)"),
+        (Stat, "Статистика чата по периодам"),
+        (Me, "Моя статистика и PNG-карточка"),
+        (Top, "Топ 20 частых слов чата"),
+        (Rating, "Рейтинг репутации участников"),
+        (Tag, "Голосование за тег участника"),
+        (Untag, "Снять тег с участника"),
+        (QuoteTop, "Топ стикеров и паков чата"),
+        (Pidor, "Ежедневная игра «Пидор дня»"),
+        (Human, "Ежедневная игра «Человек дня»"),
+        (Reg, "Записаться в ежедневные игры"),
+        (Unreg, "Выйти из ежедневных игр"),
+        (DayStats, "Статистика и рекорды игр дня"),
+        (Toxic, "Текущий токсик чата и Зал славы"),
+        (Nomat, "Серия «Без мата» и рекорды"),
         (WordsTop, "Топ слов по категориям"),
-        (Taboo, "Игра табу"),
-        (Anek, "Анекдот"),
-        (Gif, "Одобренная гифка"),
-        (Sticker, "Стикер чата"),
+        (Taboo, "Игра на время без запрещенных слов"),
+        (Anek, "Случайный анекдот или поиск по теме"),
+        (Gif, "Гифка из общего пула с оценкой"),
+        (Sticker, "Стикер из пула чата с оценкой"),
+        (QuizOff, "Отключить мои цитаты в викторине"),
+        (ForgetMe, "Стереть мои сохраненные тексты"),
+        (Changelog, "История версий и обновлений бота"),
+        (Start, "О боте и стартовая справка"),
     ]
 };
 
 const ADMIN_COMMANDS: &[(BotCommand, &str)] = {
     use BotCommand::*;
     &[
-        (Settings, "Открыть настройки чата в App"),
-        (QuotePack, "Управление паками цитат"),
-        (DaySettings, "Настройки игр дня"),
-        (WordsDict, "Словари челленджей"),
-        (Pardon, "Отменить ложный сброс"),
-        (Cooldown, "Кулдауны команд"),
-        (Privacy, "Приватность чата"),
+        (Settings, "Приватная панель настроек в ЛС"),
+        (Privacy, "Архив текстов и приватность чата"),
+        (Cleanup, "Автоудаление ответов и команд"),
+        (Cooldown, "Кулдауны команд в чате"),
+        (QuotePack, "Стикерпаки цитат: создать, импорт"),
+        (QuoteSettings, "Стиль, фон и формат цитат /q"),
+        (QuoteSave, "Сохранить стикер или фото в пак"),
+        (QuoteDelete, "Удалить стикер из пака цитат"),
+        (QuotePosition, "Переместить стикер в паке цитат"),
+        (DaySettings, "Настройки и авторозыгрыш игр дня"),
+        (RatingCommands, "Слова и реакции для репутации"),
+        (RatingSwitch, "Вкл/выкл уведомления о репутации"),
+        (WordsDict, "Словари категорий и табу"),
+        (NofuckHardcore, "Хардкор-режим «Без мата»"),
+        (Pardon, "Отменить ложный сброс «Без мата»"),
+        (GifOff, "Вкл/выкл гифки в чате"),
+        (ChangelogPost, "Опубликовать анонс новой версии"),
+        (ChangelogStatus, "Статус рассылки обновлений"),
     ]
 };
 
 const PRIVATE_COMMANDS: &[(BotCommand, &str)] = {
     use BotCommand::*;
     &[
-        (Start, "Приветствие"),
-        (Help, "Возможности бота"),
-        (App, "Mini App"),
+        (Start, "Приветствие и список возможностей"),
+        (Help, "Каталог команд и справка"),
+        (App, "Открыть Mini App для моих чатов"),
         (Settings, "Настройки моих групп"),
-        (Me, "Моя активность в чатах"),
+        (Me, "Моя статистика по всем чатам"),
         (Top, "Мои частые слова"),
-        (Anek, "Анекдот"),
+        (Anek, "Случайный анекдот или поиск"),
         (Privacy, "Приватность и мои данные"),
-        (Changelog, "Что нового"),
+        (ForgetMe, "Стереть мои тексты в выбранном чате"),
+        (Changelog, "История версий и обновлений бота"),
     ]
 };
 
@@ -1118,10 +1136,12 @@ mod tests {
             "top",
             "rating",
             "tag",
+            "untag",
             "qtop",
             "pidor",
             "human",
             "reg",
+            "unreg",
             "day_stats",
             "toxic",
             "nomat",
@@ -1130,6 +1150,10 @@ mod tests {
             "anek",
             "gif",
             "sticker",
+            "quiz_off",
+            "forget_me",
+            "changelog",
+            "start",
         ];
         assert_eq!(names(group), compiled(&group_expected));
         assert_eq!(names(group_llm), compiled(&group_expected));
@@ -1137,16 +1161,41 @@ mod tests {
         let mut admin_expected = vec!["help", "app"];
         admin_expected.extend([
             "settings",
-            "qpack",
-            "day_settings",
-            "words_dict",
-            "pardon",
-            "cooldown",
             "privacy",
+            "cleanup",
+            "cooldown",
+            "qpack",
+            "qsettings",
+            "qs",
+            "qd",
+            "qpos",
+            "day_settings",
+            "rating_commands",
+            "rating_switch",
+            "words_dict",
+            "nofuck_hardcore",
+            "pardon",
+            "gif_off",
+            "changelog_post",
+            "changelog_status",
         ]);
         admin_expected.extend(&group_expected[2..]);
         assert_eq!(names(admin), compiled(&admin_expected));
         assert_eq!(names(admin_llm), compiled(&admin_expected));
+
+        // Verify every single compiled command in BotCommand::ALL is covered in group/admin slash menu.
+        let mut covered: std::collections::HashSet<String> =
+            admin_expected.iter().map(|s| (*s).to_owned()).collect();
+        covered.insert("ia".to_owned());
+        for cmd in BotCommand::ALL {
+            if cmd.feature_module().is_compiled() {
+                assert!(
+                    covered.contains(cmd.metric_name()),
+                    "command /{} missing from Telegram slash autocomplete",
+                    cmd.metric_name()
+                );
+            }
+        }
 
         assert_eq!(
             names(private),
@@ -1159,6 +1208,7 @@ mod tests {
                 "top",
                 "anek",
                 "privacy",
+                "forget_me",
                 "changelog",
             ])
         );
@@ -1174,6 +1224,7 @@ mod tests {
                 "anek",
                 "ia",
                 "privacy",
+                "forget_me",
                 "changelog",
             ])
         );

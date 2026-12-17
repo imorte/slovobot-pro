@@ -108,7 +108,6 @@ struct AdminSettingsRow {
     nofuck_hardcore: bool,
     release_notifications: bool,
     quiz_profanity_filter: bool,
-    home_thread_id: Option<i64>,
 }
 
 async fn today_handler(
@@ -717,7 +716,7 @@ async fn get_admin_settings_handler(
                 archive_texts, delete_archive_on_leave, auto_cleanup_secs,
                 delete_trigger_commands, weekly_digest_enabled, daily_summary_enabled,
                 rating_enabled, nofuck_hardcore, release_notifications,
-                quiz_profanity_filter, home_thread_id
+                quiz_profanity_filter
          FROM chats WHERE chat_id = $1",
     )
     .bind(chat_id)
@@ -823,7 +822,7 @@ async fn patch_admin_settings_handler(
                    archive_texts, delete_archive_on_leave, auto_cleanup_secs,
                    delete_trigger_commands, weekly_digest_enabled, daily_summary_enabled,
                    rating_enabled, nofuck_hardcore, release_notifications,
-                   quiz_profanity_filter, home_thread_id",
+                   quiz_profanity_filter",
     )
     .bind(chat_id)
     .bind(body.module_stats)
@@ -875,39 +874,104 @@ async fn patch_admin_settings_handler(
         let _ = sync_chat_commands(&rt.bot, &rt.state, ChatId(chat_id), new_mods).await;
     }
 
-    // Critical changes notify the chat with a short auto-cleaned notice.
-    let mut notes = Vec::new();
-    if body.archive_texts == Some(false) {
-        notes.push("Архив текстов выключен");
+    // Record exact human-readable changes into the shared 15s debounced audit queue
+    // so rapid toggles coalesce into one single grouped chat notice.
+    let on_off = |v: bool| {
+        if v {
+            "включен"
+        } else {
+            "выключен"
+        }
+    };
+    let on_off_f = |v: bool| {
+        if v {
+            "включена"
+        } else {
+            "выключена"
+        }
+    };
+    let on_off_n = |v: bool| {
+        if v {
+            "включено"
+        } else {
+            "выключено"
+        }
+    };
+    let on_off_p = |v: bool| {
+        if v {
+            "включены"
+        } else {
+            "выключены"
+        }
+    };
+
+    let mut audit_entries: Vec<(bool, String)> = Vec::new();
+    if let Some(v) = body.module_stats {
+        audit_entries.push((true, format!("Модуль «Статистика»: {}", on_off(v))));
     }
-    if body.nofuck_hardcore == Some(true) {
-        notes.push("Включен хардкор «Без мата»");
+    if let Some(v) = body.module_reputation {
+        audit_entries.push((true, format!("Модуль «Репутация»: {}", on_off(v))));
     }
-    if body.module_stats.is_some()
-        || body.module_reputation.is_some()
-        || body.module_quotes.is_some()
-        || body.module_daily.is_some()
-        || body.module_challenges.is_some()
-        || body.module_fun.is_some()
-        || body.module_miniapp.is_some()
-    {
-        notes.push("Обновлен состав модулей чата");
+    if let Some(v) = body.module_quotes {
+        audit_entries.push((true, format!("Модуль «Цитаты»: {}", on_off(v))));
     }
-    if !notes.is_empty() {
-        let tid = updated
-            .home_thread_id
-            .and_then(|v| i32::try_from(v).ok())
-            .filter(|v| *v > 0)
-            .map(|v| ThreadId(MessageId(v)));
-        let actor_name = user.user.display_name();
-        let actor = escape_html(&actor_name);
-        let notice = format!(
-            "⚙️ <b>Настройки чата:</b> {} (изменил {actor})",
-            notes.join(", ")
-        );
-        let _ =
-            send_content_html_keep_parent(&rt.bot, &rt.state, ChatId(chat_id), tid, None, &notice)
-                .await;
+    if let Some(v) = body.module_daily {
+        audit_entries.push((true, format!("Модуль «Игры дня»: {}", on_off(v))));
+    }
+    if let Some(v) = body.module_challenges {
+        audit_entries.push((true, format!("Модуль «Токсик и челленджи»: {}", on_off(v))));
+    }
+    if let Some(v) = body.module_fun {
+        audit_entries.push((true, format!("Модуль «Анекдоты и медиа»: {}", on_off(v))));
+    }
+    if let Some(v) = body.module_miniapp {
+        audit_entries.push((true, format!("Викторина «Угадай цитату»: {}", on_off_f(v))));
+    }
+    if let Some(v) = body.archive_texts {
+        audit_entries.push((true, format!("Архив текстов: {}", on_off(v))));
+    }
+    if let Some(v) = body.delete_archive_on_leave {
+        audit_entries.push((
+            false,
+            format!("Очистка архива при выходе бота: {}", on_off_f(v)),
+        ));
+    }
+    if let Some(v) = body.auto_cleanup_secs {
+        let label = if v <= 0 {
+            "выключено".to_owned()
+        } else {
+            format!("{v} сек")
+        };
+        audit_entries.push((false, format!("Автоудаление ответов: {label}")));
+    }
+    if let Some(v) = body.delete_trigger_commands {
+        audit_entries.push((false, format!("Удаление команд-триггеров: {}", on_off_n(v))));
+    }
+    if let Some(v) = body.weekly_digest_enabled {
+        audit_entries.push((false, format!("Воскресный дайджест: {}", on_off(v))));
+    }
+    if let Some(v) = body.daily_summary_enabled {
+        audit_entries.push((
+            false,
+            format!("Ежедневное саммари в 21:55: {}", on_off_n(v)),
+        ));
+    }
+    if let Some(v) = body.rating_enabled {
+        audit_entries.push((false, format!("Уведомления о репутации: {}", on_off_p(v))));
+    }
+    if let Some(v) = body.nofuck_hardcore {
+        audit_entries.push((true, format!("Хардкор «Без мата»: {}", on_off(v))));
+    }
+    if let Some(v) = body.release_notifications {
+        audit_entries.push((false, format!("Уведомления о релизах: {}", on_off_p(v))));
+    }
+    if let Some(v) = body.quiz_profanity_filter {
+        audit_entries.push((false, format!("Фильтр мата в викторине: {}", on_off(v))));
+    }
+
+    for (major, line) in audit_entries {
+        crate::bot::dm_settings::record_audit_change(&rt.bot, &rt.state, chat_id, major, line)
+            .await;
     }
 
     Ok(Json(json!({ "ok": true })))
