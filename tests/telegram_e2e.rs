@@ -3401,7 +3401,7 @@ async fn outbound_sender_isolates_sibling_chats_and_enforces_ia_daily_budget() {
                 "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno"
                     .to_owned()
             } else {
-                let body = r#"{"choices":[{"message":{"content":"Шутка про тест"}}]}"#;
+                let body = r#"{"choices":[{"message":{"content":"Шутка про тест","reasoning_content":"Рассуждения"},"finish_reason":"stop"}]}"#;
                 format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -3456,7 +3456,19 @@ async fn outbound_sender_isolates_sibling_chats_and_enforces_ia_daily_budget() {
     ctx.drain().await;
     ctx.send(message(SIBLING, 4, USER, "/ia тест2")).await;
     ctx.drain().await;
-    ctx.mock.take_requests();
+    let replies = ctx.mock.take_requests();
+    assert_eq!(
+        replies
+            .iter()
+            .filter(|r| {
+                r.method.eq_ignore_ascii_case("sendMessage")
+                    && r.fields["chat_id"].as_i64() == Some(SIBLING)
+                    && r.fields["text"].as_str() == Some("Шутка про тест")
+            })
+            .count(),
+        2,
+        "both successful calls must send only the joke to Telegram"
+    );
     ctx.send(message(SIBLING, 5, USER, "/ia тест3")).await;
     ctx.drain().await;
     let limited = only_request(&ctx.mock, "sendMessage");
