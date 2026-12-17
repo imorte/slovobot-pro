@@ -1669,7 +1669,8 @@
           "step": "5m",
           "refId": "A"
         }
-      ]
+      ],
+      "timeFrom": "24h"
     },
     {
       "id": 304,
@@ -1735,7 +1736,8 @@
           "step": "5m",
           "refId": "A"
         }
-      ]
+      ],
+      "timeFrom": "24h"
     },
     {
       "id": 401,
@@ -2594,6 +2596,140 @@
               "refId": "q51"
             }
           ]
+        },
+        {
+          "id": 9210,
+          "type": "timeseries",
+          "title": "Скорость по слоям бота (p95, Tempo 24ч)",
+          "description": "",
+          "datasource": {
+            "type": "tempo",
+            "uid": "${DS_TEMPO}"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 0,
+            "y": 34
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "s",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 8,
+                "showPoints": "never",
+                "spanNulls": true
+              }
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byRegexp",
+                  "options": ".*"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "Время ответа (95% быстрее)"
+                  }
+                ]
+              }
+            ]
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "tempo",
+                "uid": "${DS_TEMPO}"
+              },
+              "queryType": "traceql",
+              "query": "{ resource.service.name = \"slovobot-pro\" } | quantile_over_time(duration, .95) by (name)",
+              "metricsQueryType": "range",
+              "step": "5m",
+              "refId": "A"
+            }
+          ],
+          "timeFrom": "24h"
+        },
+        {
+          "id": 9211,
+          "type": "timeseries",
+          "title": "Mini App (webapp.request): запросы по маршрутам (24ч)",
+          "description": "",
+          "datasource": {
+            "type": "tempo",
+            "uid": "${DS_TEMPO}"
+          },
+          "gridPos": {
+            "h": 7,
+            "w": 12,
+            "x": 12,
+            "y": 34
+          },
+          "fieldConfig": {
+            "defaults": {
+              "unit": "short",
+              "custom": {
+                "drawStyle": "line",
+                "lineWidth": 1,
+                "fillOpacity": 8,
+                "showPoints": "never",
+                "spanNulls": true
+              }
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byRegexp",
+                  "options": ".*"
+                },
+                "properties": [
+                  {
+                    "id": "displayName",
+                    "value": "Время ответа (95% быстрее)"
+                  }
+                ]
+              }
+            ]
+          },
+          "options": {
+            "legend": {
+              "displayMode": "list",
+              "placement": "bottom",
+              "showLegend": true
+            },
+            "tooltip": {
+              "mode": "multi",
+              "sort": "desc"
+            }
+          },
+          "targets": [
+            {
+              "datasource": {
+                "type": "tempo",
+                "uid": "${DS_TEMPO}"
+              },
+              "queryType": "traceql",
+              "query": "{ resource.service.name = \"slovobot-pro\" && name = \"webapp.request\" } | count_over_time() by (span.http.route)",
+              "metricsQueryType": "range",
+              "step": "5m",
+              "refId": "A"
+            }
+          ],
+          "timeFrom": "24h"
         }
       ]
     },
@@ -2645,7 +2781,8 @@
               "limit": 50,
               "refId": "A"
             }
-          ]
+          ],
+          "timeFrom": "24h"
         },
         {
           "id": 9302,

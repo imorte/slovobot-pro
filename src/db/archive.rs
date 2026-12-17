@@ -224,6 +224,12 @@ pub async fn upsert_user(
 
 pub async fn touch_chat_member(pool: &PgPool, chat_id: i64, user_id: i64) -> AppResult<()> {
     sqlx::query(
+        "INSERT INTO users (user_id, first_name) VALUES ($1, '') ON CONFLICT (user_id) DO NOTHING",
+    )
+    .bind(user_id)
+    .execute(pool)
+    .await?;
+    sqlx::query(
         r#"
         INSERT INTO chat_members (chat_id, user_id, last_seen_at)
         VALUES ($1, $2, NOW())
@@ -245,6 +251,12 @@ pub async fn update_member_admin_info(
     is_admin: bool,
     title: Option<&str>,
 ) -> AppResult<()> {
+    sqlx::query(
+        "INSERT INTO users (user_id, first_name) VALUES ($1, '') ON CONFLICT (user_id) DO NOTHING",
+    )
+    .bind(user_id)
+    .execute(pool)
+    .await?;
     sqlx::query(
         r#"
         INSERT INTO chat_members (chat_id, user_id, is_tg_admin, tg_admin_title, admin_checked_at, last_seen_at)

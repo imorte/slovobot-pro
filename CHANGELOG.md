@@ -2,6 +2,17 @@
 
 Изменения разложены по версиям. Формат опирается на [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), номера версий следуют [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.5] - 2026-12-17
+
+### Для пользователей
+
+- Устранена редкая ошибка сохранения участников чата при нажатии кнопок до первого сообщения, а дашборд Grafana обновлен под новые метрики Mini App и Tempo.
+
+### Технические изменения
+
+- В `src/db/archive.rs` (`touch_chat_member`, `update_member_admin_info`) добавлен `INSERT INTO users ... ON CONFLICT DO NOTHING` перед вставкой в `chat_members` (убирает ошибки `chat_members_user_id_fkey`).
+- В `deploy/monitoring/grafana-slovobot-dashboard.json` выставлен `timeFrom: "24h"` на всех Tempo-панелях (убирает `HTTP 400` на окнах `7d`/`14d`) и добавлены панели `Скорость по слоям бота (p95, Tempo 24ч)` и `Mini App (webapp.request): запросы по маршрутам`.
+
 ## [1.8.4] - 2026-12-17
 
 ### Для пользователей
