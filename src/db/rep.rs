@@ -6,11 +6,28 @@ use crate::error::AppResult;
 
 pub const DEFAULT_POS_WORDS: &[&str] = &["+"];
 
-pub const DEFAULT_POS_EMOJIS: &[&str] = &["👍"];
+pub const DEFAULT_POS_EMOJIS: &[&str] = &[
+    "👍",
+    "❤️",
+    "🔥",
+    "👏",
+    "🎉",
+    "🤩",
+    "💯",
+    "🙏",
+    "❤️‍🔥",
+    "🏆",
+    "⚡",
+    "😍",
+    "🥰",
+    "🫡",
+    "🤝",
+];
 
 pub const DEFAULT_NEG_WORDS: &[&str] = &["-"];
 
-pub const DEFAULT_NEG_EMOJIS: &[&str] = &["👎"];
+pub const DEFAULT_NEG_EMOJIS: &[&str] =
+    &["👎", "💩", "🤮", "🤬", "🤡", "😡", "🖕", "🤢", "🥱", "💔"];
 
 #[derive(Debug, Clone, FromRow)]
 pub struct RepTriggerRow {

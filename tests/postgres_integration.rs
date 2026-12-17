@@ -602,8 +602,8 @@ async fn full_postgres_integration_suite() {
     let defaults = rep::get_chat_triggers(pool, chat_id).await.unwrap();
     assert_eq!(defaults.pos_words, ["+"]);
     assert_eq!(defaults.neg_words, ["-"]);
-    assert_eq!(defaults.pos_emojis, ["👍"]);
-    assert_eq!(defaults.neg_emojis, ["👎"]);
+    assert_eq!(defaults.pos_emojis, rep::DEFAULT_POS_EMOJIS);
+    assert_eq!(defaults.neg_emojis, rep::DEFAULT_NEG_EMOJIS);
     for (input, delta) in [
         ("+", 1),
         ("-", -1),
@@ -790,12 +790,13 @@ async fn full_postgres_integration_suite() {
         true,
         1,
         TriggerEditOp::Add,
-        &["🔥".to_owned()],
+        &["🦄".to_owned()],
     )
     .await
     .unwrap();
-    assert_eq!(triggers.pos_emojis, ["👍", "🔥"]);
-    assert_eq!(match_rep_trigger("🔥", &triggers, 10).map(|m| m.0), Some(1));
+    assert!(triggers.pos_emojis.contains(&"👍".to_owned()));
+    assert!(triggers.pos_emojis.contains(&"🦄".to_owned()));
+    assert_eq!(match_rep_trigger("🦄", &triggers, 10).map(|m| m.0), Some(1));
 
     let custom: bool =
         sqlx::query_scalar("SELECT custom_rep_triggers FROM chats WHERE chat_id = $1")
@@ -805,7 +806,7 @@ async fn full_postgres_integration_suite() {
             .unwrap();
     assert!(custom);
     let other = rep::get_chat_triggers(pool, chat_id - 1).await.unwrap();
-    assert!(match_rep_trigger("🔥", &other, 10).is_none());
+    assert!(match_rep_trigger("🦄", &other, 10).is_none());
     assert!(match_rep_trigger("легенда", &other, 10).is_none());
 
     // 5. Toxic hidden mechanics: assign, guard, backfire, contagion, 1% knockoff
