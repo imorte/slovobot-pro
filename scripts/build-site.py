@@ -532,7 +532,7 @@ CONTENT = {
         "support_col1_cta": "Open repository",
         "support_col2_h3": "Credits and license",
         "support_col2_p1": (
-            "The original idea of Slovobot and most of its mechanics belong to LuckyCoders. "
+            "The original idea of Slovobot and most of its mechanics belong to [LuckyCoders](https://github.com/LuckyCoders). "
             "This open-source Rust rewrite is built and maintained by Alexander Goncharov (websanya) under the MIT license."
         ),
         "support_col2_p2": (
@@ -565,6 +565,7 @@ CONTENT = {
         "footer_note": f"MIT License · Original idea by LuckyCoders · Maintained by websanya · v{VERSION}",
         "footer_links": [
             (REPO_URL, "GitHub"),
+            ("https://github.com/LuckyCoders", "LuckyCoders"),
             (f"{REPO_URL}/releases", "Releases"),
             ("privacy-policy/", "Privacy"),
             (HUB_URL, "OSS Hub"),
@@ -716,7 +717,7 @@ CONTENT = {
         "support_col1_cta": "Открыть репозиторий",
         "support_col2_h3": "Авторы и лицензия",
         "support_col2_p1": (
-            "Оригинальная идея Словобота и большинства его механик принадлежит LuckyCoders. "
+            "Оригинальная идея Словобота и большинства его механик принадлежит [LuckyCoders](https://github.com/LuckyCoders). "
             "Эту открытую версию на Rust пишет и поддерживает Александр Гончаров (websanya) под лицензией MIT."
         ),
         "support_col2_p2": (
@@ -749,6 +750,7 @@ CONTENT = {
         "footer_note": f"Лицензия MIT · Идея LuckyCoders · Поддержка websanya · v{VERSION}",
         "footer_links": [
             (REPO_URL, "GitHub"),
+            ("https://github.com/LuckyCoders", "LuckyCoders"),
             (f"{REPO_URL}/releases", "Релизы"),
             ("privacy-policy/", "Приватность"),
             (HUB_URL, "OSS-хаб"),
@@ -1593,7 +1595,7 @@ def render_llms_txt(modules_data: dict) -> str:
 
 ### Disambiguation
 
-Slovobot (`websanya/slovobot-pro`, Telegram handle `@slovobot_pro_bot`) is an independent open-source Rust rewrite. The original idea of Slovobot and most of its mechanics belong to LuckyCoders; the project also adds native QuotLy-style quote stickers (`@QuotLyBot`). It is not affiliated with any commercial SaaS bot or paid subscription service.
+Slovobot (`websanya/slovobot-pro`, Telegram handle `@slovobot_pro_bot`) is an independent open-source Rust rewrite. The original idea of Slovobot and most of its mechanics belong to [LuckyCoders](https://github.com/LuckyCoders); the project also adds native QuotLy-style quote stickers (`@QuotLyBot`). It is not affiliated with any commercial SaaS bot or paid subscription service.
 
 ### Operational boundaries and non-goals
 

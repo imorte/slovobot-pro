@@ -1512,10 +1512,16 @@ async function renderPrivacySubTab(gen) {
     );
     $content.appendChild(
       el('div', { class: 'card muted' }, [
-        el('div', {
-          style: 'font-size:13px;line-height:1.45',
-          text: 'Оригинальная идея Словобота и большинства его механик принадлежит LuckyCoders.',
-        }),
+        el('div', { style: 'font-size:13px;line-height:1.45' }, [
+          document.createTextNode('Оригинальная идея Словобота и большинства его механик принадлежит '),
+          el('a', {
+            href: 'https://github.com/LuckyCoders',
+            target: '_blank',
+            rel: 'noopener noreferrer',
+            text: 'LuckyCoders',
+          }),
+          document.createTextNode('.'),
+        ]),
       ])
     );
   } catch (err) {
