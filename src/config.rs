@@ -390,7 +390,7 @@ pub struct SummaryConfig {
 }
 
 fn default_summary_model() -> String {
-    "gpt-5.4-mini".to_owned()
+    "gpt-6-luna".to_owned()
 }
 fn default_summary_effort() -> String {
     "low".to_owned()

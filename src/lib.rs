@@ -8,5 +8,4 @@ pub mod render;
 #[cfg(feature = "miniapp")]
 pub mod webapp;
 
-#[cfg(any(feature = "renderer", feature = "fun"))]
 mod http;

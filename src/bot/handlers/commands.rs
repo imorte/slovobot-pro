@@ -161,7 +161,7 @@ pub(super) async fn dispatch_command(
         }
         let ok = result.is_ok();
         let pool_ev = state.db.pool().clone();
-        let day_ev = Utc::now().date_naive();
+        let day_ev = chrono::Utc::now().date_naive();
         let cid_ev = msg.chat.id.0;
         let feat_ev = cmd.metric_name();
         tokio::spawn(async move {
