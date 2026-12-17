@@ -39,12 +39,18 @@ pub fn spawn_background_schedulers(bot: AppBot, state: AppState, shutdown: Cance
         }
         let mut interval = tokio::time::interval(Duration::from_secs(60));
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut tick_count: u64 = 0;
+        let mut oauth_relogin_alerted = false;
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => break,
                 _ = state.shutdown.cancelled() => break,
                 _ = interval.tick() => {
                     let now = Utc::now();
+                    if tick_count.is_multiple_of(60) {
+                        run_openai_oauth_health_tick(&bot, &state, &mut oauth_relogin_alerted).await;
+                    }
+                    tick_count = tick_count.wrapping_add(1);
                     #[cfg(feature = "daily")]
                     if let Err(err) = run_daily_autodraw_tick(&bot, &state, now).await {
                         warn!(error = %err, "daily autodraw scheduler tick failed");
@@ -455,6 +461,40 @@ struct DueDailySummaryCandidate {
     chat_id: i64,
     local_date: NaiveDate,
     day_start_utc: DateTime<Utc>,
+    tz_offset_secs: i32,
+}
+
+#[derive(FromRow)]
+struct ClaimedDailySummaryChat {
+    title: String,
+    home_thread_id: Option<i64>,
+    archive_texts: bool,
+    module_stats: bool,
+    module_reputation: bool,
+    module_quotes: bool,
+    module_daily: bool,
+    module_challenges: bool,
+    module_fun: bool,
+    module_miniapp: bool,
+}
+
+async fn run_openai_oauth_health_tick(bot: &AppBot, state: &AppState, relogin_alerted: &mut bool) {
+    let Some(store) = state.openai_oauth.as_deref() else {
+        return;
+    };
+    let health = store.check_and_refresh_if_needed(7200).await;
+    state
+        .metrics
+        .set_ai_oauth_status(health.ok, health.expires_in_secs);
+    if health.ok {
+        *relogin_alerted = false;
+    } else if health.needs_relogin && !*relogin_alerted {
+        *relogin_alerted = true;
+        if let Some(owner_id) = state.cfg.telegram.owner_user_id {
+            let msg = "⚠️ OpenAI OAuth для ИИ-саммари дня требует повторного входа (<code>invalid_grant</code>). До обновления токена OpenAI отключен.";
+            let _ = send_content_html(bot, state, ChatId(owner_id), None, None, msg).await;
+        }
+    }
 }
 
 /// Проверяет активные чаты с `daily_summary_enabled = TRUE` и локальным временем >= 21:55
@@ -487,7 +527,8 @@ pub async fn run_daily_summary_tick(
         SELECT
             l.chat_id,
             l.local_ts::date AS local_date,
-            l.day_start_utc
+            l.day_start_utc,
+            EXTRACT(EPOCH FROM (l.local_ts - ($1::timestamptz AT TIME ZONE 'UTC')))::INT AS tz_offset_secs
         FROM localized l
         WHERE (
                 EXTRACT(HOUR FROM l.local_ts)::INT > 21
@@ -515,8 +556,8 @@ pub async fn run_daily_summary_tick(
         if state.shutdown.is_cancelled() {
             break;
         }
-        // Атомарно бронируем дату саммари и читаем актуальные флаги модулей + home_thread_id.
-        let claimed = match sqlx::query_as::<_, ClaimedDigestChat>(
+        // Атомарно бронируем дату саммари и читаем актуальные флаги модулей + home_thread_id + archive_texts.
+        let claimed = match sqlx::query_as::<_, ClaimedDailySummaryChat>(
             r#"
             UPDATE chats
             SET daily_summary_last_sent_date = $2
@@ -527,6 +568,7 @@ pub async fn run_daily_summary_tick(
             RETURNING
                 COALESCE(NULLIF(title, ''), 'Этот чат') AS title,
                 home_thread_id,
+                archive_texts,
                 module_stats,
                 module_reputation,
                 module_quotes,
@@ -592,6 +634,59 @@ pub async fn run_daily_summary_tick(
             fun: chat.module_fun,
             miniapp: chat.module_miniapp,
         };
+        let ai_section = if state.cfg.summary.enabled && chat.archive_texts {
+            #[cfg(feature = "fun")]
+            let fallback_http = &state.llm_http;
+            #[cfg(not(feature = "fun"))]
+            let fallback_http = &reqwest::Client::new();
+            let ai_res = crate::features::ai_summary::generate_daily_ai_summary(
+                state.db.pool(),
+                fallback_http,
+                state.openai_oauth.as_deref(),
+                &state.cfg.summary,
+                &state.cfg.llm,
+                cand.chat_id,
+                cand.local_date,
+                cand.day_start_utc,
+                cand.tz_offset_secs,
+            )
+            .await;
+            let provider = match ai_res.provider {
+                "openai" => crate::observability::AiProvider::OpenAi,
+                "zai" => crate::observability::AiProvider::Zai,
+                _ => crate::observability::AiProvider::Custom,
+            };
+            let result_label = match ai_res.status {
+                "ok" | "fallback_zai" => crate::observability::AiResult::Ok,
+                "quota_exceeded" => crate::observability::AiResult::Ratelimit,
+                _ => crate::observability::AiResult::Error,
+            };
+            if ai_res.provider != "local" {
+                state.metrics.record_ai_request(provider, result_label);
+                state.metrics.record_ai_tokens(
+                    provider,
+                    ai_res.tokens_in.max(0) as u64,
+                    ai_res.tokens_out.max(0) as u64,
+                );
+                state.metrics.record_handler_op_ms(
+                    crate::observability::HandlerOp::Summary,
+                    ai_res.latency_ms.max(0) as u64,
+                );
+            }
+            if ai_res.messages_considered >= state.cfg.summary.min_messages as i32 {
+                let status_code = match ai_res.status {
+                    "ok" => 0,
+                    "fallback_zai" => 1,
+                    "fallback_local" | "quota_exceeded" => 2,
+                    _ => 3,
+                };
+                state.metrics.record_summary_run_status(status_code);
+            }
+            ai_res.html_section
+        } else {
+            None
+        };
+
         let html = match build_daily_summary_html(
             state.db.pool(),
             cand.chat_id,
@@ -600,6 +695,7 @@ pub async fn run_daily_summary_tick(
             daily_msgs,
             cand.day_start_utc,
             cand.local_date,
+            ai_section.as_deref(),
         )
         .await
         {
@@ -666,6 +762,7 @@ async fn release_daily_summary_claim(pool: &sqlx::PgPool, chat_id: i64, local_da
     .await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn build_daily_summary_html(
     pool: &sqlx::PgPool,
     chat_id: i64,
@@ -674,8 +771,12 @@ async fn build_daily_summary_html(
     daily_msgs: i64,
     day_start_utc: DateTime<Utc>,
     local_date: NaiveDate,
+    ai_section: Option<&str>,
 ) -> AppResult<Option<String>> {
     let mut sections: Vec<String> = Vec::new();
+    if let Some(ai_text) = ai_section.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(format!("🧠 <b>О чем говорили сегодня:</b>\n{ai_text}"));
+    }
 
     if modules.stats && cfg!(feature = "stats") {
         let top_members = sqlx::query_as::<_, NamedCount>(

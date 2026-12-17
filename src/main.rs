@@ -499,6 +499,17 @@ async fn async_main(healthcheck: bool) -> Result<()> {
             .time_to_live(Duration::from_secs(2 * 3600))
             .build(),
         aggregated_slots: Arc::new(DashMap::new()),
+        openai_oauth: cfg
+            .summary
+            .enabled
+            .then(|| cfg.summary.openai_oauth_file.clone())
+            .flatten()
+            .map(|path| {
+                Arc::new(slovobot_pro::features::ai_summary::OpenAiOAuthStore::new(
+                    path,
+                    cfg.summary.openai_proxy.as_deref(),
+                ))
+            }),
     };
     let bot_for_shutdown = bot.clone();
     let state_for_shutdown = state.clone();

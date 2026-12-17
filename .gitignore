@@ -5,6 +5,7 @@ Cargo.lock.bak
 config.toml
 !.cargo/config.toml
 data/
+openai/
 output/
 *.png
 *.webp

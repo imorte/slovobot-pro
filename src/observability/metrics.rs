@@ -1,5 +1,5 @@
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -38,6 +38,9 @@ labels!(AnekdotSource { Db => "db", Remote => "remote" });
 labels!(OutboundDropReason { Full => "full", Expired => "expired", Closed => "closed" });
 labels!(StickerPackOp { Create => "create", Add => "add", Delete => "delete", Reorder => "reorder", Rename => "rename", Link => "link", Import => "import" });
 labels!(StickerPackOutcome { Ok => "ok", PackFull => "pack_full", NeedsStart => "needs_start", Error => "error" });
+labels!(AiProvider { OpenAi => "openai", Zai => "zai", Custom => "custom" });
+labels!(AiResult { Ok => "ok", Error => "error", Ratelimit => "ratelimit", Timeout => "timeout" });
+labels!(HandlerOp { Update => "update", Command => "command", Ia => "ia", Summary => "summary", Db => "db" });
 
 #[derive(Default)]
 pub struct RuntimeSnapshot {
@@ -158,6 +161,15 @@ pub struct Metrics {
     sticker_ops: [[AtomicU64; 4]; 7],
     otel_dropped: AtomicU64,
     otel_errors: AtomicU64,
+    ai_requests: [[AtomicU64; 4]; 3],
+    ai_tokens: [[AtomicU64; 2]; 3],
+    ai_oauth_ok: AtomicU64,
+    ai_oauth_expires_in_secs: AtomicI64,
+    summary_last_run_unix: AtomicU64,
+    summary_last_status: AtomicU64,
+    handler_duration_ms_sum: [AtomicU64; 5],
+    handler_duration_ms_count: [AtomicU64; 5],
+    handler_slow_total: [AtomicU64; 5],
 }
 impl Default for Metrics {
     fn default() -> Self {
@@ -214,6 +226,15 @@ impl Default for Metrics {
             sticker_ops: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
             otel_dropped: AtomicU64::new(0),
             otel_errors: AtomicU64::new(0),
+            ai_requests: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
+            ai_tokens: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
+            ai_oauth_ok: AtomicU64::new(0),
+            ai_oauth_expires_in_secs: AtomicI64::new(0),
+            summary_last_run_unix: AtomicU64::new(0),
+            summary_last_status: AtomicU64::new(0),
+            handler_duration_ms_sum: std::array::from_fn(|_| AtomicU64::new(0)),
+            handler_duration_ms_count: std::array::from_fn(|_| AtomicU64::new(0)),
+            handler_slow_total: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
 }
@@ -348,6 +369,38 @@ impl Metrics {
     pub fn record_daily_summary_sent(&self) {
         self.bot_daily_summary_sent_total
             .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn record_ai_request(&self, provider: AiProvider, result: AiResult) {
+        self.ai_requests[provider as usize][result as usize].fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn record_ai_tokens(&self, provider: AiProvider, tokens_in: u64, tokens_out: u64) {
+        if tokens_in > 0 {
+            self.ai_tokens[provider as usize][0].fetch_add(tokens_in, Ordering::Relaxed);
+        }
+        if tokens_out > 0 {
+            self.ai_tokens[provider as usize][1].fetch_add(tokens_out, Ordering::Relaxed);
+        }
+    }
+    pub fn set_ai_oauth_status(&self, ok: bool, expires_in_secs: i64) {
+        self.ai_oauth_ok.store(u64::from(ok), Ordering::Relaxed);
+        self.ai_oauth_expires_in_secs
+            .store(expires_in_secs, Ordering::Relaxed);
+    }
+    pub fn record_summary_run_status(&self, status_code: u64) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.summary_last_run_unix.store(now, Ordering::Relaxed);
+        self.summary_last_status
+            .store(status_code, Ordering::Relaxed);
+    }
+    pub fn record_handler_op_ms(&self, op: HandlerOp, ms: u64) {
+        let idx = op as usize;
+        self.handler_duration_ms_sum[idx].fetch_add(ms, Ordering::Relaxed);
+        self.handler_duration_ms_count[idx].fetch_add(1, Ordering::Relaxed);
+        if ms >= 2000 {
+            self.handler_slow_total[idx].fetch_add(1, Ordering::Relaxed);
+        }
     }
     pub fn record_inline_query(&self) {
         self.inline_queries_total.fetch_add(1, Ordering::Relaxed);
@@ -668,6 +721,69 @@ impl Metrics {
             "reason",
             OutboundDropReason::LABELS,
             &self.outbound_dropped,
+        );
+        output.push_str("# TYPE slovobot_ai_requests_total counter\n");
+        for (provider, counts) in AiProvider::LABELS.iter().zip(&self.ai_requests) {
+            for (result, count) in AiResult::LABELS.iter().zip(counts) {
+                writeln!(
+                    output,
+                    "slovobot_ai_requests_total{{provider=\"{provider}\",result=\"{result}\"}} {}",
+                    count.load(Ordering::Relaxed)
+                )
+                .unwrap();
+            }
+        }
+        output.push_str("# TYPE slovobot_ai_tokens_total counter\n");
+        for (provider, counts) in AiProvider::LABELS.iter().zip(&self.ai_tokens) {
+            writeln!(
+                output,
+                "slovobot_ai_tokens_total{{provider=\"{provider}\",dir=\"in\"}} {}\nslovobot_ai_tokens_total{{provider=\"{provider}\",dir=\"out\"}} {}",
+                counts[0].load(Ordering::Relaxed),
+                counts[1].load(Ordering::Relaxed),
+            )
+            .unwrap();
+        }
+        gauge(
+            &mut output,
+            "slovobot_ai_oauth_ok",
+            self.ai_oauth_ok.load(Ordering::Relaxed),
+        );
+        writeln!(
+            output,
+            "# TYPE slovobot_ai_oauth_expires_in_seconds gauge\nslovobot_ai_oauth_expires_in_seconds {}",
+            self.ai_oauth_expires_in_secs.load(Ordering::Relaxed)
+        )
+        .unwrap();
+        gauge(
+            &mut output,
+            "slovobot_summary_last_run_timestamp_seconds",
+            self.summary_last_run_unix.load(Ordering::Relaxed),
+        );
+        gauge(
+            &mut output,
+            "slovobot_summary_last_status",
+            self.summary_last_status.load(Ordering::Relaxed),
+        );
+        labelled(
+            &mut output,
+            "slovobot_handler_duration_ms_sum",
+            "op",
+            HandlerOp::LABELS,
+            &self.handler_duration_ms_sum,
+        );
+        labelled(
+            &mut output,
+            "slovobot_handler_duration_ms_count",
+            "op",
+            HandlerOp::LABELS,
+            &self.handler_duration_ms_count,
+        );
+        labelled(
+            &mut output,
+            "slovobot_handler_slow_total",
+            "op",
+            HandlerOp::LABELS,
+            &self.handler_slow_total,
         );
         if !self.profanity_matches.is_empty() {
             output.push_str("# TYPE slovobot_profanity_matches_total counter\n");

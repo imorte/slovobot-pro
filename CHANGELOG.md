@@ -2,6 +2,19 @@
 
 Изменения разложены по версиям. Формат опирается на [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), номера версий следуют [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Для пользователей
+
+- В вечерние итоги дня (21:55) добавлено ИИ-саммари главных тем, споров и шуток чата с защитой от перерасхода квоты и автоматическим откатом на локальную статистику.
+- Улучшена команда /ia с поддержкой Z.AI GLM-5.3-Flash, проверкой полноты ответа и защитой от обрезанных шуток (#44, @imorte).
+
+### Технические изменения
+
+- Добавлена поддержка Z.AI GLM-5.3-Flash для `/ia` (#44, @imorte), а поверх доработаны обертка темы от prompt injection, разбор nullable `usage`, обобщенный хост-матчинг Z.AI/GLM и фиксированные `error_class`.
+- Реализован модуль `src/features/ai_summary.rs` (`OpenAiOAuthStore` с атомарной ротацией `auth.json` `0600`, `force_refresh` после 401, флагом `needs_relogin`, SSE-клиентом Codex Responses, опциональным `OPENAI_PROXY`, жестким бюджетом транскрипта, квотой `SUMMARY_DAILY_OPENAI_LIMIT` и опциональным Z.AI fallback).
+- Добавлена миграция `migrations/0025_ai_summary_and_analytics.sql` со схемой `analytics` (`ai_summary_runs`, `ai_joke_runs`, `feature_events_daily`, read-only представления без доступа к `messages.text` и безопасная `analytics.slow_queries()`), скрипт `deploy/monitoring/setup-grafana-ro.sql` для роли `grafana_ro`, компактные метрики под Zabbix в `src/observability/metrics.rs` и два новых дашборда Grafana (`grafana-slovobot-product-dashboard.json` и `grafana-slovobot-performance-dashboard.json`, без PromQL).
+
 ## [1.8.9] - 2026-12-17
 
 ### Для пользователей

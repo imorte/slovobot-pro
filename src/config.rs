@@ -23,6 +23,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub llm: LlmConfig,
     #[serde(default)]
+    pub summary: SummaryConfig,
+    #[serde(default)]
     pub reputation: ReputationConfig,
     #[serde(default)]
     pub toxic: ToxicConfig,
@@ -304,6 +306,12 @@ pub struct LlmConfig {
     /// Maximum `/ia` LLM calls per chat per UTC day (`0` disables the daily cap).
     #[serde(default = "default_llm_daily_chat_limit")]
     pub daily_chat_limit: u32,
+    /// Optional explicit `max_tokens` override for `/ia` chat completions.
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    /// Optional explicit `reasoning_effort` override (e.g. `"low"` for Z.AI GLM-5.3-Flash).
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
 }
 
 impl fmt::Debug for LlmConfig {
@@ -322,6 +330,8 @@ impl fmt::Debug for LlmConfig {
             .field("timeout_secs", &self.timeout_secs)
             .field("user_cooldown_secs", &self.user_cooldown_secs)
             .field("daily_chat_limit", &self.daily_chat_limit)
+            .field("max_tokens", &self.max_tokens)
+            .field("reasoning_effort", &self.reasoning_effort)
             .finish()
     }
 }
@@ -335,7 +345,111 @@ impl Default for LlmConfig {
             timeout_secs: default_llm_timeout_secs(),
             user_cooldown_secs: default_llm_cooldown_secs(),
             daily_chat_limit: default_llm_daily_chat_limit(),
+            max_tokens: None,
+            reasoning_effort: None,
         }
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SummaryConfig {
+    /// Enable AI narrative summary inside the 21:55 daily summary message (opt-in).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Allow falling back to the `[llm]` provider (e.g. Z.AI) when OpenAI OAuth is unavailable (opt-in).
+    #[serde(default)]
+    pub allow_fallback_provider: bool,
+    /// Path to Codex/ChatGPT OAuth `auth.json` (mounted rw, 0600, atomically rotated).
+    #[serde(default)]
+    pub openai_oauth_file: Option<PathBuf>,
+    /// Optional HTTP/SOCKS proxy specifically for OpenAI OAuth (`auth.openai.com` / `chatgpt.com`).
+    #[serde(default)]
+    pub openai_proxy: Option<String>,
+    /// Primary OpenAI model for daily chat summary.
+    #[serde(default = "default_summary_model")]
+    pub model: String,
+    /// Reasoning effort for OpenAI Responses API (`none` | `minimal` | `low` | `medium`).
+    #[serde(default = "default_summary_effort")]
+    pub effort: String,
+    /// Fallback model on the `[llm]` OpenAI-compatible provider (e.g. Z.AI `glm-5.3-flash`).
+    #[serde(default = "default_summary_fallback_model")]
+    pub fallback_model: String,
+    /// Maximum OpenAI OAuth daily summary calls across all chats per UTC day (`0` = unlimited).
+    #[serde(default = "default_summary_daily_openai_limit")]
+    pub daily_openai_limit: u32,
+    /// Per-chat character cap for the formatted daily transcript sent to the LLM.
+    #[serde(default = "default_summary_max_input_chars")]
+    pub max_input_chars: usize,
+    /// Minimum non-noise text messages in a chat today required to invoke the LLM.
+    #[serde(default = "default_summary_min_messages")]
+    pub min_messages: usize,
+    /// HTTP timeout for daily summary LLM calls in seconds.
+    #[serde(default = "default_summary_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+fn default_summary_model() -> String {
+    "gpt-5.4-mini".to_owned()
+}
+fn default_summary_effort() -> String {
+    "low".to_owned()
+}
+fn default_summary_fallback_model() -> String {
+    "glm-5.3-flash".to_owned()
+}
+const fn default_summary_daily_openai_limit() -> u32 {
+    20
+}
+const fn default_summary_max_input_chars() -> usize {
+    60_000
+}
+const fn default_summary_min_messages() -> usize {
+    15
+}
+const fn default_summary_timeout_secs() -> u64 {
+    90
+}
+
+impl Default for SummaryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allow_fallback_provider: false,
+            openai_oauth_file: None,
+            openai_proxy: None,
+            model: default_summary_model(),
+            effort: default_summary_effort(),
+            fallback_model: default_summary_fallback_model(),
+            daily_openai_limit: default_summary_daily_openai_limit(),
+            max_input_chars: default_summary_max_input_chars(),
+            min_messages: default_summary_min_messages(),
+            timeout_secs: default_summary_timeout_secs(),
+        }
+    }
+}
+
+impl fmt::Debug for SummaryConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SummaryConfig")
+            .field("enabled", &self.enabled)
+            .field("allow_fallback_provider", &self.allow_fallback_provider)
+            .field(
+                "openai_oauth_file",
+                &self.openai_oauth_file.as_ref().map(|_| "[CONFIGURED]"),
+            )
+            .field(
+                "openai_proxy",
+                &self.openai_proxy.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("model", &self.model)
+            .field("effort", &self.effort)
+            .field("fallback_model", &self.fallback_model)
+            .field("daily_openai_limit", &self.daily_openai_limit)
+            .field("max_input_chars", &self.max_input_chars)
+            .field("min_messages", &self.min_messages)
+            .field("timeout_secs", &self.timeout_secs)
+            .finish()
     }
 }
 
@@ -713,6 +827,45 @@ impl AppConfig {
         }
         if let Some(v) = parse_env::<u32>("LLM_DAILY_CHAT_LIMIT")? {
             self.llm.daily_chat_limit = v;
+        }
+        if let Some(v) = parse_env::<u32>("LLM_MAX_TOKENS")? {
+            self.llm.max_tokens = Some(v);
+        }
+        if let Some(v) = non_empty_env("LLM_REASONING_EFFORT") {
+            self.llm.reasoning_effort = Some(v);
+        }
+        if let Some(v) = parse_bool_env("SUMMARY_ENABLED")? {
+            self.summary.enabled = v;
+        }
+        if let Some(v) = parse_bool_env("SUMMARY_ALLOW_FALLBACK_PROVIDER")? {
+            self.summary.allow_fallback_provider = v;
+        }
+        if let Some(v) = non_empty_env("OPENAI_OAUTH_FILE") {
+            self.summary.openai_oauth_file = Some(PathBuf::from(v));
+        }
+        if let Some(v) = non_empty_env("OPENAI_PROXY") {
+            self.summary.openai_proxy = Some(v);
+        }
+        if let Some(v) = non_empty_env("SUMMARY_MODEL") {
+            self.summary.model = v;
+        }
+        if let Some(v) = non_empty_env("SUMMARY_EFFORT") {
+            self.summary.effort = v;
+        }
+        if let Some(v) = non_empty_env("SUMMARY_FALLBACK_MODEL") {
+            self.summary.fallback_model = v;
+        }
+        if let Some(v) = parse_env::<u32>("SUMMARY_DAILY_OPENAI_LIMIT")? {
+            self.summary.daily_openai_limit = v;
+        }
+        if let Some(v) = parse_env::<usize>("SUMMARY_MAX_INPUT_CHARS")? {
+            self.summary.max_input_chars = v.clamp(2_000, 200_000);
+        }
+        if let Some(v) = parse_env::<usize>("SUMMARY_MIN_MESSAGES")? {
+            self.summary.min_messages = v.clamp(1, 500);
+        }
+        if let Some(v) = parse_env::<u64>("SUMMARY_TIMEOUT_SECS")? {
+            self.summary.timeout_secs = v.clamp(10, 300);
         }
         if let Some(v) = parse_env::<u64>("COMMAND_USER_COOLDOWN_SECS")? {
             self.cooldowns.user_secs = v;

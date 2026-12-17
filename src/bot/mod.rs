@@ -142,6 +142,7 @@ pub struct AppState {
     pub bot_reply_groups: SyncCache<(i64, i32), Arc<Vec<i32>>>,
     pub last_user_bot_msg: SyncCache<(i64, i64), i32>,
     pub aggregated_slots: Arc<DashMap<(i64, i32, &'static str), telegram::AggregatedSlotState>>,
+    pub openai_oauth: Option<Arc<crate::features::ai_summary::OpenAiOAuthStore>>,
 }
 
 impl AppState {

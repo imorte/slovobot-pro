@@ -146,6 +146,7 @@ impl TestContext {
             bot_reply_groups: Cache::new(100),
             last_user_bot_msg: Cache::new(100),
             aggregated_slots: Default::default(),
+            openai_oauth: None,
         };
         Some(Self { mock, bot, state })
     }

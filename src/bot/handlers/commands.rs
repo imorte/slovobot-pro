@@ -153,10 +153,23 @@ pub(super) async fn dispatch_command(
         .await;
         // The offloaded future owns the start time once it has been dispatched.
         if let Some(started) = started {
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            state.metrics.record_command_duration_for(cmd, elapsed_ms);
             state
                 .metrics
-                .record_command_duration_for(cmd, started.elapsed().as_millis() as u64);
+                .record_handler_op_ms(crate::observability::HandlerOp::Command, elapsed_ms);
         }
+        let ok = result.is_ok();
+        let pool_ev = state.db.pool().clone();
+        let day_ev = Utc::now().date_naive();
+        let cid_ev = msg.chat.id.0;
+        let feat_ev = cmd.metric_name();
+        tokio::spawn(async move {
+            let _ = crate::features::ai_summary::record_feature_event(
+                &pool_ev, day_ev, cid_ev, feat_ev, "command", ok,
+            )
+            .await;
+        });
         if let Err(err) = &result {
             record_span_error(err);
         }
@@ -1040,6 +1053,27 @@ async fn run_command(
             if daily_limit > 0
                 && state.llm_daily_usage.get(&(chat_id.0, today)).unwrap_or(0) >= daily_limit
             {
+                let pool_ia = state.db.pool().clone();
+                let provider_ia = jokes::infer_llm_provider(&state.cfg.llm.base_url);
+                let model_ia = state.cfg.llm.model.clone();
+                let has_topic_ia = !args.trim().is_empty();
+                tokio::spawn(async move {
+                    let _ = crate::features::ai_summary::record_ai_joke_run(
+                        &pool_ia,
+                        crate::features::ai_summary::AiJokeRunRecord {
+                            chat_id: chat_id.0,
+                            provider: provider_ia,
+                            model: &model_ia,
+                            status: "quota_exceeded",
+                            has_topic: has_topic_ia,
+                            latency_ms: 0,
+                            tokens_in: 0,
+                            tokens_out: 0,
+                            error_class: Some("daily_chat_limit"),
+                        },
+                    )
+                    .await;
+                });
                 state.outbound.enqueue_ephemeral_html(
                     bot,
                     state,
@@ -1132,15 +1166,65 @@ async fn run_command(
                     ChatAction::Typing,
                 )
                 .await;
-                match jokes::generate_ai_joke(
+                let (outcome, meta) = jokes::generate_ai_joke_with_meta(
                     &state_c.llm_http,
                     &state_c.cfg.llm,
                     &state_c.llm_cooldowns,
                     uid,
                     Some(&topic),
                 )
-                .await
-                {
+                .await;
+                let provider_metric = match meta.provider {
+                    "openai" => crate::observability::AiProvider::OpenAi,
+                    "zai" => crate::observability::AiProvider::Zai,
+                    _ => crate::observability::AiProvider::Custom,
+                };
+                if meta.status != "cooldown" && meta.status != "not_configured" {
+                    let result_metric = match meta.status {
+                        "ok" => crate::observability::AiResult::Ok,
+                        _ if meta.error_class.as_deref() == Some("ratelimit") => {
+                            crate::observability::AiResult::Ratelimit
+                        }
+                        _ if meta.error_class.as_deref() == Some("timeout") => {
+                            crate::observability::AiResult::Timeout
+                        }
+                        _ => crate::observability::AiResult::Error,
+                    };
+                    state_c
+                        .metrics
+                        .record_ai_request(provider_metric, result_metric);
+                    state_c.metrics.record_ai_tokens(
+                        provider_metric,
+                        meta.tokens_in.max(0) as u64,
+                        meta.tokens_out.max(0) as u64,
+                    );
+                    state_c.metrics.record_handler_op_ms(
+                        crate::observability::HandlerOp::Ia,
+                        meta.latency_ms.max(0) as u64,
+                    );
+                }
+                let pool_ia = state_c.db.pool().clone();
+                let model_ia = state_c.cfg.llm.model.clone();
+                let has_topic_ia = !topic.trim().is_empty();
+                let meta_for_db = meta.clone();
+                tokio::spawn(async move {
+                    let _ = crate::features::ai_summary::record_ai_joke_run(
+                        &pool_ia,
+                        crate::features::ai_summary::AiJokeRunRecord {
+                            chat_id: chat_id.0,
+                            provider: meta_for_db.provider,
+                            model: &model_ia,
+                            status: meta_for_db.status,
+                            has_topic: has_topic_ia,
+                            latency_ms: meta_for_db.latency_ms,
+                            tokens_in: meta_for_db.tokens_in,
+                            tokens_out: meta_for_db.tokens_out,
+                            error_class: meta_for_db.error_class.as_deref(),
+                        },
+                    )
+                    .await;
+                });
+                match outcome {
                     AiJokeOutcome::Joke(j) => {
                         state_c.outbound.enqueue_collapsible_html(
                             &bot_c,
