@@ -188,6 +188,7 @@ fn known_span(name: &str) -> bool {
             | "dm.batch.render"
             | "http.anekdot_ru"
             | "llm.chat_completions"
+            | "ai.daily_summary"
             | "webapp.request"
             | "tg.inline_query"
             | "outbound.chat_worker"
@@ -233,6 +234,10 @@ fn allowed_key(span: &str, key: &str) -> bool {
                 | (
                     "scheduler.daily_summary" | "scheduler.weekly_digest" | "scheduler.daily_games",
                     "scheduler.sent"
+                )
+                | (
+                    "llm.chat_completions" | "ai.daily_summary",
+                    "ai.provider" | "ai.status" | "ai.tokens_in" | "ai.tokens_out" | "ai.messages"
                 )
         )
 }
@@ -302,6 +307,20 @@ fn allowed_string(key: &str, value: &str) -> bool {
         "slovobot.command" => crate::bot::commands::BotCommand::ALL
             .iter()
             .any(|command| command.metric_name() == value),
+        "ai.provider" => matches!(value, "openai" | "zai" | "custom" | "local"),
+        "ai.status" => matches!(
+            value,
+            "ok" | "fallback_zai"
+                | "fallback_local"
+                | "quota_exceeded"
+                | "failed"
+                | "error"
+                | "truncated"
+                | "too_long"
+                | "filtered"
+                | "cooldown"
+                | "not_configured"
+        ),
         _ => false,
     }
 }

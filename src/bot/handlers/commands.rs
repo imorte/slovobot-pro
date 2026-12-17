@@ -1053,6 +1053,10 @@ async fn run_command(
             if daily_limit > 0
                 && state.llm_daily_usage.get(&(chat_id.0, today)).unwrap_or(0) >= daily_limit
             {
+                state.metrics.record_ai_feature_run(
+                    crate::observability::AiFeature::Ia,
+                    crate::observability::AiFeatureOutcome::Quota,
+                );
                 let pool_ia = state.db.pool().clone();
                 let provider_ia = jokes::infer_llm_provider(&state.cfg.llm.base_url);
                 let model_ia = state.cfg.llm.model.clone();
@@ -1202,6 +1206,14 @@ async fn run_command(
                         crate::observability::HandlerOp::Ia,
                         meta.latency_ms.max(0) as u64,
                     );
+                    let ia_outcome = if meta.status == "ok" {
+                        crate::observability::AiFeatureOutcome::Ok
+                    } else {
+                        crate::observability::AiFeatureOutcome::Error
+                    };
+                    state_c
+                        .metrics
+                        .record_ai_feature_run(crate::observability::AiFeature::Ia, ia_outcome);
                 }
                 let pool_ia = state_c.db.pool().clone();
                 let model_ia = state_c.cfg.llm.model.clone();

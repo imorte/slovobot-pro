@@ -8,21 +8,26 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDate, Utc};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sqlx::PgPool;
 use tokio::io::AsyncWriteExt;
-use tracing::{debug, warn};
+use tracing::{Instrument, Span, debug, field, info_span, warn};
 
 use crate::config::{LlmConfig, SummaryConfig};
 use crate::http::read_response_bytes_limited;
 
 const MAX_SUMMARY_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SUMMARY_RAW_OUTPUT_CHARS: usize = 1800;
+static RAW_LINK_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:https?://|t\.me/|www\.)[^\s<>()]+").expect("valid link regex")
+});
 
 // ---------------------------------------------------------------------------
 // Константы провайдеров
@@ -684,7 +689,8 @@ fn sanitize_llm_output(text: &str) -> String {
         } else {
             ("", trimmed)
         };
-        let cleaned = body.replace("**", "").replace('@', "＠");
+        let defanged = RAW_LINK_RE.replace_all(body, "[ссылка]");
+        let cleaned = defanged.replace("**", "").replace('@', "＠");
         let body = escape_html(&cleaned);
         out_lines.push(if bullet.is_empty() {
             body
@@ -1158,6 +1164,56 @@ pub async fn generate_daily_ai_summary(
     day_start_utc: DateTime<Utc>,
     tz_offset_secs: i32,
 ) -> AiSummaryResult {
+    let span = info_span!(
+        "ai.daily_summary",
+        otel.kind = "client",
+        ai.provider = field::Empty,
+        ai.status = field::Empty,
+        ai.tokens_in = field::Empty,
+        ai.tokens_out = field::Empty,
+        ai.messages = field::Empty,
+        error.kind = field::Empty,
+    );
+    async move {
+        let res = generate_daily_ai_summary_inner(
+            pool,
+            http_default,
+            oauth,
+            summary_cfg,
+            llm_cfg,
+            chat_id,
+            local_date,
+            day_start_utc,
+            tz_offset_secs,
+        )
+        .await;
+        let cur = Span::current();
+        cur.record("ai.provider", res.provider);
+        cur.record("ai.status", res.status);
+        cur.record("ai.tokens_in", i64::from(res.tokens_in));
+        cur.record("ai.tokens_out", i64::from(res.tokens_out));
+        cur.record("ai.messages", i64::from(res.messages_considered));
+        if res.status == "failed" {
+            cur.record("error.kind", "http");
+        }
+        res
+    }
+    .instrument(span)
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn generate_daily_ai_summary_inner(
+    pool: &sqlx::PgPool,
+    http_default: &reqwest::Client,
+    oauth: Option<&OpenAiOAuthStore>,
+    summary_cfg: &SummaryConfig,
+    llm_cfg: &LlmConfig,
+    chat_id: i64,
+    local_date: NaiveDate,
+    day_start_utc: DateTime<Utc>,
+    tz_offset_secs: i32,
+) -> AiSummaryResult {
     let started = Instant::now();
     let mut err_class: Option<&'static str> = None;
     let mut oauth_needs_relogin = false;
@@ -1575,13 +1631,16 @@ mod tests {
 
     #[test]
     fn llm_output_is_html_escaped_and_bulleted() {
-        let raw =
-            "**жирный** @user & <script>alert(1)</script>\n• пункт <i>тег</i>\n- маркер\n* звезда";
+        let raw = "**жирный** @user https://evil.example/phish t.me/spam www.scam.org & <script>alert(1)</script>\n• пункт <i>тег</i>\n- маркер\n* звезда";
         let safe = sanitize_llm_output(raw);
         assert!(!safe.contains('<'));
         assert!(!safe.contains('>'));
         assert!(!safe.contains('@'));
         assert!(!safe.contains("**"));
+        assert!(!safe.contains("evil.example"));
+        assert!(!safe.contains("t.me/spam"));
+        assert!(!safe.contains("www.scam.org"));
+        assert!(safe.contains("[ссылка]"));
         assert!(safe.contains("＠user"));
         assert!(safe.contains("&lt;script&gt;"));
         assert!(safe.contains("&amp;"));

@@ -638,8 +638,12 @@ pub async fn generate_ai_joke_with_meta(
     async {
         let (outcome, mut meta) = request_ai_joke(req, provider).await;
         meta.latency_ms = started.elapsed().as_millis().min(i32::MAX as u128) as i32;
+        let span = Span::current();
+        span.record("ai.status", meta.status);
+        span.record("ai.tokens_in", i64::from(meta.tokens_in));
+        span.record("ai.tokens_out", i64::from(meta.tokens_out));
         if let AiJokeOutcome::UpstreamError(_) = &outcome {
-            Span::current().record("error.kind", meta.error_class.as_deref().unwrap_or("http"));
+            span.record("error.kind", "http");
         }
         (outcome, meta)
     }
@@ -647,7 +651,9 @@ pub async fn generate_ai_joke_with_meta(
         "llm.chat_completions",
         otel.kind = "client",
         ai.provider = provider,
-        ai.model = %cfg.model,
+        ai.status = field::Empty,
+        ai.tokens_in = field::Empty,
+        ai.tokens_out = field::Empty,
         error.kind = field::Empty
     ))
     .await

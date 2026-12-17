@@ -40,6 +40,8 @@ labels!(StickerPackOp { Create => "create", Add => "add", Delete => "delete", Re
 labels!(StickerPackOutcome { Ok => "ok", PackFull => "pack_full", NeedsStart => "needs_start", Error => "error" });
 labels!(AiProvider { OpenAi => "openai", Zai => "zai", Custom => "custom" });
 labels!(AiResult { Ok => "ok", Error => "error", Ratelimit => "ratelimit", Timeout => "timeout" });
+labels!(AiFeature { Ia => "ia", Summary => "summary" });
+labels!(AiFeatureOutcome { Ok => "ok", Fallback => "fallback", Quota => "quota", Error => "error" });
 labels!(HandlerOp { Update => "update", Command => "command", Ia => "ia", Summary => "summary", Db => "db" });
 
 #[derive(Default)]
@@ -163,6 +165,7 @@ pub struct Metrics {
     otel_errors: AtomicU64,
     ai_requests: [[AtomicU64; 4]; 3],
     ai_tokens: [[AtomicU64; 2]; 3],
+    ai_feature_runs: [[AtomicU64; 4]; 2],
     ai_oauth_ok: AtomicU64,
     ai_oauth_expires_in_secs: AtomicI64,
     summary_last_run_unix: AtomicU64,
@@ -228,6 +231,7 @@ impl Default for Metrics {
             otel_errors: AtomicU64::new(0),
             ai_requests: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
             ai_tokens: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
+            ai_feature_runs: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
             ai_oauth_ok: AtomicU64::new(0),
             ai_oauth_expires_in_secs: AtomicI64::new(0),
             summary_last_run_unix: AtomicU64::new(0),
@@ -380,6 +384,9 @@ impl Metrics {
         if tokens_out > 0 {
             self.ai_tokens[provider as usize][1].fetch_add(tokens_out, Ordering::Relaxed);
         }
+    }
+    pub fn record_ai_feature_run(&self, feature: AiFeature, outcome: AiFeatureOutcome) {
+        self.ai_feature_runs[feature as usize][outcome as usize].fetch_add(1, Ordering::Relaxed);
     }
     pub fn set_ai_oauth_status(&self, ok: bool, expires_in_secs: i64) {
         self.ai_oauth_ok.store(u64::from(ok), Ordering::Relaxed);
@@ -742,6 +749,17 @@ impl Metrics {
                 counts[1].load(Ordering::Relaxed),
             )
             .unwrap();
+        }
+        output.push_str("# TYPE slovobot_ai_feature_runs_total counter\n");
+        for (feature, counts) in AiFeature::LABELS.iter().zip(&self.ai_feature_runs) {
+            for (outcome, count) in AiFeatureOutcome::LABELS.iter().zip(counts) {
+                writeln!(
+                    output,
+                    "slovobot_ai_feature_runs_total{{feature=\"{feature}\",outcome=\"{outcome}\"}} {}",
+                    count.load(Ordering::Relaxed)
+                )
+                .unwrap();
+            }
         }
         gauge(
             &mut output,

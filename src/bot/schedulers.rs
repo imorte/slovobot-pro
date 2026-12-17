@@ -674,13 +674,17 @@ pub async fn run_daily_summary_tick(
                 );
             }
             if ai_res.messages_considered >= state.cfg.summary.min_messages as i32 {
-                let status_code = match ai_res.status {
-                    "ok" => 0,
-                    "fallback_zai" => 1,
-                    "fallback_local" | "quota_exceeded" => 2,
-                    _ => 3,
+                let (status_code, feat_outcome) = match ai_res.status {
+                    "ok" => (0, crate::observability::AiFeatureOutcome::Ok),
+                    "fallback_zai" => (1, crate::observability::AiFeatureOutcome::Fallback),
+                    "quota_exceeded" => (2, crate::observability::AiFeatureOutcome::Quota),
+                    "fallback_local" => (2, crate::observability::AiFeatureOutcome::Fallback),
+                    _ => (3, crate::observability::AiFeatureOutcome::Error),
                 };
                 state.metrics.record_summary_run_status(status_code);
+                state
+                    .metrics
+                    .record_ai_feature_run(crate::observability::AiFeature::Summary, feat_outcome);
             }
             ai_res.html_section
         } else {

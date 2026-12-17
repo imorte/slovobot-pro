@@ -12,6 +12,7 @@
 
 - `slovobot_ai_requests_total{provider="openai|zai|custom",result="ok|error|ratelimit|timeout"}` (counter, Change per second)
 - `slovobot_ai_tokens_total{provider="openai|zai|custom",dir="in|out"}` (counter, Change per second)
+- `slovobot_ai_feature_runs_total{feature="ia|summary",outcome="ok|fallback|quota|error"}` (counter, раздельно по `/ia` и ИИ-саммари: успех, фолбэк, попадание в квоту, ошибка)
 - `slovobot_ai_oauth_ok` (gauge: `1` OK / `0` требуется перелогин или ошибка)
 - `slovobot_ai_oauth_expires_in_seconds` (gauge)
 - `slovobot_summary_last_run_timestamp_seconds` (gauge, триггер при `now() - last > 93600`)
