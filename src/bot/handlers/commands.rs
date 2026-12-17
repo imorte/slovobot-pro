@@ -2285,7 +2285,10 @@ async fn handle_delete_command(bot: &AppBot, state: &AppState, msg: &Message) ->
     let caller_id = crate::bot::telegram::human_sender_user_id(msg);
     let mut from_last_cache = false;
 
-    let target_id = if let Some(replied) = msg.reply_to_message() {
+    let explicit_reply = msg
+        .reply_to_message()
+        .filter(|r| !(msg.is_topic_message && Some(r.id.0) == msg.thread_id.map(|t| t.0.0)));
+    let target_id = if let Some(replied) = explicit_reply {
         let is_our_bot = replied
             .from
             .as_ref()
