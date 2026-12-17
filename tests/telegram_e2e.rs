@@ -1177,7 +1177,7 @@ async fn multi_point_reputation_charges_the_giver_and_replaces_notices_in_its_to
     ctx.mock.take_requests();
     ctx.send(reply(
         in_topic(message(GROUP, 31, VOTER, "-2/10"), 21),
-        in_topic(message(GROUP, 1, TARGET, "Сообщение для оценки"), 21),
+        in_topic(message(GROUP, 4, TARGET, "Сообщение для оценки"), 21),
     ))
     .await;
     let below_zero = only_request(&ctx.mock, "sendMessage");
@@ -2264,8 +2264,11 @@ async fn reputation_media_toxic_and_edited_nofuck() {
         .execute(ctx.pool())
         .await
         .unwrap();
+    let second_post = alice_message(40, "Второе сообщение");
+    ctx.send(second_post.clone()).await;
+    ctx.state.aggregated_slots.clear();
     ctx.mock.take_requests();
-    ctx.send(reply(message(CHAT, 5, BOB, "годнейше"), original.clone()))
+    ctx.send(reply(message(CHAT, 5, BOB, "годнейше"), second_post))
         .await;
     assert_eq!(reputation_balance(ctx.pool(), CHAT, ALICE).await, 2);
     assert!(
@@ -2601,6 +2604,7 @@ async fn rating_old_profane_message_preserves_archive_and_nofuck_streak() {
         .execute(ctx.pool())
         .await
         .unwrap();
+    ctx.state.aggregated_slots.clear();
     ctx.mock.take_requests();
     handle_message_reaction(ctx.bot.clone(), make_reaction("👎"), ctx.state.clone())
         .await
@@ -2617,6 +2621,7 @@ async fn rating_old_profane_message_preserves_archive_and_nofuck_streak() {
         .execute(ctx.pool())
         .await
         .unwrap();
+    ctx.state.aggregated_slots.clear();
     ctx.mock.take_requests();
     handle_message_reaction(ctx.bot.clone(), make_reaction("👎"), ctx.state.clone())
         .await
@@ -3919,10 +3924,10 @@ async fn ephemeral_messages_are_persisted_for_cleanup_but_about_and_stat_are_not
     .fetch_all(ctx.pool())
     .await
     .unwrap();
-    // /stat (902), /start (903), /q sticker (905), and /q controls (915) are also scheduled for 7m auto-cleanup.
+    // /stat (902), /start (903), /q sticker (905), and /q controls (915) are also scheduled for auto-cleanup (plus /reg trigger 2).
     assert_eq!(
         scheduled,
-        vec![901, 902, 903, 904, 905, 906, 907, 908, 909, 910, 915]
+        vec![2, 901, 902, 903, 904, 905, 906, 907, 908, 909, 910, 915]
     );
     ctx.state.shutdown.cancel();
 }

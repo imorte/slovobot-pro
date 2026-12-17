@@ -987,23 +987,23 @@ pub async fn send_event_notice(
     .await?;
     let policy = kind.policy();
     if sent.chat.is_group() || sent.chat.is_supergroup() {
-        let ttl_secs = if let Some(fixed) = policy.fixed_ttl_secs {
-            Some(fixed)
-        } else {
-            let chat_secs = state
-                .chat_settings()
-                .auto_cleanup_secs(chat_id.0)
-                .await
-                .unwrap_or(0);
-            if chat_secs > 0 {
+        let chat_secs = state
+            .chat_settings()
+            .auto_cleanup_secs(chat_id.0)
+            .await
+            .unwrap_or(0);
+        let ttl_secs = if chat_secs > 0 {
+            if let Some(fixed) = policy.fixed_ttl_secs {
+                Some(fixed)
+            } else {
                 Some(
                     policy
                         .ttl_cap_secs
                         .map_or(chat_secs, |cap| chat_secs.min(cap)),
                 )
-            } else {
-                None
             }
+        } else {
+            None
         };
         if let Some(secs) = ttl_secs
             && let Err(err) = schedule_message_cleanup(
