@@ -27,8 +27,8 @@ use crate::render::{
 use crate::webapp::auth::{LaunchTab, hmac_sha256};
 use crate::webapp::build_direct_link;
 use crate::webapp::middleware::{
-    ApiError, VerifiedWebAppUser, WebAppRuntime, api_error, verify_chat_admin_fresh,
-    verify_chat_member,
+    ApiError, VerifiedWebAppUser, WebAppRuntime, api_error, require_quiz_module,
+    verify_chat_admin_fresh, verify_chat_member,
 };
 
 const DAILY_QUESTIONS: usize = 5;
@@ -681,6 +681,7 @@ async fn start_handler(
         ));
     }
     verify_chat_member(&rt, req.chat_id, user.user.id).await?;
+    require_quiz_module(&rt, req.chat_id).await?;
     let pool = rt.state.db.pool();
 
     let session: SessionRow = if req.mode == "daily" {
@@ -860,6 +861,7 @@ async fn card_handler(
     .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "not_found", "Сессия не найдена."))?;
 
     verify_chat_member(&rt, session.chat_id, user.user.id).await?;
+    require_quiz_module(&rt, session.chat_id).await?;
     if index > session.current_index as usize {
         return Err(api_error(
             StatusCode::FORBIDDEN,
@@ -990,6 +992,7 @@ async fn hint_handler(
     .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "not_found", "Сессия не найдена."))?;
 
     verify_chat_member(&rt, chat_id, user.user.id).await?;
+    require_quiz_module(&rt, chat_id).await?;
 
     let mut tx = pool
         .begin()
@@ -1089,6 +1092,7 @@ async fn answer_handler(
     .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "not_found", "Сессия не найдена."))?;
 
     verify_chat_member(&rt, chat_id, user.user.id).await?;
+    require_quiz_module(&rt, chat_id).await?;
 
     let mut tx = pool
         .begin()
@@ -1373,6 +1377,7 @@ async fn share_handler(
     .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "not_found", "Сессия не найдена."))?;
 
     verify_chat_member(&rt, session.chat_id, user.user.id).await?;
+    require_quiz_module(&rt, session.chat_id).await?;
     let answers: Vec<StoredAnswer> =
         serde_json::from_value(session.answers_json).unwrap_or_default();
     let correct = answers.iter().filter(|a| a.correct).count();
@@ -1462,6 +1467,7 @@ async fn leaderboard_handler(
     State(rt): State<Arc<WebAppRuntime>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     verify_chat_member(&rt, query.chat_id, user.user.id).await?;
+    require_quiz_module(&rt, query.chat_id).await?;
     let pool = rt.state.db.pool();
     let period = query.period.as_deref().unwrap_or("day");
     let today = chat_local_date(pool, query.chat_id).await?;
@@ -1577,6 +1583,7 @@ async fn optout_handler(
     Json(req): Json<OptOutRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     verify_chat_member(&rt, req.chat_id, user.user.id).await?;
+    require_quiz_module(&rt, req.chat_id).await?;
     let pool = rt.state.db.pool();
     if req.opted_out {
         sqlx::query(

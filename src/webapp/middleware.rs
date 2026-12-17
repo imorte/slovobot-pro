@@ -216,14 +216,41 @@ impl FromRequestParts<Arc<WebAppRuntime>> for VerifiedWebAppUser {
     }
 }
 
-/// Fail-closed check that `chat_id` is a group/supergroup with `module_miniapp` ON
-/// and `user_id` is currently a member.
+/// Fail-closed check that `chat_id` is a group/supergroup and `user_id` is currently a member.
+/// Individual feature modules (such as `module_miniapp` for the quiz, `module_stats`, etc.)
+/// are enforced by their respective endpoints so the Mini App shell, privacy, and admin
+/// settings remain accessible even when optional modules are turned off.
 pub async fn verify_chat_member(
     rt: &WebAppRuntime,
     chat_id: i64,
     user_id: i64,
 ) -> Result<MemberAccess, ApiError> {
     verify_chat_access(rt, chat_id, user_id, true).await
+}
+
+/// Fail-closed check that the Quiz («Угадай цитату», `module_miniapp`) is enabled in `chat_id`.
+pub async fn require_quiz_module(rt: &WebAppRuntime, chat_id: i64) -> Result<(), ApiError> {
+    let modules = rt
+        .state
+        .chat_settings()
+        .chat_modules(chat_id)
+        .await
+        .map_err(|err| {
+            warn!(chat_id, error = %err, "webapp failed loading chat modules");
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_error",
+                "Не удалось проверить настройки чата.",
+            )
+        })?;
+    if !modules.miniapp {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "module_disabled",
+            "Викторина «Угадай цитату» отключена в этом чате. Админ может включить ее в настройках.",
+        ));
+    }
+    Ok(())
 }
 
 /// Fresh (uncached) fail-closed check for privileged admin mutations.
@@ -267,27 +294,6 @@ async fn verify_chat_access(
             StatusCode::FORBIDDEN,
             "unsupported_chat",
             "Mini App доступен только для групповых чатов.",
-        ));
-    }
-
-    let modules = rt
-        .state
-        .chat_settings()
-        .chat_modules(chat_id)
-        .await
-        .map_err(|err| {
-            warn!(chat_id, error = %err, "webapp failed loading chat modules");
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "db_error",
-                "Не удалось проверить настройки чата.",
-            )
-        })?;
-    if !modules.miniapp {
-        return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "module_disabled",
-            "Модуль Mini App отключен в этом чате. Админ может включить его в /settings.",
         ));
     }
 
