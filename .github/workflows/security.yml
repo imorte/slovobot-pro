@@ -267,3 +267,58 @@ jobs:
         with:
           sarif_file: trivy-image-main.sarif
           category: trivy-image-main
+
+      - name: Resolve third-party images from compose.prod.yml
+        id: compose-images
+        run: |
+          postgres_image="$(
+            POSTGRES_PASSWORD=dummy TELOXIDE_TOKEN=dummy SLOVOBOT_IMAGE=ghcr.io/example/slovobot-pro:placeholder \
+              docker compose -f compose.prod.yml config --format json \
+              | jq -r '.services.postgres.image'
+          )"
+          if [ -z "${postgres_image}" ] || [ "${postgres_image}" = "null" ]; then
+            echo "ERROR: could not resolve services.postgres.image from compose.prod.yml" >&2
+            exit 1
+          fi
+          echo "Resolved third-party postgres image: ${postgres_image}"
+          printf 'postgres_image=%s\n' "${postgres_image}" >> "${GITHUB_OUTPUT}"
+
+      - name: Scan third-party Postgres image (Trivy report, non-blocking)
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ steps.compose-images.outputs.postgres_image }}
+          format: sarif
+          output: trivy-third-party-postgres.sarif
+          severity: HIGH,CRITICAL
+          limit-severities-for-sarif: true
+          ignore-unfixed: true
+          exit-code: "0"
+          hide-progress: true
+
+      - name: Summarize third-party Postgres CVE findings
+        if: always() && hashFiles('trivy-third-party-postgres.sarif') != ''
+        env:
+          POSTGRES_IMAGE_REF: ${{ steps.compose-images.outputs.postgres_image }}
+        run: |
+          count="$(jq '[.runs[]?.results[]?] | length' trivy-third-party-postgres.sarif)"
+          if [ "${count}" -gt 0 ]; then
+            echo "::warning title=Third-party Postgres image CVEs::Found ${count} fixable HIGH/CRITICAL finding(s) in ${POSTGRES_IMAGE_REF}. See GitHub Security (Code Scanning) for details."
+            {
+              echo "### Third-party image scan: \`${POSTGRES_IMAGE_REF}\`"
+              echo ""
+              echo "Found **${count}** fixable HIGH/CRITICAL finding(s) (non-blocking report):"
+              echo ""
+              jq -r '[.runs[]?.results[]?][:30][] | "- `\(.ruleId)`: \(.message.text | split("\n")[0])"' trivy-third-party-postgres.sarif
+            } >> "${GITHUB_STEP_SUMMARY}"
+          else
+            echo "No fixable HIGH/CRITICAL findings in ${POSTGRES_IMAGE_REF}."
+          fi
+
+      - name: Upload third-party Postgres Trivy SARIF (public repos)
+        if: always() && hashFiles('trivy-third-party-postgres.sarif') != '' && github.event.repository.private == false
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
+        with:
+          sarif_file: trivy-third-party-postgres.sarif
+          category: trivy-third-party-postgres
