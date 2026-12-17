@@ -360,6 +360,7 @@ pub fn format_rep_outcome(
                 "На эту оценку нужно {required} {unit}. У вас {giver_balance}."
             ))
         }
+        RepChangeOutcome::AlreadyVoted => Some("Вы уже оценивали это сообщение.".to_owned()),
     }
 }
 
@@ -434,6 +435,14 @@ mod tests {
         assert_eq!(match_rep_trigger("Кринж.", &t, 10).map(|x| x.0), Some(-1));
         assert_eq!(match_rep_trigger("👍", &t, 10).map(|x| x.0), Some(1));
         assert_eq!(match_rep_trigger("🤮", &t, 10).map(|x| x.0), Some(-1));
+    }
+
+    #[test]
+    fn formats_already_voted_outcome() {
+        assert_eq!(
+            format_rep_outcome("Алиса", "Боб", &RepChangeOutcome::AlreadyVoted).as_deref(),
+            Some("Вы уже оценивали это сообщение.")
+        );
     }
 
     #[test]

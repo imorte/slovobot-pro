@@ -498,6 +498,7 @@ async fn async_main(healthcheck: bool) -> Result<()> {
             .max_capacity(10_000)
             .time_to_live(Duration::from_secs(2 * 3600))
             .build(),
+        aggregated_slots: Arc::new(DashMap::new()),
     };
     let bot_for_shutdown = bot.clone();
     let state_for_shutdown = state.clone();

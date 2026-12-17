@@ -40,7 +40,6 @@ use crate::bot::quote_handler::{
 };
 #[cfg(feature = "fun")]
 use crate::bot::telegram::CollapseThresholds;
-#[cfg(feature = "challenges")]
 use crate::bot::telegram::EventNotice;
 #[cfg(any(feature = "quotes", feature = "fun"))]
 use crate::bot::telegram::send_chat_action;
@@ -111,12 +110,13 @@ pub(super) async fn dispatch_command(
         return Ok(());
     }
     if is_group_chat(&msg.chat) && !modules.is_enabled(feature) {
-        state.outbound.enqueue_ephemeral_html(
+        state.outbound.enqueue_event_notice(
             bot,
             state,
             msg.chat.id,
             msg.thread_id,
             Some(msg.id),
+            EventNotice::Hint,
             modules::disabled_module_message(feature),
         );
         return Ok(());
@@ -499,7 +499,7 @@ async fn run_command(
                 let summary =
                     db_stats::get_chat_stats_with_rank(state_c.db.pool(), chat_id.0, Some(rank))
                         .await?;
-                state_c.outbound.enqueue_markup_html(
+                state_c.outbound.enqueue_panel_markup_html(
                     &bot_c,
                     &state_c,
                     chat_id,
@@ -507,6 +507,7 @@ async fn run_command(
                     Some(msg_id),
                     format_chat_stat_for_period(&summary, StatsPeriod::All),
                     stat_keyboard(StatsPeriod::All, false),
+                    "panel:stat",
                 );
                 Ok(())
             });
@@ -534,7 +535,7 @@ async fn run_command(
                         html,
                     );
                 } else {
-                    state.outbound.enqueue_markup_html(
+                    state.outbound.enqueue_panel_markup_html(
                         bot,
                         state,
                         chat_id,
@@ -542,6 +543,7 @@ async fn run_command(
                         Some(msg.id),
                         html,
                         top_words_keyboard(StatsPeriod::All),
+                        "panel:top",
                     );
                 }
             } else if let Some(user) = msg.from.as_ref() {
@@ -686,7 +688,7 @@ async fn run_command(
                 }
             };
             let text = render_nomat_board(Some(&header), &board, now);
-            state.outbound.enqueue_markup_html(
+            state.outbound.enqueue_panel_markup_html(
                 bot,
                 state,
                 chat_id,
@@ -694,6 +696,7 @@ async fn run_command(
                 Some(msg.id),
                 text,
                 nomat_keyboard(),
+                "panel:nomat",
             );
         }
         #[cfg(feature = "challenges")]

@@ -578,12 +578,13 @@ pub(super) async fn track_help_hub(
         return Ok(());
     }
     let actual_thread = sent.thread_id.map_or(1, |id| id.0.0).max(1);
-    if let Some(previous) = replace_event_notice(
+    if let Some((previous, _)) = replace_event_notice(
         state.db.pool(),
         sent.chat.id,
         actual_thread,
         HELP_NOTICE_KIND,
         sent.id,
+        0,
     )
     .await?
     {

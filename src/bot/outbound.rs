@@ -20,9 +20,9 @@ use crate::bot::telegram::{
     CollapseThresholds, EventNotice, MAX_TELEGRAM_HTML_UTF16, append_delete_button,
     format_telegram_html_chunks_with_thresholds, interactive_panel_cleanup_ttl,
     is_thread_not_found, lookup_command_owner, record_bot_message_owner, record_bot_reply_group,
-    schedule_content_message_cleanup, schedule_linked_message_cleanup, send_content_html_chunks,
-    send_ephemeral_html_chunks, send_event_notice, send_html, send_html_with_collapse_title,
-    split_telegram_html,
+    replace_slot_message, schedule_content_message_cleanup, schedule_linked_message_cleanup,
+    send_content_html_chunks, send_ephemeral_html_chunks, send_event_notice, send_html,
+    send_html_with_collapse_title, send_or_edit_aggregated_notice, split_telegram_html,
 };
 use crate::bot::{AppBot, AppState};
 use crate::db::media_pool;
@@ -66,6 +66,18 @@ pub enum OutboundJob {
         kind: EventNotice,
         html: String,
     },
+    AggregatedNotice {
+        chat_id: ChatId,
+        thread_id: Option<ThreadId>,
+        trigger_msg_id: Option<MessageId>,
+        kind: EventNotice,
+        line: String,
+        footer: Option<String>,
+        window_secs: u64,
+        max_lines: usize,
+        max_id_gap: i32,
+        delete_trigger_after_secs: Option<u64>,
+    },
     HtmlWithMarkup {
         chat_id: ChatId,
         thread_id: Option<ThreadId>,
@@ -76,6 +88,7 @@ pub enum OutboundJob {
         ephemeral: bool,
         help_hub: bool,
         record_welcome: bool,
+        panel_slot: Option<&'static str>,
     },
     MediaBatch {
         chat_id: ChatId,
@@ -92,6 +105,7 @@ impl OutboundJob {
             Self::Html { chat_id, .. }
             | Self::AutoDeleteHtml { chat_id, .. }
             | Self::EventNotice { chat_id, .. }
+            | Self::AggregatedNotice { chat_id, .. }
             | Self::HtmlWithMarkup { chat_id, .. }
             | Self::MediaBatch { chat_id, .. } => chat_id.0,
         }
@@ -348,6 +362,42 @@ impl OutboundSender {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_aggregated_notice(
+        &self,
+        bot: &AppBot,
+        state: &AppState,
+        chat_id: ChatId,
+        thread_id: Option<ThreadId>,
+        trigger_msg_id: Option<MessageId>,
+        kind: EventNotice,
+        line: impl Into<String>,
+        footer: Option<String>,
+        window_secs: u64,
+        max_lines: usize,
+        max_id_gap: i32,
+        delete_trigger_after_secs: Option<u64>,
+    ) -> bool {
+        self.enqueue(
+            bot.clone(),
+            state.clone(),
+            OutboundPriority::Background,
+            DEFAULT_BACKGROUND_TTL,
+            OutboundJob::AggregatedNotice {
+                chat_id,
+                thread_id,
+                trigger_msg_id,
+                kind,
+                line: line.into(),
+                footer,
+                window_secs,
+                max_lines,
+                max_id_gap,
+                delete_trigger_after_secs,
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn enqueue_markup_html(
         &self,
         bot: &AppBot,
@@ -373,6 +423,39 @@ impl OutboundSender {
                 ephemeral: false,
                 help_hub: false,
                 record_welcome: false,
+                panel_slot: None,
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_panel_markup_html(
+        &self,
+        bot: &AppBot,
+        state: &AppState,
+        chat_id: ChatId,
+        thread_id: Option<ThreadId>,
+        reply_to: Option<MessageId>,
+        html: impl Into<String>,
+        markup: InlineKeyboardMarkup,
+        panel_slot: &'static str,
+    ) -> bool {
+        self.enqueue(
+            bot.clone(),
+            state.clone(),
+            OutboundPriority::Interactive,
+            DEFAULT_INTERACTIVE_TTL,
+            OutboundJob::HtmlWithMarkup {
+                chat_id,
+                thread_id,
+                reply_to,
+                html: html.into(),
+                markup,
+                collapse: None,
+                ephemeral: false,
+                help_hub: false,
+                record_welcome: false,
+                panel_slot: Some(panel_slot),
             },
         )
     }
@@ -405,6 +488,7 @@ impl OutboundSender {
                 ephemeral: false,
                 help_hub: false,
                 record_welcome: false,
+                panel_slot: None,
             },
         )
     }
@@ -435,6 +519,7 @@ impl OutboundSender {
                 ephemeral: false,
                 help_hub: false,
                 record_welcome: true,
+                panel_slot: None,
             },
         )
     }
@@ -465,6 +550,7 @@ impl OutboundSender {
                 ephemeral: true,
                 help_hub: false,
                 record_welcome: false,
+                panel_slot: None,
             },
         )
     }
@@ -495,6 +581,7 @@ impl OutboundSender {
                 ephemeral: false,
                 help_hub: true,
                 record_welcome: false,
+                panel_slot: None,
             },
         )
     }
@@ -896,6 +983,17 @@ impl OutboundSender {
                             trigger_msg_id.or(Some(sent.id)),
                         )
                         .await?;
+                        replace_slot_message(
+                            bot,
+                            state,
+                            chat_id,
+                            sent.thread_id,
+                            thread_id,
+                            "cooldown",
+                            sent.id,
+                            0,
+                        )
+                        .await?;
                         Ok::<(), crate::error::AppError>(())
                     }
                     .await;
@@ -930,6 +1028,40 @@ impl OutboundSender {
                     warn!(chat_id = chat_id.0, error = %err, "outbound event notice failed");
                 }
             }
+            OutboundJob::AggregatedNotice {
+                chat_id,
+                thread_id,
+                trigger_msg_id,
+                kind,
+                line,
+                footer,
+                window_secs,
+                max_lines,
+                max_id_gap,
+                delete_trigger_after_secs,
+            } => {
+                if let Err(err) = send_or_edit_aggregated_notice(
+                    bot,
+                    state,
+                    chat_id,
+                    thread_id,
+                    trigger_msg_id,
+                    kind,
+                    line,
+                    footer.as_deref(),
+                    window_secs,
+                    max_lines,
+                    max_id_gap,
+                    delete_trigger_after_secs,
+                )
+                .await
+                {
+                    state
+                        .metrics
+                        .record_handler_error(HandlerKind::OffloadedCommand, &err);
+                    warn!(chat_id = chat_id.0, error = %err, "outbound aggregated notice failed");
+                }
+            }
             OutboundJob::HtmlWithMarkup {
                 chat_id,
                 thread_id,
@@ -940,6 +1072,7 @@ impl OutboundSender {
                 ephemeral,
                 help_hub,
                 record_welcome,
+                panel_slot,
             } => {
                 let mut chunks = match collapse {
                     Some((title, thresholds)) => format_telegram_html_chunks_with_thresholds(
@@ -1079,7 +1212,7 @@ impl OutboundSender {
                         record_bot_reply_group(state, chat_id, &sent_ids);
                     }
                     let root = *group_root.get_or_insert(sent.id);
-                    if ephemeral || help_hub {
+                    if ephemeral || help_hub || panel_slot.is_some() {
                         let seconds = state
                             .chat_settings()
                             .auto_cleanup_secs(chat_id.0)
@@ -1117,6 +1250,21 @@ impl OutboundSender {
                             .metrics
                             .record_handler_error(HandlerKind::OffloadedCommand, &err);
                         warn!(chat_id = chat_id.0, error = %err, "outbound content markup cleanup scheduling failed");
+                    }
+                    if let Some(slot_key) = panel_slot
+                        && let Err(err) = replace_slot_message(
+                            bot,
+                            state,
+                            chat_id,
+                            sent.thread_id,
+                            thread_id,
+                            slot_key,
+                            sent.id,
+                            0,
+                        )
+                        .await
+                    {
+                        warn!(chat_id = chat_id.0, slot = slot_key, error = %err, "outbound panel slot replacement failed");
                     }
                 }
                 if let Ok(ref sent) = res

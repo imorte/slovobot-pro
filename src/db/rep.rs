@@ -91,6 +91,8 @@ pub enum RepChangeOutcome {
     TargetBelowZero {
         target_balance: i64,
     },
+    /// The giver already rated this message; one vote per message (reaction or reply).
+    AlreadyVoted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -370,6 +372,7 @@ pub async fn apply_reputation_change(
     giver_id: i64,
     target_id: i64,
     message_id: i32,
+    rated_message_id: Option<i32>,
     delta: i32,
     trigger_text: &str,
     cfg: &ReputationConfig,
@@ -381,6 +384,7 @@ pub async fn apply_reputation_change(
         giver_id,
         target_id,
         message_id,
+        rated_message_id,
         delta,
         trigger_text,
         cfg,
@@ -409,6 +413,7 @@ pub async fn apply_reaction_reputation_change(
         giver_id,
         target_id,
         message_id,
+        Some(message_id),
         delta,
         trigger_text,
         cfg,
@@ -425,6 +430,7 @@ async fn apply_reputation_change_inner(
     giver_id: i64,
     target_id: i64,
     message_id: i32,
+    rated_message_id: Option<i32>,
     delta: i32,
     trigger_text: &str,
     cfg: &ReputationConfig,
@@ -446,19 +452,24 @@ async fn apply_reputation_change_inner(
         tx.rollback().await?;
         return Ok(None);
     }
-    if is_reaction {
+    // rep_reaction_votes now dedups every vote per message (reactions and replies):
+    // one user gets at most one rating per message across both paths.
+    if let Some(rated_id) = rated_message_id {
         let inserted = sqlx::query(
             "INSERT INTO rep_reaction_votes (chat_id, message_id, giver_id)
              VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
         )
         .bind(chat_id)
-        .bind(message_id)
+        .bind(rated_id)
         .bind(giver_id)
         .execute(&mut *tx)
         .await?;
         if inserted.rows_affected() == 0 {
             tx.rollback().await?;
-            return Ok(None);
+            if is_reaction {
+                return Ok(None);
+            }
+            return Ok(Some(RepChangeOutcome::AlreadyVoted));
         }
     }
 

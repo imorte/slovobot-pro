@@ -1173,22 +1173,32 @@ pub(super) async fn handle_reg_command(
     let display = user_display_name(user);
     let name = escape_html(&display);
     let players_unit = plural_ru(total, "участник", "участника", "участников");
-    let text = match outcome {
-        RegisterOutcome::Registered => format!(
-            "✅ <b>{name}</b> теперь в списке «Пидор дня» и «Человек дня»!\n\
-             Всего в пуле: <b>{total}</b> {players_unit}."
-        ),
-        RegisterOutcome::Rejoined => format!(
-            "✅ <b>{name}</b> снова в игре «Пидор дня» и «Человек дня»!\n\
-             Всего в пуле: <b>{total}</b> {players_unit}."
-        ),
-        RegisterOutcome::AlreadyRegistered => format!(
-            "ℹ️ <b>{name}</b> уже в списке участников (всего в пуле: <b>{total}</b> {players_unit})."
-        ),
+    let line = match outcome {
+        RegisterOutcome::Registered => {
+            format!("✅ <b>{name}</b> теперь в списке «Пидор дня» и «Человек дня»!")
+        }
+        RegisterOutcome::Rejoined => {
+            format!("✅ <b>{name}</b> снова в игре «Пидор дня» и «Человек дня»!")
+        }
+        RegisterOutcome::AlreadyRegistered => {
+            format!("ℹ️ <b>{name}</b> уже в списке участников.")
+        }
     };
-    state
-        .outbound
-        .enqueue_ephemeral_html(bot, state, chat_id, thread_id, Some(msg.id), text);
+    let footer = format!("Всего в пуле: <b>{total}</b> {players_unit}.");
+    state.outbound.enqueue_aggregated_notice(
+        bot,
+        state,
+        chat_id,
+        thread_id,
+        Some(msg.id),
+        crate::bot::telegram::EventNotice::DailyReg,
+        line,
+        Some(footer),
+        60,
+        5,
+        8,
+        Some(5),
+    );
     Ok(())
 }
 
@@ -1221,17 +1231,31 @@ pub(super) async fn handle_unreg_command(
         db_daily::unregister_participant(state.db.pool(), chat_id.0, user.id.0 as i64).await?;
     let display = user_display_name(user);
     let name = escape_html(&display);
-    let text = match outcome {
+    let total = db_daily::count_registered(state.db.pool(), chat_id.0).await?;
+    let players_unit = plural_ru(total, "участник", "участника", "участников");
+    let line = match outcome {
         UnregisterOutcome::Unregistered => format!(
-            "👋 <b>{name}</b> больше не участвует в розыгрышах «Пидор дня» и «Человек дня» в этом чате (история прошлых побед сохранена). Вернуться можно через /reg."
+            "👋 <b>{name}</b> вышел из розыгрышей «Пидор дня» и «Человек дня» (история сохранена, вернуться: /reg)."
         ),
         UnregisterOutcome::AlreadyUnregistered => {
             format!("ℹ️ <b>{name}</b> уже вне списка розыгрышей в этом чате.")
         }
     };
-    state
-        .outbound
-        .enqueue_ephemeral_html(bot, state, chat_id, thread_id, Some(msg.id), text);
+    let footer = format!("Всего в пуле: <b>{total}</b> {players_unit}.");
+    state.outbound.enqueue_aggregated_notice(
+        bot,
+        state,
+        chat_id,
+        thread_id,
+        Some(msg.id),
+        crate::bot::telegram::EventNotice::DailyReg,
+        line,
+        Some(footer),
+        60,
+        5,
+        8,
+        Some(5),
+    );
     Ok(())
 }
 
@@ -1271,9 +1295,16 @@ pub(super) async fn handle_daily_stats_command(
     let chat_title = msg.chat.title().unwrap_or("Чат");
     let text = render_stats_text(state, chat_id.0, chat_title, kind, period).await?;
     let markup = build_stats_keyboard(chat_id.0, kind, period);
-    state
-        .outbound
-        .enqueue_markup_html(bot, state, chat_id, thread_id, Some(msg.id), text, markup);
+    state.outbound.enqueue_panel_markup_html(
+        bot,
+        state,
+        chat_id,
+        thread_id,
+        Some(msg.id),
+        text,
+        markup,
+        "panel:day_stats",
+    );
     Ok(())
 }
 

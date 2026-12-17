@@ -106,16 +106,36 @@ pub async fn handle_sticker_top_command(
     .await?;
     if is_group {
         crate::bot::telegram::record_bot_message_owner(state, chat_id, sent.id, owner_uid);
+        let seconds = state
+            .chat_settings()
+            .auto_cleanup_secs(chat_id.0)
+            .await
+            .unwrap_or(0);
+        let ttl = crate::bot::telegram::interactive_panel_cleanup_ttl(seconds);
+        if !ttl.is_zero() {
+            let _ = crate::bot::telegram::schedule_linked_message_cleanup(
+                bot,
+                state,
+                chat_id,
+                sent.id,
+                ttl,
+                Some(msg.id),
+                Some(msg.id),
+            )
+            .await;
+        }
+        let _ = crate::bot::telegram::replace_slot_message(
+            bot,
+            state,
+            chat_id,
+            sent.thread_id,
+            thread_id,
+            "panel:qtop",
+            sent.id,
+            0,
+        )
+        .await;
     }
-    let _ = crate::bot::telegram::schedule_content_message_cleanup(
-        bot,
-        state,
-        chat_id,
-        sent.id,
-        Some(msg.id),
-        Some(msg.id),
-    )
-    .await;
     Ok(())
 }
 

@@ -84,15 +84,26 @@ pub async fn handle_callback_query(
     async {
         let data = q.data.as_deref().unwrap_or("");
         let prefix = data.split(':').next().unwrap_or_default();
-        // Cancel auto-cleanup for content callbacks; administrative panels (cfg, h1, qpack, qset)
-        // manage their own TTL via refresh_interactive_panel_cleanup.
-        if !matches!(
-            prefix,
-            "cfg" | "cfg_th" | "del" | "fm" | "h1" | "hrun" | "qpack" | "qset" | "sh"
-        ) && let Some(msg) = q.regular_message()
+        // Interactive panels extend their cleanup TTL on button clicks instead of cancelling forever;
+        // self-managed admin/utility callbacks manage their own lifecycle; content callbacks preserve the message.
+        if let Some(msg) = q.regular_message()
             && crate::bot::telegram::is_group_chat(&msg.chat)
         {
-            let _ = crate::bot::telegram::cancel_message_cleanup(&state, msg.chat.id, msg.id).await;
+            if matches!(prefix, "nm" | "st" | "tp" | "daystats" | "qtop" | "wt") {
+                let _ = crate::bot::telegram::refresh_interactive_panel_cleanup(
+                    &bot,
+                    &state,
+                    msg.chat.id,
+                    msg.id,
+                )
+                .await;
+            } else if !matches!(
+                prefix,
+                "cfg" | "cfg_th" | "del" | "fm" | "h1" | "hrun" | "qpack" | "qset" | "sh"
+            ) {
+                let _ =
+                    crate::bot::telegram::cancel_message_cleanup(&state, msg.chat.id, msg.id).await;
+            }
         }
         let res: AppResult<()> = async {
             match prefix {

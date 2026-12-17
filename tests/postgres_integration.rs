@@ -634,6 +634,7 @@ async fn full_postgres_integration_suite() {
         alice,
         bob,
         199,
+        Some(100),
         5,
         "5/10",
         &default_rep_cfg,
@@ -653,10 +654,20 @@ async fn full_postgres_integration_suite() {
         allow_negative_self_balance: true,
         ..default_rep_cfg
     };
-    let res1 =
-        rep::apply_reputation_change(pool, chat_id, alice, bob, 200, 5, "5/10", &rep_cfg, now)
-            .await
-            .unwrap();
+    let res1 = rep::apply_reputation_change(
+        pool,
+        chat_id,
+        alice,
+        bob,
+        200,
+        Some(100),
+        5,
+        "5/10",
+        &rep_cfg,
+        now,
+    )
+    .await
+    .unwrap();
     assert!(matches!(
         res1,
         RepChangeOutcome::Applied {
@@ -668,13 +679,31 @@ async fn full_postgres_integration_suite() {
         }
     ));
 
-    // Immediate second vote from Alice hits progressive cooldown
+    // Repeat reply on the same rated message returns AlreadyVoted (even before cooldown check)
+    let res_dup = rep::apply_reputation_change(
+        pool,
+        chat_id,
+        alice,
+        bob,
+        2001,
+        Some(100),
+        1,
+        "+",
+        &rep_cfg,
+        now + Duration::seconds(10),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_dup, RepChangeOutcome::AlreadyVoted);
+
+    // Immediate second vote from Alice on a different message hits progressive cooldown
     let res_cd = rep::apply_reputation_change(
         pool,
         chat_id,
         alice,
         carol,
         201,
+        Some(101),
         1,
         "+",
         &rep_cfg,
@@ -712,10 +741,20 @@ async fn full_postgres_integration_suite() {
         .bind(message_id)
         .fetch_one(pool)
     };
-    let res_floor =
-        rep::apply_reputation_change(pool, chat_id, bob, carol, 202, -3, "-3/10", &rep_cfg, now)
-            .await
-            .unwrap();
+    let res_floor = rep::apply_reputation_change(
+        pool,
+        chat_id,
+        bob,
+        carol,
+        202,
+        Some(102),
+        -3,
+        "-3/10",
+        &rep_cfg,
+        now,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         res_floor,
         RepChangeOutcome::TargetBelowZero { target_balance: 0 }
@@ -726,10 +765,20 @@ async fn full_postgres_integration_suite() {
 
     // At 2 points, -2/10 brings Carol exactly to zero. Bob pays 2 (5 -> 3).
     set_balance(carol, 2).await.unwrap();
-    let res_zero =
-        rep::apply_reputation_change(pool, chat_id, bob, carol, 203, -2, "-2/10", &rep_cfg, now)
-            .await
-            .unwrap();
+    let res_zero = rep::apply_reputation_change(
+        pool,
+        chat_id,
+        bob,
+        carol,
+        203,
+        Some(102),
+        -2,
+        "-2/10",
+        &rep_cfg,
+        now,
+    )
+    .await
+    .unwrap();
     assert!(matches!(
         res_zero,
         RepChangeOutcome::Applied {
@@ -745,7 +794,16 @@ async fn full_postgres_integration_suite() {
     set_balance(carol, 1).await.unwrap();
     let later = now + Duration::seconds(3600);
     let res_keep = rep::apply_reputation_change(
-        pool, chat_id, alice, carol, 204, -2, "-2/10", &rep_cfg, later,
+        pool,
+        chat_id,
+        alice,
+        carol,
+        204,
+        Some(104),
+        -2,
+        "-2/10",
+        &rep_cfg,
+        later,
     )
     .await
     .unwrap();
@@ -758,8 +816,30 @@ async fn full_postgres_integration_suite() {
 
     // Two simultaneous -1 votes on 1 point: exactly one applies and Carol stops at zero.
     let (first, second) = tokio::join!(
-        rep::apply_reputation_change(pool, chat_id, alice, carol, 205, -1, "-", &rep_cfg, later),
-        rep::apply_reputation_change(pool, chat_id, bob, carol, 206, -1, "-", &rep_cfg, later),
+        rep::apply_reputation_change(
+            pool,
+            chat_id,
+            alice,
+            carol,
+            205,
+            Some(105),
+            -1,
+            "-",
+            &rep_cfg,
+            later
+        ),
+        rep::apply_reputation_change(
+            pool,
+            chat_id,
+            bob,
+            carol,
+            206,
+            Some(105),
+            -1,
+            "-",
+            &rep_cfg,
+            later
+        ),
     );
     let outcomes = [first.unwrap(), second.unwrap()];
     assert_eq!(
@@ -1717,6 +1797,7 @@ fn test_bot_state(db: &Database) -> (AppBot, AppState) {
         bot_message_owners: Cache::new(10),
         bot_reply_groups: Cache::new(10),
         last_user_bot_msg: Cache::new(10),
+        aggregated_slots: Default::default(),
     };
     (bot, state)
 }

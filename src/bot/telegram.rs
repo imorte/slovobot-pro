@@ -4,8 +4,8 @@ use chrono::{Duration, Utc};
 use sqlx::PgPool;
 use teloxide::net::Download;
 use teloxide::payloads::{
-    AnswerCallbackQuerySetters, SendChatActionSetters, SendDocumentSetters, SendMessageSetters,
-    SendPhotoSetters, SendStickerSetters,
+    AnswerCallbackQuerySetters, EditMessageTextSetters, SendChatActionSetters, SendDocumentSetters,
+    SendMessageSetters, SendPhotoSetters, SendStickerSetters,
 };
 use teloxide::prelude::*;
 #[cfg(any(test, feature = "reputation"))]
@@ -187,28 +187,92 @@ async fn send_html_single_with_markup(
     result
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EventNotice {
-    /// Scoped to the rated message ID so concurrent votes on different messages do not snipe each other.
-    Reputation(i32),
+    /// Single slot per chat+topic so rapid reputation votes replace previous notices.
+    Reputation,
     ReputationRejected,
     Toxic,
     ToxicRejected,
     NoFuck,
     GifVote,
     StickerVote,
+    DailyReg,
+    Cooldown,
+    Hint,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SlotPolicy {
+    pub key: &'static str,
+    pub ttl_cap_secs: Option<u64>,
+    pub fixed_ttl_secs: Option<u64>,
+    pub min_visible_secs: i32,
 }
 
 impl EventNotice {
-    fn notice_key(self) -> std::borrow::Cow<'static, str> {
+    pub(crate) const fn policy(self) -> SlotPolicy {
         match self {
-            Self::Reputation(msg_id) => std::borrow::Cow::Owned(format!("reputation:{msg_id}")),
-            Self::ReputationRejected => std::borrow::Cow::Borrowed("reputation_rejected"),
-            Self::Toxic => std::borrow::Cow::Borrowed("toxic"),
-            Self::ToxicRejected => std::borrow::Cow::Borrowed("toxic_rejected"),
-            Self::NoFuck => std::borrow::Cow::Borrowed("nofuck"),
-            Self::GifVote => std::borrow::Cow::Borrowed("gif_vote"),
-            Self::StickerVote => std::borrow::Cow::Borrowed("sticker_vote"),
+            Self::Reputation => SlotPolicy {
+                key: "reputation",
+                ttl_cap_secs: None,
+                fixed_ttl_secs: None,
+                min_visible_secs: 3,
+            },
+            Self::ReputationRejected => SlotPolicy {
+                key: "reputation_rejected",
+                ttl_cap_secs: Some(20),
+                fixed_ttl_secs: None,
+                min_visible_secs: 0,
+            },
+            Self::Toxic => SlotPolicy {
+                key: "toxic",
+                ttl_cap_secs: None,
+                fixed_ttl_secs: Some(120),
+                min_visible_secs: 0,
+            },
+            Self::ToxicRejected => SlotPolicy {
+                key: "toxic_rejected",
+                ttl_cap_secs: Some(20),
+                fixed_ttl_secs: None,
+                min_visible_secs: 0,
+            },
+            Self::NoFuck => SlotPolicy {
+                key: "nomat_event",
+                ttl_cap_secs: None,
+                fixed_ttl_secs: Some(120),
+                min_visible_secs: 0,
+            },
+            Self::GifVote => SlotPolicy {
+                key: "gif_vote",
+                ttl_cap_secs: None,
+                fixed_ttl_secs: None,
+                min_visible_secs: 0,
+            },
+            Self::StickerVote => SlotPolicy {
+                key: "sticker_vote",
+                ttl_cap_secs: None,
+                fixed_ttl_secs: None,
+                min_visible_secs: 0,
+            },
+            Self::DailyReg => SlotPolicy {
+                key: "reg",
+                ttl_cap_secs: None,
+                fixed_ttl_secs: None,
+                min_visible_secs: 0,
+            },
+            Self::Cooldown => SlotPolicy {
+                key: "cooldown",
+                ttl_cap_secs: Some(30),
+                fixed_ttl_secs: None,
+                min_visible_secs: 0,
+            },
+            Self::Hint => SlotPolicy {
+                key: "hint",
+                ttl_cap_secs: Some(30),
+                fixed_ttl_secs: None,
+                min_visible_secs: 4,
+            },
         }
     }
 }
@@ -409,8 +473,7 @@ pub(super) async fn schedule_interactive_panel_cleanup(
     Ok(())
 }
 
-#[cfg_attr(not(feature = "quotes"), allow(dead_code))]
-pub(super) async fn refresh_interactive_panel_cleanup(
+pub(crate) async fn refresh_interactive_panel_cleanup(
     bot: &AppBot,
     state: &AppState,
     chat_id: ChatId,
@@ -922,55 +985,291 @@ pub async fn send_event_notice(
         false,
     )
     .await?;
-    match kind {
-        EventNotice::Toxic | EventNotice::NoFuck => {
-            if let Err(err) =
-                schedule_content_message_cleanup(bot, state, chat_id, sent.id, None, Some(sent.id))
-                    .await
+    let policy = kind.policy();
+    if sent.chat.is_group() || sent.chat.is_supergroup() {
+        let ttl_secs = if let Some(fixed) = policy.fixed_ttl_secs {
+            Some(fixed)
+        } else {
+            let chat_secs = state
+                .chat_settings()
+                .auto_cleanup_secs(chat_id.0)
+                .await
+                .unwrap_or(0);
+            if chat_secs > 0 {
+                Some(
+                    policy
+                        .ttl_cap_secs
+                        .map_or(chat_secs, |cap| chat_secs.min(cap)),
+                )
+            } else {
+                None
+            }
+        };
+        if let Some(secs) = ttl_secs
+            && let Err(err) = schedule_message_cleanup(
+                bot,
+                state,
+                chat_id,
+                sent.id,
+                std::time::Duration::from_secs(secs),
+            )
+            .await
+        {
+            warn!(
+                chat_id = chat_id.0,
+                error_kind = err.kind_str(),
+                "could not schedule bot notice cleanup"
+            );
+        }
+        replace_slot_message(
+            bot,
+            state,
+            chat_id,
+            sent.thread_id,
+            thread_id,
+            policy.key,
+            sent.id,
+            policy.min_visible_secs,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// State of a single in-memory aggregating notice slot per `(chat_id, norm_thread_id, slot_key)`.
+#[derive(Debug, Clone)]
+pub struct AggregatedSlotState {
+    pub message_id: i32,
+    pub started_at: std::time::Instant,
+    pub lines: Vec<String>,
+}
+
+fn format_aggregated_slot_html(lines: &[String], footer: Option<&str>) -> String {
+    let mut html = lines.join("\n");
+    if let Some(footer) = footer
+        && !footer.is_empty()
+    {
+        html.push('\n');
+        html.push_str(footer);
+    }
+    html
+}
+
+/// Sends a single-slot notice or edits the existing fresh slot message in place to aggregate
+/// bursts of fast events (such as `/reg` bursts or concurrent reputation votes) into one message.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn send_or_edit_aggregated_notice(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: ChatId,
+    thread_id: Option<ThreadId>,
+    trigger_msg_id: Option<MessageId>,
+    kind: EventNotice,
+    line: String,
+    footer: Option<&str>,
+    window_secs: u64,
+    max_lines: usize,
+    max_id_gap: i32,
+    delete_trigger_after_secs: Option<u64>,
+) -> AppResult<()> {
+    let policy = kind.policy();
+    let max_lines = max_lines.max(1);
+    let norm_thread = thread_id.map_or(1, |t| t.0.0).max(1);
+    let key = (chat_id.0, norm_thread, policy.key);
+
+    let edit_candidate: Option<(i32, String)> = {
+        let mut candidate = None;
+        if let Some(mut entry) = state.aggregated_slots.get_mut(&key) {
+            let fresh = entry.started_at.elapsed().as_secs() < window_secs;
+            let near = trigger_msg_id
+                .is_none_or(|tid| tid.0.abs_diff(entry.message_id) <= max_id_gap.unsigned_abs());
+            if fresh && near {
+                if let Some(pos) = entry.lines.iter().position(|l| *l == line) {
+                    entry.lines.remove(pos);
+                }
+                entry.lines.push(line.clone());
+                if entry.lines.len() > max_lines {
+                    let drain = entry.lines.len() - max_lines;
+                    entry.lines.drain(..drain);
+                }
+                candidate = Some((
+                    entry.message_id,
+                    format_aggregated_slot_html(&entry.lines, footer),
+                ));
+            }
+        }
+        candidate
+    };
+
+    let chat_secs = state
+        .chat_settings()
+        .auto_cleanup_secs(chat_id.0)
+        .await
+        .unwrap_or(0);
+    let ttl_secs = if let Some(fixed) = policy.fixed_ttl_secs {
+        Some(fixed)
+    } else if chat_secs > 0 {
+        Some(
+            policy
+                .ttl_cap_secs
+                .map_or(chat_secs, |cap| chat_secs.min(cap)),
+        )
+    } else {
+        None
+    };
+
+    let mut handled_via_edit = false;
+    let mut final_msg_id = None;
+    if let Some((msg_id, html)) = edit_candidate {
+        let no_preview = LinkPreviewOptions {
+            is_disabled: true,
+            url: None,
+            prefer_small_media: false,
+            prefer_large_media: false,
+            show_above_text: false,
+        };
+        match bot
+            .edit_message_text(chat_id, MessageId(msg_id), &html)
+            .parse_mode(ParseMode::Html)
+            .link_preview_options(no_preview)
+            .await
+        {
+            Ok(_) | Err(teloxide::RequestError::Api(teloxide::ApiError::MessageNotModified)) => {
+                if let Some(secs) = ttl_secs {
+                    let _ = schedule_message_cleanup(
+                        bot,
+                        state,
+                        chat_id,
+                        MessageId(msg_id),
+                        std::time::Duration::from_secs(secs),
+                    )
+                    .await;
+                }
+                handled_via_edit = true;
+                final_msg_id = Some(MessageId(msg_id));
+            }
+            Err(_) => {
+                state.aggregated_slots.remove(&key);
+            }
+        }
+    }
+
+    if !handled_via_edit {
+        let lines = vec![line];
+        let html = format_aggregated_slot_html(&lines, footer);
+        let sent =
+            send_html_single(bot, &state.metrics, chat_id, thread_id, None, &html, false).await?;
+        if sent.chat.is_group() || sent.chat.is_supergroup() {
+            if let Some(secs) = ttl_secs
+                && let Err(err) = schedule_message_cleanup(
+                    bot,
+                    state,
+                    chat_id,
+                    sent.id,
+                    std::time::Duration::from_secs(secs),
+                )
+                .await
             {
                 warn!(
                     chat_id = chat_id.0,
                     error_kind = err.kind_str(),
-                    "could not schedule bot notice cleanup"
+                    "could not schedule aggregated notice cleanup"
                 );
             }
-            return Ok(());
+            replace_slot_message(
+                bot,
+                state,
+                chat_id,
+                sent.thread_id,
+                thread_id,
+                policy.key,
+                sent.id,
+                policy.min_visible_secs,
+            )
+            .await?;
+            let actual_thread = sent.thread_id.map_or(1, |t| t.0.0).max(1);
+            state.aggregated_slots.insert(
+                (chat_id.0, actual_thread, policy.key),
+                AggregatedSlotState {
+                    message_id: sent.id.0,
+                    started_at: std::time::Instant::now(),
+                    lines,
+                },
+            );
         }
-        EventNotice::Reputation(_)
-        | EventNotice::ReputationRejected
-        | EventNotice::GifVote
-        | EventNotice::StickerVote
-        | EventNotice::ToxicRejected => {
-            if let Err(err) = schedule_chat_message_cleanup(bot, state, &sent).await {
-                warn!(
-                    chat_id = chat_id.0,
-                    error_kind = err.kind_str(),
-                    "could not schedule bot notice cleanup"
-                );
-            }
-        }
+        final_msg_id = Some(sent.id);
     }
-    let actual_thread = sent.thread_id.map_or(1, |id| id.0.0);
-    if sent.id.0 <= 0 || thread_id.is_some_and(|id| id.0.0 > 1 && id.0.0 != actual_thread) {
+
+    if let (Some(delay_secs), Some(tid)) = (delete_trigger_after_secs, trigger_msg_id)
+        && final_msg_id != Some(tid)
+        && chat_id.0 < 0
+        && state
+            .chat_settings()
+            .delete_trigger_commands(chat_id.0)
+            .await
+            .unwrap_or(false)
+    {
+        let _ = schedule_message_cleanup(
+            bot,
+            state,
+            chat_id,
+            tid,
+            std::time::Duration::from_secs(delay_secs),
+        )
+        .await;
+    }
+
+    Ok(())
+}
+
+/// Registers `message_id` in single-slot `(chat_id, thread_id, slot_key)` and schedules
+/// immediate or `min_visible_secs`-delayed deletion of the previous message in that slot.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn replace_slot_message(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: ChatId,
+    sent_thread_id: Option<ThreadId>,
+    expected_thread_id: Option<ThreadId>,
+    slot_key: &str,
+    message_id: MessageId,
+    min_visible_secs: i32,
+) -> AppResult<()> {
+    let actual_thread = sent_thread_id.map_or(1, |id| id.0.0);
+    if message_id.0 <= 0
+        || expected_thread_id.is_some_and(|id| id.0.0 > 1 && id.0.0 != actual_thread)
+    {
         return Ok(());
     }
-    let notice_key = kind.notice_key();
-    if let Some(previous) = replace_event_notice(
+    if let Some((previous, delay_secs)) = replace_event_notice(
         state.db.pool(),
         chat_id,
         actual_thread.max(1),
-        &notice_key,
-        sent.id,
+        slot_key,
+        message_id,
+        min_visible_secs,
     )
     .await?
-        && let Err(err) =
-            delete_due_event_notices_with_state(bot, state, Some(chat_id), Some(previous)).await
     {
-        warn!(
-            chat_id = chat_id.0,
-            error_kind = err.kind_str(),
-            "deferred cleanup of older bot notice failed"
-        );
+        if delay_secs <= 0 {
+            if let Err(err) =
+                delete_due_event_notices_with_state(bot, state, Some(chat_id), Some(previous)).await
+            {
+                warn!(
+                    chat_id = chat_id.0,
+                    error_kind = err.kind_str(),
+                    "deferred cleanup of older bot notice failed"
+                );
+            }
+        } else {
+            spawn_message_cleanup(
+                bot,
+                state,
+                chat_id,
+                previous,
+                std::time::Duration::from_secs(delay_secs as u64),
+            );
+        }
     }
     Ok(())
 }
@@ -981,9 +1280,10 @@ pub(super) async fn replace_event_notice(
     thread_id: i32,
     kind: &str,
     message_id: MessageId,
-) -> AppResult<Option<MessageId>> {
+    min_visible_secs: i32,
+) -> AppResult<Option<(MessageId, i64)>> {
     // Keep the newest ID even if two send requests return in reverse order.
-    let previous = sqlx::query_scalar::<_, i32>(
+    let previous = sqlx::query_as::<_, (i32, i64)>(
         "WITH previous AS (
              INSERT INTO bot_event_notices AS n (chat_id, thread_id, kind, message_id)
              VALUES ($1, $2, $3, $4)
@@ -992,21 +1292,30 @@ pub(super) async fn replace_event_notice(
                  sent_at = CASE WHEN n.message_id < EXCLUDED.message_id THEN EXCLUDED.sent_at ELSE n.sent_at END
              RETURNING OLD.message_id AS id, OLD.sent_at
          )
-         INSERT INTO bot_event_notice_deletions (chat_id, message_id, expires_at)
-         SELECT $1, LEAST(id, $4), (CASE WHEN id < $4 THEN sent_at ELSE NOW() END) + INTERVAL '48 hours'
+         INSERT INTO bot_event_notice_deletions (chat_id, message_id, expires_at, next_attempt_at)
+         SELECT $1,
+                LEAST(id, $4),
+                (CASE WHEN id < $4 THEN sent_at ELSE NOW() END) + INTERVAL '48 hours',
+                CASE
+                    WHEN $5 > 0 THEN GREATEST(NOW(), (CASE WHEN id < $4 THEN sent_at ELSE NOW() END) + make_interval(secs => $5))
+                    ELSE NOW()
+                END
          FROM previous WHERE id <> $4
            AND (id > $4 OR sent_at > NOW() - INTERVAL '48 hours')
-         ON CONFLICT (chat_id, message_id) DO UPDATE SET next_attempt_at = NOW()
+         ON CONFLICT (chat_id, message_id) DO UPDATE SET
+             next_attempt_at = LEAST(bot_event_notice_deletions.next_attempt_at, EXCLUDED.next_attempt_at)
          WHERE NOT bot_event_notice_deletions.deleting
-         RETURNING message_id",
+         RETURNING message_id,
+                   GREATEST(0, CEIL(EXTRACT(EPOCH FROM (next_attempt_at - NOW()))))::bigint",
     )
     .bind(chat_id.0)
     .bind(thread_id)
     .bind(kind)
     .bind(message_id.0)
+    .bind(f64::from(min_visible_secs.max(0)))
     .fetch_optional(pool)
     .await?;
-    Ok(previous.map(MessageId))
+    Ok(previous.map(|(id, delay)| (MessageId(id), delay)))
 }
 
 pub async fn delete_event_notices(

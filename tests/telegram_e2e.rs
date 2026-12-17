@@ -145,6 +145,7 @@ impl TestContext {
             bot_message_owners: Cache::new(100),
             bot_reply_groups: Cache::new(100),
             last_user_bot_msg: Cache::new(100),
+            aggregated_slots: Default::default(),
         };
         Some(Self { mock, bot, state })
     }
@@ -3836,12 +3837,12 @@ async fn ephemeral_messages_are_persisted_for_cleanup_but_about_and_stat_are_not
             .contains("теперь в списке")
     );
     for (id, kind, expected) in [
-        (904, EventNotice::Reputation(1), Some(45)),
+        (904, EventNotice::Reputation, Some(45)),
         (906, EventNotice::GifVote, Some(45)),
         (907, EventNotice::StickerVote, Some(45)),
-        (908, EventNotice::ToxicRejected, Some(45)),
-        (909, EventNotice::Toxic, Some(420)),
-        (910, EventNotice::NoFuck, Some(420)),
+        (908, EventNotice::ToxicRejected, Some(20)),
+        (909, EventNotice::Toxic, Some(120)),
+        (910, EventNotice::NoFuck, Some(120)),
     ] {
         ctx.mock
             .set_response("sendMessage", message(GROUP, id, BOT_ID, "Notice"));

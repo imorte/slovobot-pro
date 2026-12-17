@@ -293,6 +293,7 @@ async fn process_message(bot: &AppBot, msg: &Message, state: &AppState) -> AppRe
                     actor.id.0 as i64,
                     target.id.0 as i64,
                     msg.id.0,
+                    Some(replied.id.0),
                     delta,
                     &matched_trigger,
                     &state.cfg.reputation,
@@ -640,20 +641,38 @@ async fn report_rating(
         let target_label = user_display_name(target);
         let giver = user_display_name(actor);
         if let Some(mut text) = format_rep_outcome(&giver, &target_label, &outcome) {
-            let (kind, reply_to) = if applied {
+            if applied {
                 append_rating_context(
                     &mut text,
                     context.chat,
                     context.rated_id,
                     context.rated_text,
                 );
-                (EventNotice::Reputation(context.rated_id.0), None)
+                state.outbound.enqueue_aggregated_notice(
+                    bot,
+                    state,
+                    chat_id,
+                    thread_id,
+                    context.reply_to,
+                    EventNotice::Reputation,
+                    text,
+                    None,
+                    15,
+                    3,
+                    8,
+                    None,
+                );
             } else {
-                (EventNotice::ReputationRejected, context.reply_to)
-            };
-            state
-                .outbound
-                .enqueue_event_notice(bot, state, chat_id, thread_id, reply_to, kind, text);
+                state.outbound.enqueue_event_notice(
+                    bot,
+                    state,
+                    chat_id,
+                    thread_id,
+                    context.reply_to,
+                    EventNotice::ReputationRejected,
+                    text,
+                );
+            }
         }
     }
     #[cfg(feature = "challenges")]
