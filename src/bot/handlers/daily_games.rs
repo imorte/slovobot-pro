@@ -1235,7 +1235,7 @@ pub(super) async fn handle_unreg_command(
     let players_unit = plural_ru(total, "участник", "участника", "участников");
     let line = match outcome {
         UnregisterOutcome::Unregistered => format!(
-            "👋 <b>{name}</b> вышел из розыгрышей «Пидор дня» и «Человек дня» (история сохранена, вернуться: /reg)."
+            "👋 <b>{name}</b> больше не участвует в розыгрышах «Пидор дня» и «Человек дня» (история сохранена, вернуться: /reg)."
         ),
         UnregisterOutcome::AlreadyUnregistered => {
             format!("ℹ️ <b>{name}</b> уже вне списка розыгрышей в этом чате.")

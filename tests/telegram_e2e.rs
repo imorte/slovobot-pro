@@ -1102,7 +1102,16 @@ async fn multi_point_reputation_charges_the_giver_and_replaces_notices_in_its_to
             ctx.mock
                 .enqueue_error("deleteMessage", 500, "Internal Server Error: try again");
         }
-        let target_id = if thread == 21 { 1 } else { 2 };
+        let target_id = 1 + offset as i32;
+        if offset == 2 {
+            // Backdate slot sent_at past min_visible_secs so replacement deletes 900 immediately.
+            sqlx::query("UPDATE bot_event_notices SET sent_at = NOW() - INTERVAL '30 seconds' WHERE chat_id = $1 AND message_id = 900")
+                .bind(GROUP)
+                .execute(ctx.pool())
+                .await
+                .unwrap();
+            ctx.state.aggregated_slots.clear();
+        }
         ctx.send(reply(
             in_topic(message(GROUP, 10 + offset as i32, VOTER, input), thread),
             in_topic(
@@ -2015,6 +2024,7 @@ async fn passive_toxic_roll_requires_an_applied_reputation_decrease() {
         .mock
         .requests("sendMessage")
         .into_iter()
+        .chain(ctx.mock.requests("editMessageText"))
         .find(|r| {
             r.fields["text"]
                 .as_str()
@@ -2212,7 +2222,7 @@ async fn reputation_media_toxic_and_edited_nofuck() {
     };
     let original = alice_message(1, "Привет");
     ctx.send(original.clone()).await;
-    for (id, input) in [(31, "молодец"), (32, "🔥"), (33, "кринж")] {
+    for (id, input) in [(31, "молодец"), (32, "🦄"), (33, "кринж")] {
         ctx.send(reply(message(CHAT, id, BOB, input), original.clone()))
             .await;
     }
@@ -2547,11 +2557,15 @@ async fn rating_old_profane_message_preserves_archive_and_nofuck_streak() {
             .unwrap();
     assert_eq!(balance_after_reply, 1);
 
-    // 2. Reaction rejection while Bob is on cooldown must NOT reply to Alice's post!
+    // 2. Reaction rejection while Bob is on cooldown on another post must NOT reply to Alice's post!
+    let mut old_profane_2 = message(CHAT, 15, ALICE, "еще одно старое сообщение");
+    old_profane_2["date"] = json!(now - 200);
+    old_profane_2["from"]["username"] = json!("alice_user");
+    ctx.send(old_profane_2.clone()).await;
     let make_reaction = |emoji: &str| {
         let payload = json!({
-            "chat": old_profane["chat"],
-            "message_id": 10,
+            "chat": old_profane_2["chat"],
+            "message_id": 15,
             "user": {"id": BOB, "is_bot": false, "first_name": "Bob", "username": "bob_voter"},
             "date": now,
             "old_reaction": [],
@@ -3870,8 +3884,8 @@ async fn ephemeral_messages_are_persisted_for_cleanup_but_about_and_stat_are_not
     .fetch_all(ctx.pool())
     .await
     .unwrap();
-    // All group bot messages are persisted for auto-cleanup; trigger command 2 is linked via trigger_message_id on row 901.
-    assert_eq!(scheduled, vec![901, 904, 906, 907, 908, 909, 910]);
+    // All group bot messages (plus fast 5s cleanup of /reg trigger command 2) are persisted for auto-cleanup.
+    assert_eq!(scheduled, vec![2, 901, 904, 906, 907, 908, 909, 910]);
     for (id, command) in [(902, "/stat"), (903, "/start")] {
         ctx.mock
             .set_response("sendMessage", message(GROUP, id, BOT_ID, "Reply"));
