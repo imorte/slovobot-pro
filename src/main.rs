@@ -188,14 +188,26 @@ async fn async_main(healthcheck: bool) -> Result<()> {
 
     // Dedicated LLM client with redirects disabled so Bearer credentials are never forwarded
     #[cfg(feature = "fun")]
-    let llm_http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .tcp_nodelay(true)
-        .connect_timeout(Duration::from_secs(5))
-        .pool_idle_timeout(Duration::from_secs(60))
-        .pool_max_idle_per_host(4)
-        .build()
-        .context("failed to build LLM HTTP client")?;
+    let llm_http = {
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .tcp_nodelay(true)
+            .connect_timeout(Duration::from_secs(10))
+            .pool_idle_timeout(Duration::from_secs(60))
+            .pool_max_idle_per_host(4);
+        if let Some(proxy_url) = cfg
+            .llm
+            .proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            builder = builder.proxy(
+                reqwest::Proxy::all(proxy_url).context("invalid LLM_PROXY / llm.proxy URL")?,
+            );
+        }
+        builder.build().context("failed to build LLM HTTP client")?
+    };
 
     let me = bot
         .get_me()

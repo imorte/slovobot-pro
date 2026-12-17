@@ -312,6 +312,9 @@ pub struct LlmConfig {
     /// Optional explicit `reasoning_effort` override (e.g. `"low"` for Z.AI GLM-5.3-Flash).
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    /// Optional HTTP/SOCKS proxy for `/ia` and fallback `[llm]` requests.
+    #[serde(default)]
+    pub proxy: Option<String>,
 }
 
 impl fmt::Debug for LlmConfig {
@@ -332,6 +335,7 @@ impl fmt::Debug for LlmConfig {
             .field("daily_chat_limit", &self.daily_chat_limit)
             .field("max_tokens", &self.max_tokens)
             .field("reasoning_effort", &self.reasoning_effort)
+            .field("proxy", &self.proxy.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
 }
@@ -347,6 +351,7 @@ impl Default for LlmConfig {
             daily_chat_limit: default_llm_daily_chat_limit(),
             max_tokens: None,
             reasoning_effort: None,
+            proxy: None,
         }
     }
 }
@@ -833,6 +838,9 @@ impl AppConfig {
         }
         if let Some(v) = non_empty_env("LLM_REASONING_EFFORT") {
             self.llm.reasoning_effort = Some(v);
+        }
+        if let Some(v) = non_empty_env("LLM_PROXY") {
+            self.llm.proxy = Some(v);
         }
         if let Some(v) = parse_bool_env("SUMMARY_ENABLED")? {
             self.summary.enabled = v;

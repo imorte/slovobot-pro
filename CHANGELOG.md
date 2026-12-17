@@ -2,6 +2,16 @@
 
 Изменения разложены по версиям. Формат опирается на [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), номера версий следуют [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.2] - 2026-12-18
+
+### Для пользователей
+
+- Исправлены таймауты команды /ia в средах с IPv4-only Docker-сетью за счет поддержки прокси для LLM-запросов.
+
+### Технические изменения
+
+- В `src/config.rs` (`LlmConfig::proxy` / `LLM_PROXY`), `src/main.rs` (`llm_http`) и `compose.prod.yml` добавлена поддержка опционального HTTP/SOCKS-прокси для `/ia` и увеличен `connect_timeout` до 10 с.
+
 ## [1.9.1] - 2026-12-18
 
 ### Для пользователей
