@@ -91,9 +91,9 @@ services:
       TELEGRAM_PROXY: ${TELEGRAM_PROXY:-}
       BOT_OWNER_USER_ID: ${BOT_OWNER_USER_ID:-}
       MEDIA_POOL_SCOPE: ${MEDIA_POOL_SCOPE:-chat}
-      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.openai.com/v1}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
       LLM_API_KEY: ${LLM_API_KEY:-}
-      LLM_MODEL: ${LLM_MODEL:-gpt-4o-mini}
+      LLM_MODEL: ${LLM_MODEL:-}
       CACHE_DIR: /var/lib/slovobot/cache
       LOG_FORMAT: ${LOG_FORMAT:-json}
       RUST_LOG: ${RUST_LOG:-info,slovobot_pro=info}
