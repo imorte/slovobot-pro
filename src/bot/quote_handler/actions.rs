@@ -21,9 +21,10 @@ use tokio::sync::Mutex;
 use tracing::warn;
 
 use crate::bot::telegram::{
-    CONTENT_AUTO_CLEANUP_SECS, is_chat_admin, is_group_chat, schedule_content_message_cleanup,
-    schedule_linked_message_cleanup, send_ephemeral_html_keep_parent, send_png_document,
-    send_png_photo, send_webp_sticker,
+    CONTENT_AUTO_CLEANUP_SECS, append_delete_button, extract_delete_owner, is_chat_admin,
+    is_group_chat, lookup_command_owner, record_bot_message_owner, record_bot_reply_group,
+    schedule_content_message_cleanup, schedule_linked_message_cleanup,
+    send_ephemeral_html_keep_parent, send_png_document, send_png_photo, send_webp_sticker,
 };
 use crate::bot::{AppBot, AppState};
 use crate::db::archive::{self, ArchivedMessage};
@@ -132,7 +133,11 @@ pub(super) fn quote_controls_keyboard(
 
 /// Пересобирает клавиатуру в том же формате, в котором кнопки были отправлены:
 /// legacy-кнопки на стикере используют `qt:<action>`, панель — `qt:<id>:<action>`.
+#[allow(clippy::too_many_arguments)]
 fn quote_keyboard_for(
+    state: &AppState,
+    chat_id: ChatId,
+    panel_msg: &Message,
     sticker_msg_id: i32,
     legacy: bool,
     is_group: bool,
@@ -146,7 +151,16 @@ fn quote_keyboard_for(
             dm_quote_keyboard()
         }
     } else {
-        quote_controls_keyboard(sticker_msg_id, votes, saved, is_group)
+        let kb = quote_controls_keyboard(sticker_msg_id, votes, saved, is_group);
+        if is_group {
+            let owner_uid = extract_delete_owner(panel_msg)
+                .or_else(|| state.bot_message_owners.get(&(chat_id.0, panel_msg.id.0)))
+                .or_else(|| state.bot_message_owners.get(&(chat_id.0, sticker_msg_id)))
+                .unwrap_or(0);
+            append_delete_button(kb, owner_uid, Some(sticker_msg_id))
+        } else {
+            kb
+        }
     }
 }
 
@@ -194,8 +208,21 @@ pub(super) async fn send_quote_sticker_with_controls(
             warn!(chat_id = chat_id.0, error = %err, "failed serializing quote sticker context");
         }
     }
+    let owner_uid = if ctx.is_group {
+        lookup_command_owner(state, chat_id, command_msg_id)
+    } else {
+        None
+    };
+    if ctx.is_group {
+        record_bot_message_owner(state, chat_id, sent.id, owner_uid);
+    }
     let controls = if ctx_saved {
         let kb = quote_controls_keyboard(sent.id.0, 0, false, ctx.is_group);
+        let kb = if ctx.is_group {
+            append_delete_button(kb, owner_uid.unwrap_or(0), Some(sent.id.0))
+        } else {
+            kb
+        };
         match super::send_html_kb_message(
             bot,
             &state.metrics,
@@ -207,7 +234,13 @@ pub(super) async fn send_quote_sticker_with_controls(
         )
         .await
         {
-            Ok(controls) => Some(controls),
+            Ok(controls) => {
+                if ctx.is_group {
+                    record_bot_message_owner(state, chat_id, controls.id, owner_uid);
+                    record_bot_reply_group(state, chat_id, &[sent.id.0, controls.id.0]);
+                }
+                Some(controls)
+            }
             Err(err) => {
                 warn!(chat_id = chat_id.0, error = %err, "failed sending quote controls");
                 None
@@ -521,6 +554,9 @@ pub async fn handle_quote_action_callback(
                     let _ = bot
                         .edit_message_reply_markup(chat_id, msg.id)
                         .reply_markup(quote_keyboard_for(
+                            state,
+                            chat_id,
+                            msg,
                             sticker_msg_id,
                             legacy,
                             is_group,
@@ -565,6 +601,9 @@ pub async fn handle_quote_action_callback(
                     let _ = bot
                         .edit_message_reply_markup(chat_id, msg.id)
                         .reply_markup(quote_keyboard_for(
+                            state,
+                            chat_id,
+                            msg,
                             sticker_msg_id,
                             legacy,
                             is_group,
@@ -594,6 +633,9 @@ pub async fn handle_quote_action_callback(
                     let _ = bot
                         .edit_message_reply_markup(chat_id, msg.id)
                         .reply_markup(quote_keyboard_for(
+                            state,
+                            chat_id,
+                            msg,
                             sticker_msg_id,
                             legacy,
                             is_group,
@@ -618,6 +660,9 @@ pub async fn handle_quote_action_callback(
                     let _ = bot
                         .edit_message_reply_markup(chat_id, msg.id)
                         .reply_markup(quote_keyboard_for(
+                            state,
+                            chat_id,
+                            msg,
                             sticker_msg_id,
                             legacy,
                             is_group,
@@ -646,6 +691,9 @@ pub async fn handle_quote_action_callback(
                     let _ = bot
                         .edit_message_reply_markup(chat_id, msg.id)
                         .reply_markup(quote_keyboard_for(
+                            state,
+                            chat_id,
+                            msg,
                             sticker_msg_id,
                             legacy,
                             is_group,

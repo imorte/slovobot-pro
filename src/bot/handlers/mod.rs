@@ -88,7 +88,7 @@ pub async fn handle_callback_query(
         // manage their own TTL via refresh_interactive_panel_cleanup.
         if !matches!(
             prefix,
-            "cfg" | "cfg_th" | "fm" | "h1" | "hrun" | "qpack" | "qset" | "sh"
+            "cfg" | "cfg_th" | "del" | "fm" | "h1" | "hrun" | "qpack" | "qset" | "sh"
         ) && let Some(msg) = q.regular_message()
             && crate::bot::telegram::is_group_chat(&msg.chat)
         {
@@ -101,6 +101,7 @@ pub async fn handle_callback_query(
                     Ok(())
                 }
                 "cfg_th" => dm_settings::handle_set_home_thread_callback(&bot, &state, &q).await,
+                "del" => crate::bot::telegram::handle_delete_callback(&bot, &state, &q).await,
                 "fm" => {
                     let _ = dm_settings::handle_dm_forget_me_callback(&bot, &state, &q).await?;
                     Ok(())

@@ -18,7 +18,7 @@ CARGO_PATH = ROOT / "Cargo.toml"
 CHANGELOG_PATH = ROOT / "CHANGELOG.md"
 MODULES_PATH = SITE_DIR / "modules.json"
 
-VERSION = "1.8.5"
+VERSION = "1.8.6"
 RELEASE_DATE = "2026-12-17"
 PRIVACY_UPDATED = "2026-12-17"
 FIRST_PUBLISHED = "2026-12-06"
@@ -332,6 +332,7 @@ COMMAND_DESCRIPTIONS = {
         "forget_me": "Erase all of your archived message texts in the current chat (or pick a chat in DM).",
         "cooldown": "Inspect or configure per-chat, per-command, and per-user rate limits.",
         "cleanup": "Inspect or configure the auto-delete timer for noisy bot replies.",
+        "del": "Delete a bot reply in the chat (reply to it or remove your latest bot reply).",
         "app": "Open the Telegram Mini App (Guess the Quote game and Chat Wrapped stats).",
         "quiz_off": "Opt your messages out of (or back into) the Guess the Quote game.",
         "changelog": "Show recent release notes inside Telegram.",
@@ -379,6 +380,7 @@ COMMAND_DESCRIPTIONS = {
         "forget_me": "Стереть все ваши сохраненные тексты в текущем чате (или выбрать чат в личке).",
         "cooldown": "Посмотреть или задать кулдауны на чат, команду или участника.",
         "cleanup": "Посмотреть или задать таймер автоудаления шумных сообщений бота.",
+        "del": "Удалить ответ бота в чате (в ответ на сообщение бота или последний ваш ответ).",
         "app": "Открыть Telegram Mini App: игра «Угадай цитату» и вкладка «Статистика / Wrapped».",
         "quiz_off": "Скрыть свои сообщения из игры «Угадай цитату» (повторный вызов вернет участие).",
         "changelog": "Показать заметки о последних релизах прямо в Telegram.",

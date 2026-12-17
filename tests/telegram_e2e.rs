@@ -140,6 +140,10 @@ impl TestContext {
             pending_pack_creations: Cache::new(100),
             pending_pack_imports: Cache::new(100),
             share_snapshots: Cache::new(100),
+            command_authors: Cache::new(100),
+            bot_message_owners: Cache::new(100),
+            bot_reply_groups: Cache::new(100),
+            last_user_bot_msg: Cache::new(100),
         };
         Some(Self { mock, bot, state })
     }

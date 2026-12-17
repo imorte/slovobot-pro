@@ -83,6 +83,17 @@ pub async fn handle_sticker_top_command(
 
     let filter = parse_qtop_filter(args);
     let (html, kb) = build_qtop_ui(state, chat_id.0, filter).await?;
+    let is_group = crate::bot::telegram::is_group_chat(&msg.chat);
+    let owner_uid = if is_group {
+        crate::bot::telegram::human_sender_user_id(msg)
+    } else {
+        None
+    };
+    let kb = if is_group {
+        crate::bot::telegram::append_delete_button(kb, owner_uid.unwrap_or(0), None)
+    } else {
+        kb
+    };
     let sent = send_html_kb_message(
         bot,
         &state.metrics,
@@ -93,6 +104,9 @@ pub async fn handle_sticker_top_command(
         kb,
     )
     .await?;
+    if is_group {
+        crate::bot::telegram::record_bot_message_owner(state, chat_id, sent.id, owner_uid);
+    }
     let _ = crate::bot::telegram::schedule_content_message_cleanup(
         bot,
         state,
@@ -147,6 +161,14 @@ pub async fn handle_qtop_callback(
     match action {
         "view" => {
             let (html, kb) = build_qtop_ui(state, scope_id, filter).await?;
+            let kb = if chat_id.0 < 0 {
+                let owner_uid = crate::bot::telegram::extract_delete_owner(msg)
+                    .or_else(|| state.bot_message_owners.get(&(chat_id.0, msg.id.0)))
+                    .unwrap_or(0);
+                crate::bot::telegram::append_delete_button(kb, owner_uid, None)
+            } else {
+                kb
+            };
             let _ = bot
                 .edit_message_text(chat_id, msg.id, html)
                 .parse_mode(ParseMode::Html)

@@ -164,6 +164,7 @@ Try it · Open `/help` for the module menu with quick-launch buttons, `/app` for
 | `/forget_me` | Bot & Privacy | Everyone | Erase all of your archived message texts in the current chat (or pick a chat in DM). |
 | `/cleanup` | Bot & Privacy | Everyone | Inspect or configure the auto-delete timer for noisy bot replies. |
 | `/app` | Bot & Privacy | Everyone | Open the Telegram Mini App (Guess the Quote game and Chat Wrapped stats). |
+| `/del` | Bot & Privacy | Everyone | Delete a bot reply in the chat (reply to it or remove your latest bot reply). |
 
 ## Self-hosting and technical stack
 

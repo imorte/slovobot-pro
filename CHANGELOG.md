@@ -2,6 +2,21 @@
 
 Изменения разложены по версиям. Формат опирается на [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), номера версий следуют [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.6] - 2026-12-17
+
+### Для пользователей
+
+- Под ответами бота в групповых чатах появилась кнопка «🗑 Удалить», которая сразу убирает ответ бота целиком (включая длинные ответы и пары стикер + панель цитаты) (#43).
+- Добавлена команда /del: в ответ на сообщение бота удаляет именно его, а без ответа удаляет последний ответ бота, вызванный вами в этом чате (#43).
+- Удалить ответ бота может только автор исходной команды или администратор чата; чужие сообщения и другие ответы бота не затрагиваются.
+
+### Технические изменения
+
+- В `AppState` (`src/bot/mod.rs`) добавлены кэши `command_authors`, `bot_message_owners`, `bot_reply_groups` и `last_user_bot_msg` без миграций БД.
+- В `src/bot/telegram.rs` реализованы `append_delete_button`, `delete_button_markup`, `parse_delete_callback`, `extract_delete_owner`, `human_sender_user_id` (исключает `sender_chat` и служебные аккаунты `777000`/`1087968824`/`136817688`), `delete_bot_message_group` и `handle_delete_callback` с проверкой прав, верификацией парных `extra_msg_id`, обработкой `MessageCantBeDeleted` и удалением связанной команды-триггера при `delete_trigger_commands`.
+- Подключено автоматическое добавление кнопки удаления в `send_content_html_chunks_inner` (`src/bot/telegram.rs`), `OutboundJob::HtmlWithMarkup` (`src/bot/outbound.rs`), `/qtop` (`src/bot/quote_handler/qtop.rs`) и `/q` (`src/bot/quote_handler/actions.rs`) с сохранением владельца при редактировании клавиатуры и исключением `/qsettings`, приветствий, эфемерных подсказок и лички.
+- Добавлена команда `BotCommand::Delete` (`/del`, `FeatureModule::Core`) в `src/bot/commands.rs`, `src/bot/handlers/commands.rs`, `src/bot/modules.rs`, `site/modules.json` и `scripts/build-site.py` (46 команд).
+
 ## [1.8.5] - 2026-12-17
 
 ### Для пользователей

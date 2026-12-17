@@ -11,8 +11,9 @@ use teloxide::prelude::*;
 #[cfg(any(test, feature = "reputation"))]
 use teloxide::types::Chat;
 use teloxide::types::{
-    ChatAction, ChatKind, ChatMemberKind, InputFile, LinkPreviewOptions, MessageEntity,
-    MessageEntityKind, MessageId, ParseMode, PollType, ReplyParameters, ThreadId,
+    ChatAction, ChatKind, ChatMemberKind, InlineKeyboardButton, InlineKeyboardButtonKind,
+    InlineKeyboardMarkup, InputFile, LinkPreviewOptions, MessageEntity, MessageEntityKind,
+    MessageId, ParseMode, PollType, ReplyParameters, ThreadId,
 };
 use tracing::{debug, warn};
 #[cfg(any(test, feature = "reputation"))]
@@ -120,6 +121,30 @@ async fn send_html_single(
     html: &str,
     allow_topic_fallback: bool,
 ) -> AppResult<Message> {
+    send_html_single_with_markup(
+        bot,
+        metrics,
+        chat_id,
+        thread_id,
+        reply_to,
+        html,
+        None,
+        allow_topic_fallback,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_html_single_with_markup(
+    bot: &AppBot,
+    metrics: &Metrics,
+    chat_id: ChatId,
+    thread_id: Option<ThreadId>,
+    reply_to: Option<teloxide::types::MessageId>,
+    html: &str,
+    reply_markup: Option<InlineKeyboardMarkup>,
+    allow_topic_fallback: bool,
+) -> AppResult<Message> {
     let no_preview = LinkPreviewOptions {
         is_disabled: true,
         url: None,
@@ -128,7 +153,7 @@ async fn send_html_single(
         show_above_text: false,
     };
 
-    let build = |tid: Option<ThreadId>| {
+    let build = |tid: Option<ThreadId>, kb: Option<InlineKeyboardMarkup>| {
         let mut req = bot
             .send_message(chat_id, html)
             .parse_mode(ParseMode::Html)
@@ -139,11 +164,14 @@ async fn send_html_single(
         if let Some(r) = reply_to {
             req = req.reply_parameters(ReplyParameters::new(r).allow_sending_without_reply());
         }
+        if let Some(m) = kb {
+            req = req.reply_markup(m);
+        }
         req
     };
 
     let started = std::time::Instant::now();
-    let result = match build(thread_id).await {
+    let result = match build(thread_id, reply_markup.clone()).await {
         Ok(m) => Ok(m),
         Err(err)
             if thread_id.is_some_and(|id| allow_topic_fallback || id.0.0 == 1)
@@ -151,7 +179,7 @@ async fn send_html_single(
         {
             metrics.record_telegram_error(&err);
             debug!(error = %err, "retrying send_message without message_thread_id");
-            Ok(build(None).await?)
+            Ok(build(None, reply_markup).await?)
         }
         Err(err) => Err(err.into()),
     };
@@ -762,18 +790,30 @@ async fn send_content_html_chunks_inner(
 ) -> AppResult<Message> {
     let mut group_root = trigger_message_id;
     let mut last_msg = None;
+    let mut sent_ids = Vec::with_capacity(chunks.len());
+    let owner_uid = lookup_command_owner(state, chat_id, trigger_message_id);
+    let attach_delete = chat_id.0 < 0 && trigger_message_id.is_some();
     for (idx, chunk) in chunks.iter().enumerate() {
-        let sent = send_html_single(
+        let is_last = idx + 1 == chunks.len();
+        let markup = if attach_delete && is_last {
+            Some(delete_button_markup(owner_uid.unwrap_or(0), None))
+        } else {
+            None
+        };
+        let sent = send_html_single_with_markup(
             bot,
             &state.metrics,
             chat_id,
             thread_id,
             if idx == 0 { reply_to } else { None },
             chunk,
+            markup,
             true,
         )
         .await?;
         if sent.chat.is_group() || sent.chat.is_supergroup() {
+            sent_ids.push(sent.id.0);
+            record_bot_message_owner(state, chat_id, sent.id, owner_uid);
             let root = group_root.get_or_insert(sent.id);
             if let Err(err) = schedule_content_message_cleanup(
                 bot,
@@ -793,6 +833,9 @@ async fn send_content_html_chunks_inner(
             }
         }
         last_msg = Some(sent);
+    }
+    if sent_ids.len() > 1 {
+        record_bot_reply_group(state, chat_id, &sent_ids);
     }
     Ok(last_msg.expect("HTML splitting always yields at least 1 chunk"))
 }
@@ -1268,6 +1311,384 @@ pub async fn handle_share_callback(
         .answer_callback_query(q.id.clone())
         .text("📢 Опубликовано в чат.")
         .await;
+    Ok(())
+}
+
+/// Returns `true` for Telegram synthetic/service sender accounts that are shared across
+/// multiple humans (Telegram service `777000`, `GroupAnonymousBot` `1087968824`, `Channel_Bot` `136817688`).
+pub(crate) const fn is_service_telegram_user(uid: i64) -> bool {
+    matches!(uid, 777_000 | 1_087_968_824 | 136_817_688)
+}
+
+/// Returns the human Telegram user ID for `msg`, excluding channel posts (`sender_chat`)
+/// and shared synthetic service accounts so different channel posters never share ownership.
+pub(crate) fn human_sender_user_id(msg: &Message) -> Option<i64> {
+    if msg.sender_chat.is_some() {
+        return None;
+    }
+    let uid = i64::try_from(msg.from.as_ref()?.id.0).ok()?;
+    if uid <= 0 || is_service_telegram_user(uid) {
+        return None;
+    }
+    Some(uid)
+}
+
+/// Looks up the user ID that invoked the command at `trigger_msg_id` in `chat_id`.
+pub(crate) fn lookup_command_owner(
+    state: &AppState,
+    chat_id: ChatId,
+    trigger_msg_id: Option<MessageId>,
+) -> Option<i64> {
+    trigger_msg_id.and_then(|mid| state.command_authors.get(&(chat_id.0, mid.0)))
+}
+
+/// Records `owner_uid` as the owner of `bot_msg_id` in `chat_id` for `/del` and `🗑 Удалить`.
+pub(crate) fn record_bot_message_owner(
+    state: &AppState,
+    chat_id: ChatId,
+    bot_msg_id: MessageId,
+    owner_uid: Option<i64>,
+) {
+    if let Some(uid) = owner_uid
+        && uid > 0
+        && !is_service_telegram_user(uid)
+    {
+        state
+            .bot_message_owners
+            .insert((chat_id.0, bot_msg_id.0), uid);
+        state
+            .last_user_bot_msg
+            .insert((chat_id.0, uid), bot_msg_id.0);
+    }
+}
+
+/// Links all message IDs belonging to a single multi-part bot reply (multi-chunk HTML or `/q` sticker + panel)
+/// so deleting any part via button or `/del` removes the entire group atomically.
+pub(crate) fn record_bot_reply_group(state: &AppState, chat_id: ChatId, msg_ids: &[i32]) {
+    if msg_ids.len() < 2 {
+        return;
+    }
+    let group = Arc::new(msg_ids.to_vec());
+    for &id in msg_ids {
+        state
+            .bot_reply_groups
+            .insert((chat_id.0, id), group.clone());
+    }
+}
+
+/// Extracts `owner_uid` from an existing `del:<owner_uid>[:<extra>]` button on `msg`,
+/// preserving ownership across bot restarts and cache TTL expirations during keyboard edits.
+pub(crate) fn extract_delete_owner(msg: &Message) -> Option<i64> {
+    let kb = msg.reply_markup()?;
+    for btn in kb.inline_keyboard.iter().flatten() {
+        if let InlineKeyboardButtonKind::CallbackData(data) = &btn.kind
+            && let Some((owner_uid, _)) = parse_delete_callback(data)
+            && owner_uid > 0
+        {
+            return Some(owner_uid);
+        }
+    }
+    None
+}
+
+fn delete_callback_data(owner_uid: i64, extra_msg_id: Option<i32>) -> String {
+    let owner = owner_uid.max(0);
+    match extra_msg_id.filter(|&id| id > 0) {
+        Some(extra) => format!("del:{owner}:{extra}"),
+        None => format!("del:{owner}"),
+    }
+}
+
+/// Builds a single-button inline keyboard with `🗑 Удалить` for a bot reply in a group chat.
+pub fn delete_button_markup(owner_uid: i64, extra_msg_id: Option<i32>) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback(
+        "🗑 Удалить",
+        delete_callback_data(owner_uid, extra_msg_id),
+    )]])
+}
+
+/// Appends a bottom `🗑 Удалить` row to `kb` unless it already has a `del:` button or is a `qset:` panel.
+pub fn append_delete_button(
+    mut kb: InlineKeyboardMarkup,
+    owner_uid: i64,
+    extra_msg_id: Option<i32>,
+) -> InlineKeyboardMarkup {
+    let skip = kb.inline_keyboard.iter().flatten().any(|btn| {
+        matches!(
+            &btn.kind,
+            InlineKeyboardButtonKind::CallbackData(d)
+                if d.starts_with("del:") || d.starts_with("qset:")
+        )
+    });
+    if !skip {
+        kb.inline_keyboard.push(vec![InlineKeyboardButton::callback(
+            "🗑 Удалить",
+            delete_callback_data(owner_uid, extra_msg_id),
+        )]);
+    }
+    kb
+}
+
+/// Parses `del:<owner_uid>` or `del:<owner_uid>:<extra_msg_id>`.
+pub(crate) fn parse_delete_callback(data: &str) -> Option<(i64, Option<i32>)> {
+    let rest = data.strip_prefix("del:")?;
+    let mut parts = rest.split(':');
+    let owner_uid = parts.next()?.parse::<i64>().ok()?;
+    if owner_uid < 0 {
+        return None;
+    }
+    let extra = match parts.next() {
+        None => None,
+        Some(s) => {
+            let id = s.parse::<i32>().ok()?;
+            if id <= 0 {
+                return None;
+            }
+            Some(id)
+        }
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((owner_uid, extra))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeleteBotMessageOutcome {
+    Deleted,
+    NotFound,
+    CantBeDeleted,
+}
+
+/// Deletes a single bot message immediately, cancels its pending auto-cleanup row/timer,
+/// and returns `(outcome, paired_trigger_id)` if a trigger command was linked to it.
+async fn delete_single_bot_message_now(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: ChatId,
+    message_id: MessageId,
+) -> AppResult<(DeleteBotMessageOutcome, Option<MessageId>)> {
+    let outcome = match bot.delete_message(chat_id, message_id).await {
+        Ok(_) => DeleteBotMessageOutcome::Deleted,
+        Err(teloxide::RequestError::Api(teloxide::ApiError::MessageToDeleteNotFound)) => {
+            DeleteBotMessageOutcome::NotFound
+        }
+        Err(teloxide::RequestError::Api(teloxide::ApiError::MessageCantBeDeleted)) => {
+            return Ok((DeleteBotMessageOutcome::CantBeDeleted, None));
+        }
+        Err(err) => {
+            state.metrics.record_telegram_error(&err);
+            return Err(err.into());
+        }
+    };
+    cancel_cleanup_timer(state, chat_id, message_id);
+    let mut trigger_id = state
+        .outbound
+        .paired_triggers
+        .remove(&(chat_id, message_id))
+        .map(|(_, tid)| tid);
+    state.bot_message_owners.remove(&(chat_id.0, message_id.0));
+    match sqlx::query_scalar::<_, Option<i32>>(
+        "DELETE FROM bot_event_notice_deletions
+         WHERE chat_id = $1 AND message_id = $2 AND NOT deleting
+         RETURNING trigger_message_id",
+    )
+    .bind(chat_id.0)
+    .bind(message_id.0)
+    .fetch_optional(state.db.pool())
+    .await
+    {
+        Ok(Some(Some(tid))) if trigger_id.is_none() => {
+            trigger_id = Some(MessageId(tid));
+        }
+        Ok(_) => {}
+        Err(err) => {
+            warn!(
+                chat_id = chat_id.0,
+                message_id = message_id.0,
+                error = %err,
+                "failed deleting auto-cleanup row for manually deleted bot message"
+            );
+        }
+    }
+    Ok((outcome, trigger_id))
+}
+
+/// Deletes a bot message together with all sibling parts of the same reply (multi-chunk HTML or
+/// `/q` sticker + controls panel) and, when `delete_trigger_commands` is enabled for the chat,
+/// removes the paired trigger command message as well.
+pub async fn delete_bot_message_group(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: ChatId,
+    target_id: MessageId,
+    verified_extra: Option<MessageId>,
+) -> AppResult<DeleteBotMessageOutcome> {
+    let mut ids: Vec<i32> = Vec::new();
+    if let Some(group) = state.bot_reply_groups.get(&(chat_id.0, target_id.0)) {
+        ids.extend(group.iter().copied());
+    }
+    if !ids.contains(&target_id.0) {
+        ids.push(target_id.0);
+    }
+    if let Some(extra) = verified_extra
+        && !ids.contains(&extra.0)
+    {
+        ids.push(extra.0);
+    }
+
+    let mut any_deleted = false;
+    let mut any_cant_delete = false;
+    let mut triggers_to_delete: Vec<MessageId> = Vec::new();
+    for id in &ids {
+        match delete_single_bot_message_now(bot, state, chat_id, MessageId(*id)).await {
+            Ok((DeleteBotMessageOutcome::Deleted, trigger)) => {
+                state.bot_reply_groups.remove(&(chat_id.0, *id));
+                any_deleted = true;
+                if let Some(tid) = trigger
+                    && !triggers_to_delete.contains(&tid)
+                {
+                    triggers_to_delete.push(tid);
+                }
+            }
+            Ok((DeleteBotMessageOutcome::NotFound, trigger)) => {
+                state.bot_reply_groups.remove(&(chat_id.0, *id));
+                if let Some(tid) = trigger
+                    && !triggers_to_delete.contains(&tid)
+                {
+                    triggers_to_delete.push(tid);
+                }
+            }
+            Ok((DeleteBotMessageOutcome::CantBeDeleted, _)) => {
+                any_cant_delete = true;
+            }
+            Err(err) if *id == target_id.0 => return Err(err),
+            Err(err) => {
+                warn!(
+                    chat_id = chat_id.0,
+                    message_id = *id,
+                    error_kind = err.kind_str(),
+                    "failed deleting sibling bot message"
+                );
+            }
+        }
+    }
+
+    if any_deleted
+        && !triggers_to_delete.is_empty()
+        && state
+            .chat_settings()
+            .delete_trigger_commands(chat_id.0)
+            .await
+            .unwrap_or(false)
+    {
+        for tid in triggers_to_delete {
+            let _ = bot.delete_message(chat_id, tid).await;
+            cancel_cleanup_timer(state, chat_id, tid);
+            let _ = sqlx::query(
+                "DELETE FROM bot_event_notice_deletions WHERE chat_id = $1 AND message_id = $2 AND NOT deleting",
+            )
+            .bind(chat_id.0)
+            .bind(tid.0)
+            .execute(state.db.pool())
+            .await;
+        }
+    }
+
+    if any_deleted {
+        Ok(DeleteBotMessageOutcome::Deleted)
+    } else if any_cant_delete {
+        Ok(DeleteBotMessageOutcome::CantBeDeleted)
+    } else {
+        Ok(DeleteBotMessageOutcome::NotFound)
+    }
+}
+
+/// Handles `del:<owner_uid>[:<extra_msg_id>]` inline button clicks.
+/// Allows deletion only by the original command author or a chat administrator.
+pub async fn handle_delete_callback(
+    bot: &AppBot,
+    state: &AppState,
+    q: &CallbackQuery,
+) -> AppResult<()> {
+    let data = q.data.as_deref().unwrap_or("");
+    let Some((owner_uid, extra_msg_id)) = parse_delete_callback(data) else {
+        let _ = bot.answer_callback_query(q.id.clone()).await;
+        return Ok(());
+    };
+    let Some(msg) = q.regular_message() else {
+        let _ = bot.answer_callback_query(q.id.clone()).await;
+        return Ok(());
+    };
+    let chat_id = msg.chat.id;
+    let clicker_id = i64::try_from(q.from.id.0).unwrap_or(0);
+    let is_owner =
+        owner_uid > 0 && !is_service_telegram_user(clicker_id) && clicker_id == owner_uid;
+    let allowed = is_owner || is_chat_admin(bot, &state.metrics, chat_id, q.from.id).await;
+    if !allowed {
+        let _ = bot
+            .answer_callback_query(q.id.clone())
+            .text("Удалить ответ может автор команды или администратор чата.")
+            .show_alert(true)
+            .await
+            .inspect_err(|err| state.metrics.record_telegram_error(err));
+        return Ok(());
+    }
+
+    // Verify `extra_msg_id` (e.g. `/q` sticker paired with controls panel) against either our
+    // in-memory reply group or the replied-to message authored by this bot (restart-safe).
+    let verified_extra = extra_msg_id.and_then(|extra_id| {
+        let in_group = state
+            .bot_reply_groups
+            .get(&(chat_id.0, msg.id.0))
+            .is_some_and(|g| g.contains(&extra_id));
+        let is_bot_parent = msg.reply_to_message().is_some_and(|parent| {
+            parent.id.0 == extra_id
+                && parent
+                    .from
+                    .as_ref()
+                    .and_then(|u| i64::try_from(u.id.0).ok())
+                    == Some(state.bot_user_id)
+        });
+        (in_group || is_bot_parent).then_some(MessageId(extra_id))
+    });
+
+    match delete_bot_message_group(bot, state, chat_id, msg.id, verified_extra).await {
+        Ok(DeleteBotMessageOutcome::Deleted | DeleteBotMessageOutcome::NotFound) => {
+            if owner_uid > 0
+                && state.last_user_bot_msg.get(&(chat_id.0, owner_uid)) == Some(msg.id.0)
+            {
+                state.last_user_bot_msg.remove(&(chat_id.0, owner_uid));
+            }
+            let _ = bot
+                .answer_callback_query(q.id.clone())
+                .text("Удалено")
+                .await
+                .inspect_err(|err| state.metrics.record_telegram_error(err));
+        }
+        Ok(DeleteBotMessageOutcome::CantBeDeleted) => {
+            let _ = bot
+                .answer_callback_query(q.id.clone())
+                .text("Telegram не позволяет удалить сообщения старше 48 часов или без прав администратора.")
+                .show_alert(true)
+                .await
+                .inspect_err(|err| state.metrics.record_telegram_error(err));
+        }
+        Err(err) => {
+            warn!(
+                chat_id = chat_id.0,
+                message_id = msg.id.0,
+                error_kind = err.kind_str(),
+                "failed deleting bot message via button"
+            );
+            let _ = bot
+                .answer_callback_query(q.id.clone())
+                .text("Не удалось удалить сообщение.")
+                .show_alert(true)
+                .await
+                .inspect_err(|err| state.metrics.record_telegram_error(err));
+        }
+    }
     Ok(())
 }
 
@@ -2678,5 +3099,36 @@ mod tests {
             MAX_TELEGRAM_HTML_UTF16,
         );
         assert!(chunks[0].starts_with("<b>Свой заголовок</b>\n<blockquote expandable>"));
+    }
+
+    #[test]
+    fn delete_callback_parsing_and_button_appending_work() {
+        assert_eq!(parse_delete_callback("del:42"), Some((42, None)));
+        assert_eq!(parse_delete_callback("del:0"), Some((0, None)));
+        assert_eq!(parse_delete_callback("del:42:999"), Some((42, Some(999))));
+        assert_eq!(parse_delete_callback("del:-1"), None);
+        assert_eq!(parse_delete_callback("del:42:0"), None);
+        assert_eq!(parse_delete_callback("del:42:1:2"), None);
+        assert_eq!(parse_delete_callback("other:42"), None);
+
+        let cb = delete_callback_data(i64::MAX, Some(i32::MAX));
+        assert!(
+            cb.len() <= 64,
+            "callback_data must fit Telegram 64-byte cap"
+        );
+
+        let kb =
+            InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback("OK", "st:1")]]);
+        let with_del = append_delete_button(kb, 777, None);
+        assert_eq!(with_del.inline_keyboard.len(), 2);
+        let deduped = append_delete_button(with_del.clone(), 777, None);
+        assert_eq!(deduped.inline_keyboard.len(), 2);
+
+        let qset_kb = InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback(
+            "Style",
+            "qset:1:style",
+        )]]);
+        let untouched = append_delete_button(qset_kb, 777, None);
+        assert_eq!(untouched.inline_keyboard.len(), 1);
     }
 }

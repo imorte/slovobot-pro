@@ -1711,6 +1711,10 @@ fn test_bot_state(db: &Database) -> (AppBot, AppState) {
         pending_pack_creations: Cache::new(10),
         pending_pack_imports: Cache::new(10),
         share_snapshots: Cache::new(10),
+        command_authors: Cache::new(10),
+        bot_message_owners: Cache::new(10),
+        bot_reply_groups: Cache::new(10),
+        last_user_bot_msg: Cache::new(10),
     };
     (bot, state)
 }

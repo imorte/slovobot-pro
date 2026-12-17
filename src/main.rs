@@ -478,6 +478,22 @@ async fn async_main(healthcheck: bool) -> Result<()> {
             .max_capacity(4_096)
             .time_to_live(slovobot_pro::bot::telegram::SHARE_SNAPSHOT_TTL)
             .build(),
+        command_authors: SyncCache::builder()
+            .max_capacity(10_000)
+            .time_to_live(Duration::from_secs(30 * 60))
+            .build(),
+        bot_message_owners: SyncCache::builder()
+            .max_capacity(10_000)
+            .time_to_live(Duration::from_secs(24 * 3600))
+            .build(),
+        bot_reply_groups: SyncCache::builder()
+            .max_capacity(10_000)
+            .time_to_live(Duration::from_secs(24 * 3600))
+            .build(),
+        last_user_bot_msg: SyncCache::builder()
+            .max_capacity(10_000)
+            .time_to_live(Duration::from_secs(2 * 3600))
+            .build(),
     };
     let bot_for_shutdown = bot.clone();
     let state_for_shutdown = state.clone();

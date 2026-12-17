@@ -136,6 +136,10 @@ pub struct AppState {
     #[cfg(feature = "quotes")]
     pub pending_pack_imports: SyncCache<String, quote_handler::PendingPackImport>,
     pub share_snapshots: SyncCache<String, telegram::ShareSnapshot>,
+    pub command_authors: SyncCache<(i64, i32), i64>,
+    pub bot_message_owners: SyncCache<(i64, i32), i64>,
+    pub bot_reply_groups: SyncCache<(i64, i32), Arc<Vec<i32>>>,
+    pub last_user_bot_msg: SyncCache<(i64, i64), i32>,
 }
 
 impl AppState {

@@ -122,6 +122,13 @@ pub(super) async fn dispatch_command(
         return Ok(());
     }
 
+    if is_group_chat(&msg.chat)
+        && cmd != BotCommand::Delete
+        && let Some(uid) = crate::bot::telegram::human_sender_user_id(msg)
+    {
+        state.command_authors.insert((msg.chat.id.0, msg.id.0), uid);
+    }
+
     let mut started = Some(Instant::now());
     state.metrics.record_command(&cmd);
     let span = info_span!(
@@ -1412,6 +1419,9 @@ async fn run_command(
         BotCommand::ForgetMe => {
             handle_forget_me_command(bot, state, msg).await?;
         }
+        BotCommand::Delete => {
+            handle_delete_command(bot, state, msg).await?;
+        }
         #[cfg(feature = "daily")]
         BotCommand::Pidor => {
             super::daily_games::handle_daily_roll_command(
@@ -2254,6 +2264,140 @@ async fn handle_forget_me_command(bot: &AppBot, state: &AppState, msg: &Message)
             escape_html(&label)
         ),
     );
+    Ok(())
+}
+
+async fn handle_delete_command(bot: &AppBot, state: &AppState, msg: &Message) -> AppResult<()> {
+    let chat_id = msg.chat.id;
+    let thread_id = msg.thread_id;
+    if !is_group_chat(&msg.chat) {
+        state.outbound.enqueue_html(
+            bot,
+            state,
+            chat_id,
+            thread_id,
+            Some(msg.id),
+            "В личном чате можно удалить любое сообщение напрямую в Telegram.",
+        );
+        return Ok(());
+    }
+
+    let caller_id = crate::bot::telegram::human_sender_user_id(msg);
+    let mut from_last_cache = false;
+
+    let target_id = if let Some(replied) = msg.reply_to_message() {
+        let is_our_bot = replied
+            .from
+            .as_ref()
+            .and_then(|u| i64::try_from(u.id.0).ok())
+            == Some(state.bot_user_id);
+        if !is_our_bot {
+            state.outbound.enqueue_ephemeral_html(
+                bot,
+                state,
+                chat_id,
+                thread_id,
+                Some(msg.id),
+                "Команда /del удаляет только сообщения бота.",
+            );
+            return Ok(());
+        }
+        let known_owner = state
+            .bot_message_owners
+            .get(&(chat_id.0, replied.id.0))
+            .or_else(|| crate::bot::telegram::extract_delete_owner(replied));
+        let is_owner = caller_id.is_some() && known_owner == caller_id;
+        let allowed = is_owner || is_message_from_chat_admin(bot, &state.metrics, msg).await;
+        if !allowed {
+            state.outbound.enqueue_ephemeral_html(
+                bot,
+                state,
+                chat_id,
+                thread_id,
+                Some(msg.id),
+                "Удалить ответ бота может автор команды или администратор чата.",
+            );
+            return Ok(());
+        }
+        replied.id
+    } else if let Some(uid) = caller_id
+        && let Some(last_id) = state.last_user_bot_msg.get(&(chat_id.0, uid))
+    {
+        from_last_cache = true;
+        teloxide::types::MessageId(last_id)
+    } else {
+        state.outbound.enqueue_ephemeral_html(
+            bot,
+            state,
+            chat_id,
+            thread_id,
+            Some(msg.id),
+            "Ответьте /del на сообщение бота, которое нужно удалить.",
+        );
+        return Ok(());
+    };
+
+    match crate::bot::telegram::delete_bot_message_group(bot, state, chat_id, target_id, None).await
+    {
+        Ok(crate::bot::telegram::DeleteBotMessageOutcome::Deleted) => {
+            if let Some(uid) = caller_id
+                && state.last_user_bot_msg.get(&(chat_id.0, uid)) == Some(target_id.0)
+            {
+                state.last_user_bot_msg.remove(&(chat_id.0, uid));
+            }
+            if state
+                .chat_settings()
+                .delete_trigger_commands(chat_id.0)
+                .await
+                .unwrap_or(false)
+            {
+                let _ = bot.delete_message(chat_id, msg.id).await;
+            }
+        }
+        Ok(crate::bot::telegram::DeleteBotMessageOutcome::NotFound) => {
+            if let Some(uid) = caller_id
+                && state.last_user_bot_msg.get(&(chat_id.0, uid)) == Some(target_id.0)
+            {
+                state.last_user_bot_msg.remove(&(chat_id.0, uid));
+            }
+            if from_last_cache {
+                state.outbound.enqueue_ephemeral_html(
+                    bot,
+                    state,
+                    chat_id,
+                    thread_id,
+                    Some(msg.id),
+                    "Последний ответ бота уже удален. Ответьте /del на конкретное сообщение бота.",
+                );
+            }
+        }
+        Ok(crate::bot::telegram::DeleteBotMessageOutcome::CantBeDeleted) => {
+            state.outbound.enqueue_ephemeral_html(
+                bot,
+                state,
+                chat_id,
+                thread_id,
+                Some(msg.id),
+                "Telegram не позволяет удалить сообщения старше 48 часов или без прав администратора.",
+            );
+        }
+        Err(err) => {
+            tracing::warn!(
+                chat_id = chat_id.0,
+                message_id = target_id.0,
+                error_kind = err.kind_str(),
+                "failed deleting bot message via /del"
+            );
+            state.outbound.enqueue_ephemeral_html(
+                bot,
+                state,
+                chat_id,
+                thread_id,
+                Some(msg.id),
+                "Не удалось удалить сообщение. Проверьте права бота на удаление сообщений.",
+            );
+        }
+    }
     Ok(())
 }
 

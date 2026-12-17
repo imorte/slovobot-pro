@@ -17,11 +17,12 @@ use tokio_util::task::TaskTracker;
 use tracing::{Instrument, debug, error, info_span, warn};
 
 use crate::bot::telegram::{
-    CollapseThresholds, EventNotice, MAX_TELEGRAM_HTML_UTF16,
+    CollapseThresholds, EventNotice, MAX_TELEGRAM_HTML_UTF16, append_delete_button,
     format_telegram_html_chunks_with_thresholds, interactive_panel_cleanup_ttl,
-    is_thread_not_found, schedule_content_message_cleanup, schedule_linked_message_cleanup,
-    send_content_html_chunks, send_ephemeral_html_chunks, send_event_notice, send_html,
-    send_html_with_collapse_title, split_telegram_html,
+    is_thread_not_found, lookup_command_owner, record_bot_message_owner, record_bot_reply_group,
+    schedule_content_message_cleanup, schedule_linked_message_cleanup, send_content_html_chunks,
+    send_ephemeral_html_chunks, send_event_notice, send_html, send_html_with_collapse_title,
+    split_telegram_html,
 };
 use crate::bot::{AppBot, AppState};
 use crate::db::media_pool;
@@ -953,8 +954,16 @@ impl OutboundSender {
                     .pop()
                     .expect("HTML splitting always yields at least one chunk");
                 let orig_reply_to = reply_to;
+                let owner_uid = lookup_command_owner(state, chat_id, orig_reply_to);
+                let markup =
+                    if chat_id.0 < 0 && orig_reply_to.is_some() && !ephemeral && !record_welcome {
+                        append_delete_button(markup, owner_uid.unwrap_or(0), None)
+                    } else {
+                        markup
+                    };
                 let mut group_root = orig_reply_to;
                 let mut reply_to = reply_to;
+                let mut sent_ids = Vec::with_capacity(chunks.len() + 1);
                 for chunk in chunks {
                     let sent_chunk = match send_html(
                         bot,
@@ -976,6 +985,10 @@ impl OutboundSender {
                         }
                     };
                     if sent_chunk.chat.is_group() || sent_chunk.chat.is_supergroup() {
+                        sent_ids.push(sent_chunk.id.0);
+                        if !ephemeral {
+                            record_bot_message_owner(state, chat_id, sent_chunk.id, owner_uid);
+                        }
                         let root = *group_root.get_or_insert(sent_chunk.id);
                         if ephemeral || help_hub {
                             let seconds = state
@@ -1058,6 +1071,13 @@ impl OutboundSender {
                 if let Ok(ref sent) = res
                     && (sent.chat.is_group() || sent.chat.is_supergroup())
                 {
+                    sent_ids.push(sent.id.0);
+                    if !ephemeral {
+                        record_bot_message_owner(state, chat_id, sent.id, owner_uid);
+                    }
+                    if sent_ids.len() > 1 {
+                        record_bot_reply_group(state, chat_id, &sent_ids);
+                    }
                     let root = *group_root.get_or_insert(sent.id);
                     if ephemeral || help_hub {
                         let seconds = state
