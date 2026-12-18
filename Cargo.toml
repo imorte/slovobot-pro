@@ -31,7 +31,7 @@ renderer = [
 
 [dependencies]
 teloxide = { version = "0.17.0", default-features = false, features = ["macros", "rustls", "throttle"] }
-tg-raw = { path = "crates/tg-raw" }
+tg-raw = { version = "0.1.0", path = "crates/tg-raw" }
 
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "fs", "net", "io-util"] }
 tokio-util = { version = "0.7", features = ["rt"] }
