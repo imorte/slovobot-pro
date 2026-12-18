@@ -149,26 +149,26 @@ async fn async_main(healthcheck: bool) -> Result<()> {
         info!("rebuilt group word statistics from archived messages");
     }
 
-    // Build HTTP/2-capable reqwest client for Telegram (with optional HTTP/HTTPS/SOCKS5 proxy)
-    let mut tg_client_builder = teloxide::net::default_reqwest_settings()
-        .tcp_nodelay(true)
-        .connect_timeout(Duration::from_secs(5))
-        .pool_idle_timeout(Duration::from_secs(60))
-        .pool_max_idle_per_host(8);
+    // Build HTTP/2-capable reqwest client for Telegram (with optional HTTP/HTTPS/SOCKS5 proxy).
+    // Shared between the throttled Bot and raw Bot API calls via `AppState::tg_raw`.
     if let Some(proxy_url) = cfg.telegram.proxy_url.as_deref() {
         info!(proxy = %redact_proxy_url(proxy_url), "configuring proxy for Telegram Bot API");
-        tg_client_builder = tg_client_builder
-            .proxy(reqwest::Proxy::all(proxy_url).context("invalid TELEGRAM_PROXY URL")?);
     }
-    let tg_client = tg_client_builder
-        .build()
-        .context("failed to build Telegram HTTP client")?;
+    let tg_client =
+        slovobot_pro::bot::telegram::build_telegram_http_client(cfg.telegram.proxy_url.as_deref())?;
+    let telegram_http = tg_client.clone();
     let mut raw_bot = Bot::with_client(cfg.telegram.token.clone(), tg_client);
     if let Some(api_url) = cfg.telegram.api_url.as_deref() {
         let parsed = url::Url::parse(api_url).context("invalid TELEGRAM_API_URL")?;
         info!(api_url = %redact_proxy_url(api_url), "configuring custom Telegram Bot API URL");
         raw_bot = raw_bot.set_api_url(parsed);
     }
+    let tg_raw = tg_raw::TgRaw::new(
+        telegram_http,
+        raw_bot.api_url().as_str(),
+        cfg.telegram.token.clone(),
+        slovobot_pro::bot::metrics_raw_observer(Arc::clone(&metrics)),
+    );
     // teloxide's default `messages_per_min_channel_or_supergroup` is 10, half of Telegram's
     // actual 20/min supergroup limit; 18 leaves safety margin without throttling active chats early.
     let bot: AppBot = raw_bot.throttle(ThrottleLimits {
@@ -422,6 +422,7 @@ async fn async_main(healthcheck: bool) -> Result<()> {
         http,
         #[cfg(feature = "fun")]
         llm_http,
+        tg_raw,
         #[cfg(feature = "renderer")]
         renderer: QuoteRenderer::new(cfg.quotes.max_render_workers),
         #[cfg(feature = "renderer")]

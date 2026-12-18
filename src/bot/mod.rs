@@ -56,6 +56,28 @@ pub use outbound::{
 /// Globally rate-limited Telegram Bot API handle (protects against HTTP 429 flood-wait).
 pub type AppBot = Throttle<Bot>;
 
+struct MetricsRawObserver(Arc<Metrics>);
+
+impl tg_raw::RawObserver for MetricsRawObserver {
+    fn on_error(&self, method: &str, err: &teloxide::RequestError) {
+        // Best-effort ephemeral cleanup/edit on fallback messages returns 400 ApiError;
+        // do not fire false Zabbix alerts for those, while still recording 429/Network.
+        if matches!(
+            method,
+            "editEphemeralMessageText" | "deleteEphemeralMessage"
+        ) && matches!(err, teloxide::RequestError::Api(_))
+        {
+            return;
+        }
+        self.0.record_telegram_error(err);
+    }
+}
+
+/// Bridges `tg_raw` error notifications into Prometheus/Zabbix `Metrics`.
+pub fn metrics_raw_observer(metrics: Arc<Metrics>) -> Arc<dyn tg_raw::RawObserver> {
+    Arc::new(MetricsRawObserver(metrics))
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct ChatMeta {
     pub chat_type: &'static str,
@@ -80,6 +102,8 @@ pub struct AppState {
     pub http: reqwest::Client,
     #[cfg(feature = "fun")]
     pub llm_http: reqwest::Client,
+    /// Shared raw Telegram Bot API 9.2-10.5 client (reuses `AppBot` HTTP/2 + proxy pool).
+    pub tg_raw: tg_raw::TgRaw,
     #[cfg(feature = "renderer")]
     pub renderer: QuoteRenderer,
     #[cfg(feature = "renderer")]

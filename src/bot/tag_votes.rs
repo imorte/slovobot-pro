@@ -14,7 +14,6 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
 use sqlx::FromRow;
 use teloxide::payloads::{AnswerCallbackQuerySetters, EditMessageTextSetters, SendMessageSetters};
 use teloxide::prelude::*;
@@ -24,36 +23,18 @@ use teloxide::types::{
 };
 use tracing::warn;
 
-use crate::bot::telegram::{is_chat_admin, send_content_html};
+use crate::bot::telegram::{
+    is_chat_admin, send_content_html, send_user_only_html, style_slovobot_keyboard,
+};
 use crate::bot::{AppBot, AppState};
 use crate::error::{AppError, AppResult};
 use crate::features::text::escape_html;
+pub use tg_raw::RawChatMemberInfo;
 
 const TAG_MAX_CHARS: usize = 16;
 const TAG_VOTE_EXPIRY_BATCH: i64 = 50;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RawChatMemberInfo {
-    pub status: String,
-    pub tag: Option<String>,
-    pub can_manage_tags: bool,
-}
-
-#[derive(Debug, Deserialize)]
-struct TgApiResp<T> {
-    ok: bool,
-    result: Option<T>,
-    description: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct TgChatMemberRaw {
-    status: String,
-    #[serde(default)]
-    tag: Option<String>,
-    #[serde(default)]
-    can_manage_tags: Option<bool>,
-}
+/// Maximum retry window after `expires_at` for transient Telegram failures before marking `failed`.
+const TAG_VOTE_APPLY_RETRY_WINDOW_MINS: i64 = 30;
 
 #[derive(Debug, FromRow)]
 struct TagVoteSettings {
@@ -76,121 +57,66 @@ struct TagVoteRow {
     expires_at: DateTime<Utc>,
 }
 
-fn telegram_api_base(bot: &AppBot, state: &AppState) -> String {
-    let raw = state
-        .cfg
-        .telegram
-        .api_url
-        .as_deref()
-        .map(str::to_owned)
-        .unwrap_or_else(|| bot.inner().api_url().to_string());
-    raw.trim_end_matches('/').to_owned()
+#[derive(Debug)]
+enum TagCheckError {
+    Retryable(teloxide::RequestError),
+    Permanent(String),
 }
 
-fn build_telegram_client(state: &AppState) -> AppResult<reqwest::Client> {
-    let mut builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .connect_timeout(Duration::from_secs(5));
-    if let Some(proxy_url) = state.cfg.telegram.proxy_url.as_deref() {
-        let proxy = reqwest::Proxy::all(proxy_url)
-            .map_err(|err| AppError::Other(anyhow::anyhow!("invalid telegram proxy: {err}")))?;
-        builder = builder.proxy(proxy);
+impl TagCheckError {
+    fn user_message(&self) -> String {
+        match self {
+            Self::Retryable(_) => "Не удалось связаться с Telegram. Попробуйте позже.".to_owned(),
+            Self::Permanent(reason) => reason.clone(),
+        }
     }
-    builder.build().map_err(|err| {
-        AppError::Other(anyhow::anyhow!(
-            "failed to build telegram http client: {err}"
-        ))
-    })
+}
+
+fn tag_check_error(err: tg_raw::RawTelegramError, fallback: &str) -> TagCheckError {
+    if err.is_retryable() {
+        TagCheckError::Retryable(err.request_error)
+    } else {
+        TagCheckError::Permanent(fallback.to_owned())
+    }
 }
 
 /// Fetch raw `ChatMember` fields (`status`, `tag`, `can_manage_tags`) directly from Bot API.
 pub async fn get_chat_member_raw(
-    bot: &AppBot,
+    _bot: &AppBot,
     state: &AppState,
     chat_id: i64,
     user_id: u64,
 ) -> AppResult<RawChatMemberInfo> {
-    let client = build_telegram_client(state)?;
-    let url = format!(
-        "{}/bot{}/getChatMember",
-        telegram_api_base(bot, state),
-        state.cfg.telegram.token
-    );
-    let resp = client
-        .post(&url)
-        .json(&serde_json::json!({
-            "chat_id": chat_id,
-            "user_id": user_id,
-        }))
-        .send()
+    state
+        .tg_raw
+        .get_chat_member(chat_id, user_id, Duration::from_secs(5))
         .await
-        .map_err(|err| {
-            let safe = err.without_url();
-            AppError::Other(anyhow::anyhow!("getChatMember transport error: {safe}"))
-        })?;
+        .map_err(|err| AppError::Telegram(err.request_error))
+}
 
-    let body: TgApiResp<TgChatMemberRaw> = resp.json().await.map_err(|err| {
-        let safe = err.without_url();
-        AppError::Other(anyhow::anyhow!("getChatMember decode error: {safe}"))
-    })?;
-    if !body.ok {
-        return Err(AppError::Other(anyhow::anyhow!(
-            "{}",
-            body.description
-                .unwrap_or_else(|| "Telegram отклонил getChatMember".to_owned())
-        )));
-    }
-    let m = body
-        .result
-        .ok_or_else(|| AppError::Other(anyhow::anyhow!("getChatMember returned empty result")))?;
-    let clean_tag = m.tag.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
-    Ok(RawChatMemberInfo {
-        can_manage_tags: m.status == "creator" || m.can_manage_tags.unwrap_or(false),
-        status: m.status,
-        tag: clean_tag,
-    })
+async fn set_chat_member_tag_raw(
+    state: &AppState,
+    chat_id: i64,
+    user_id: u64,
+    tag: &str,
+) -> Result<(), tg_raw::RawTelegramError> {
+    state
+        .tg_raw
+        .set_chat_member_tag(chat_id, user_id, tag, Duration::from_secs(10))
+        .await
 }
 
 /// Set or clear (`tag == ""`) a regular member's tag via Telegram Bot API `setChatMemberTag`.
 pub async fn set_chat_member_tag(
-    bot: &AppBot,
+    _bot: &AppBot,
     state: &AppState,
     chat_id: i64,
     user_id: u64,
     tag: &str,
 ) -> AppResult<()> {
-    let client = build_telegram_client(state)?;
-    let url = format!(
-        "{}/bot{}/setChatMemberTag",
-        telegram_api_base(bot, state),
-        state.cfg.telegram.token
-    );
-    let resp = client
-        .post(&url)
-        .json(&serde_json::json!({
-            "chat_id": chat_id,
-            "user_id": user_id,
-            "tag": tag,
-        }))
-        .send()
+    set_chat_member_tag_raw(state, chat_id, user_id, tag)
         .await
-        .map_err(|err| {
-            let safe = err.without_url();
-            AppError::Other(anyhow::anyhow!("setChatMemberTag transport error: {safe}"))
-        })?;
-
-    let body: TgApiResp<serde_json::Value> = resp.json().await.map_err(|err| {
-        let safe = err.without_url();
-        AppError::Other(anyhow::anyhow!("setChatMemberTag decode error: {safe}"))
-    })?;
-    if !body.ok {
-        return Err(AppError::Other(anyhow::anyhow!(
-            "{}",
-            body.description
-                .unwrap_or_else(|| "Telegram отклонил setChatMemberTag".to_owned())
-        )));
-    }
-    Ok(())
+        .map_err(|err| AppError::Telegram(err.request_error))
 }
 
 /// Automatically restore the previous toxic holder's saved Telegram member tag (if applied by bot)
@@ -399,43 +325,57 @@ async fn load_tag_settings(state: &AppState, chat_id: i64) -> AppResult<TagVoteS
 }
 
 async fn check_bot_and_target(
-    bot: &AppBot,
     state: &AppState,
     chat_id: i64,
     target_id: u64,
-) -> Result<RawChatMemberInfo, String> {
+) -> Result<RawChatMemberInfo, TagCheckError> {
     let bot_uid = u64::try_from(state.bot_user_id).unwrap_or(0);
     if bot_uid == 0 {
-        return Err("Не удалось определить ID бота для проверки прав.".to_owned());
-    }
-    let bot_member = get_chat_member_raw(bot, state, chat_id, bot_uid)
-        .await
-        .map_err(|err| {
-            warn!(chat_id, error = %err, "getChatMember failed for bot");
-            "Не удалось проверить права бота в Telegram. Попробуйте позже.".to_owned()
-        })?;
-    if !bot_member.can_manage_tags {
-        return Err(
-            "У бота нет права администратора «Управление тегами» (can_manage_tags). Выдайте его в настройках группы."
-                .to_owned(),
-        );
+        return Err(TagCheckError::Permanent(
+            "Не удалось определить ID бота для проверки прав.".to_owned(),
+        ));
     }
 
-    let target_member = get_chat_member_raw(bot, state, chat_id, target_id)
+    let bot_member = state
+        .tg_raw
+        .get_chat_member(chat_id, bot_uid, Duration::from_secs(5))
         .await
         .map_err(|err| {
-            warn!(chat_id, target_id, error = %err, "getChatMember failed for target");
-            "Не удалось проверить статус участника в Telegram. Попробуйте позже.".to_owned()
+            warn!(chat_id, error = %err.request_error, "getChatMember failed for bot");
+            tag_check_error(
+                err,
+                "Не удалось проверить права бота в Telegram. Попробуйте позже.",
+            )
+        })?;
+    if !bot_member.can_manage_tags {
+        return Err(TagCheckError::Permanent(
+            "У бота нет права администратора «Управление тегами» (can_manage_tags). Выдайте его в настройках группы."
+                .to_owned(),
+        ));
+    }
+
+    let target_member = state
+        .tg_raw
+        .get_chat_member(chat_id, target_id, Duration::from_secs(5))
+        .await
+        .map_err(|err| {
+            warn!(chat_id, target_id, error = %err.request_error, "getChatMember failed for target");
+            tag_check_error(
+                err,
+                "Не удалось проверить статус участника в Telegram. Попробуйте позже.",
+            )
         })?;
     match target_member.status.as_str() {
         "creator" | "administrator" => {
-            return Err(
+            return Err(TagCheckError::Permanent(
                 "Теги через голосование ставятся только обычным участникам (админские подписи не трогаем)."
                     .to_owned(),
-            );
+            ));
         }
         "left" | "kicked" => {
-            return Err("Этот пользователь не состоит в группе.".to_owned());
+            return Err(TagCheckError::Permanent(
+                "Этот пользователь не состоит в группе.".to_owned(),
+            ));
         }
         _ => {}
     }
@@ -529,10 +469,11 @@ async fn open_tag_vote(
         duration_mins,
     );
 
+    let initial_kb = poll_keyboard(vote_id, 0, 0);
     let mut req = bot
         .send_message(msg.chat.id, html)
         .parse_mode(ParseMode::Html)
-        .reply_markup(poll_keyboard(vote_id, 0, 0))
+        .reply_markup(initial_kb.clone())
         .reply_parameters(ReplyParameters::new(msg.id).allow_sending_without_reply());
     if let Some(tid) = msg.thread_id {
         req = req.message_thread_id(tid);
@@ -543,6 +484,13 @@ async fn open_tag_vote(
         .bind(sent.id.0)
         .bind(vote_id)
         .execute(state.db.pool())
+        .await;
+
+    // Best-effort Bot API 10.x button styling without bypassing `Throttle` for message creation.
+    let styled_kb = style_slovobot_keyboard(&initial_kb);
+    let _ = state
+        .tg_raw
+        .edit_message_reply_markup(msg.chat.id.0, sent.id.0, styled_kb, Duration::from_secs(5))
         .await;
 
     Ok(())
@@ -589,82 +537,88 @@ pub async fn handle_tag_command(
         .reply_to_message()
         .filter(|r| r.forum_topic_created().is_none() && msg.thread_id.map(|t| t.0) != Some(r.id))
     else {
-        send_content_html(
+        let _ = send_user_only_html(
             bot,
             state,
             msg.chat.id,
             msg.thread_id,
-            Some(msg.id),
+            proposer.id.0,
             "Ответьте командой <code>/tag Текст тега</code> на сообщение участника (до 16 символов, без эмодзи).",
+            None,
         )
-        .await?;
+        .await;
         return Ok(());
     };
     let Some(target) = reply.from.as_ref() else {
-        send_content_html(
+        let _ = send_user_only_html(
             bot,
             state,
             msg.chat.id,
             msg.thread_id,
-            Some(msg.id),
+            proposer.id.0,
             "Не удалось определить автора сообщения.",
+            None,
         )
-        .await?;
+        .await;
         return Ok(());
     };
     if target.is_bot {
-        send_content_html(
+        let _ = send_user_only_html(
             bot,
             state,
             msg.chat.id,
             msg.thread_id,
-            Some(msg.id),
+            proposer.id.0,
             "Ботам теги через голосование не назначаются.",
+            None,
         )
-        .await?;
+        .await;
         return Ok(());
     }
     if target.id == proposer.id {
-        send_content_html(
+        let _ = send_user_only_html(
             bot,
             state,
             msg.chat.id,
             msg.thread_id,
-            Some(msg.id),
+            proposer.id.0,
             "Предложить тег самому себе нельзя, попросите кого-нибудь из чата.",
+            None,
         )
-        .await?;
+        .await;
         return Ok(());
     }
 
     let proposed_tag = match validate_tag_text(args) {
         Ok(t) => t,
         Err(reason) => {
-            send_content_html(
+            let _ = send_user_only_html(
                 bot,
                 state,
                 msg.chat.id,
                 msg.thread_id,
-                Some(msg.id),
+                proposer.id.0,
                 &escape_html(reason),
+                None,
             )
-            .await?;
+            .await;
             return Ok(());
         }
     };
 
-    let target_member = match check_bot_and_target(bot, state, msg.chat.id.0, target.id.0).await {
+    let target_member = match check_bot_and_target(state, msg.chat.id.0, target.id.0).await {
         Ok(m) => m,
-        Err(reason) => {
-            send_content_html(
+        Err(err) => {
+            let _ = send_user_only_html(
                 bot,
                 state,
                 msg.chat.id,
                 msg.thread_id,
-                Some(msg.id),
-                &escape_html(&reason),
+                proposer.id.0,
+                &escape_html(&err.user_message()),
+                None,
             )
-            .await?;
+            .await;
             return Ok(());
         }
     };
@@ -746,18 +700,19 @@ pub async fn handle_untag_command(bot: &AppBot, state: &AppState, msg: &Message)
         return Ok(());
     }
 
-    let target_member = match check_bot_and_target(bot, state, msg.chat.id.0, target.id.0).await {
+    let target_member = match check_bot_and_target(state, msg.chat.id.0, target.id.0).await {
         Ok(m) => m,
-        Err(reason) => {
-            send_content_html(
+        Err(err) => {
+            let _ = send_user_only_html(
                 bot,
                 state,
                 msg.chat.id,
                 msg.thread_id,
-                Some(msg.id),
-                &escape_html(&reason),
+                caller.id.0,
+                &escape_html(&err.user_message()),
+                None,
             )
-            .await?;
+            .await;
             return Ok(());
         }
     };
@@ -978,9 +933,15 @@ pub async fn handle_tag_vote_callback(
             .await?;
             tx.commit().await?;
 
-            let _ = bot
-                .edit_message_reply_markup(msg.chat.id, msg.id)
-                .reply_markup(poll_keyboard(vote.id, yes, no))
+            let styled_kb = style_slovobot_keyboard(&poll_keyboard(vote.id, yes, no));
+            let _ = state
+                .tg_raw
+                .edit_message_reply_markup(
+                    msg.chat.id.0,
+                    msg.id.0,
+                    styled_kb,
+                    Duration::from_secs(5),
+                )
                 .await;
             let toast = if val == 1 {
                 "Голос «За» учтен."
@@ -1136,15 +1097,26 @@ pub async fn run_tag_votes_expiry_tick(
             format!("🏷 <b>Итоги голосования за тег для {target_html}</b>\n{tally}\n{reason}")
         } else {
             let target_uid = u64::try_from(vote.target_user_id).unwrap_or(0);
-            match check_bot_and_target(bot, state, vote.chat_id, target_uid).await {
-                Err(reason) => {
+            let retry_window_open = now.signed_duration_since(vote.expires_at)
+                < chrono::Duration::minutes(TAG_VOTE_APPLY_RETRY_WINDOW_MINS);
+            match check_bot_and_target(state, vote.chat_id, target_uid).await {
+                Err(TagCheckError::Retryable(request_error)) if retry_window_open => {
+                    warn!(
+                        chat_id = vote.chat_id,
+                        vote_id = vote.id,
+                        error = %request_error,
+                        "tag vote apply deferred: transient Telegram error; stopping tick"
+                    );
+                    break;
+                }
+                Err(err) => {
                     let _ = sqlx::query("UPDATE tag_votes SET status = 'failed' WHERE id = $1")
                         .bind(vote.id)
                         .execute(state.db.pool())
                         .await;
                     format!(
                         "🏷 <b>Голосование прошло, но тег не установлен</b>\n{tally}\nПричина: {}",
-                        escape_html(&reason)
+                        escape_html(&err.user_message())
                     )
                 }
                 Ok(live_member) if live_member.tag != vote.previous_tag => {
@@ -1158,8 +1130,7 @@ pub async fn run_tag_votes_expiry_tick(
                     )
                 }
                 Ok(_) => {
-                    match set_chat_member_tag(
-                        bot,
+                    match set_chat_member_tag_raw(
                         state,
                         vote.chat_id,
                         target_uid,
@@ -1185,8 +1156,24 @@ pub async fn run_tag_votes_expiry_tick(
                                 )
                             }
                         }
+                        Err(err) if err.is_retryable() && retry_window_open => {
+                            warn!(
+                                chat_id = vote.chat_id,
+                                vote_id = vote.id,
+                                status = ?err.http_status,
+                                error = %err.request_error,
+                                "setChatMemberTag deferred: transient Telegram error; stopping tick"
+                            );
+                            break;
+                        }
                         Err(err) => {
-                            warn!(chat_id = vote.chat_id, vote_id = vote.id, error = %err, "setChatMemberTag failed at vote expiry");
+                            warn!(
+                                chat_id = vote.chat_id,
+                                vote_id = vote.id,
+                                status = ?err.http_status,
+                                error = %err.request_error,
+                                "setChatMemberTag failed at vote expiry"
+                            );
                             let _ =
                                 sqlx::query("UPDATE tag_votes SET status = 'failed' WHERE id = $1")
                                     .bind(vote.id)

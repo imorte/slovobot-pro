@@ -26,6 +26,8 @@ use crate::features::text::escape_html;
 use crate::observability::Metrics;
 use crate::render::{PollOptionCard, QuoteEntity, QuoteEntityKind, QuoteSpecialCard};
 
+pub use tg_raw::{build_telegram_http_client, telegram_http_client_builder};
+
 /// Safe per-chunk ceiling (Telegram enforces 4096 UTF-16 code units for text messages).
 pub(super) const MAX_TELEGRAM_HTML_UTF16: usize = 3950;
 /// Default thresholds for collapsing long jokes into `<blockquote expandable>`.
@@ -1515,18 +1517,6 @@ pub struct ShareSnapshot {
     pub html: String,
 }
 
-#[derive(Debug, serde::Deserialize)]
-struct TgEphemeralResponse {
-    result: Option<TgEphemeralMessage>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct TgEphemeralMessage {
-    message_id: i32,
-    #[serde(default)]
-    is_ephemeral: bool,
-}
-
 fn new_share_id() -> String {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::Hasher;
@@ -1594,6 +1584,19 @@ pub async fn handle_share_callback(
             .text("Снимок устарел: живет 15 минут. Вызовите команду еще раз.")
             .show_alert(true)
             .await;
+        if msg.chat.id.0 < 0 {
+            let _ = state
+                .tg_raw
+                .delete_ephemeral_message(
+                    msg.chat.id.0,
+                    q.from.id.0,
+                    msg.id.0,
+                    EPHEMERAL_REQUEST_TIMEOUT,
+                )
+                .await;
+        } else {
+            let _ = bot.delete_message(msg.chat.id, msg.id).await;
+        }
         return Ok(());
     };
     if snapshot.chat_id != msg.chat.id.0 || snapshot.user_id != q.from.id.0 {
@@ -1620,6 +1623,23 @@ pub async fn handle_share_callback(
         .answer_callback_query(q.id.clone())
         .text("📢 Опубликовано в чат.")
         .await;
+    if msg.chat.id.0 < 0 {
+        let _ = state
+            .tg_raw
+            .edit_ephemeral_message_text(
+                msg.chat.id.0,
+                q.from.id.0,
+                msg.id.0,
+                "✅ Опубликовано в чат.",
+                None,
+                EPHEMERAL_REQUEST_TIMEOUT,
+            )
+            .await;
+    } else {
+        let _ = bot
+            .edit_message_text(msg.chat.id, msg.id, "✅ Опубликовано в чат.")
+            .await;
+    }
     Ok(())
 }
 
@@ -2039,9 +2059,38 @@ async fn send_plain_html_with_optional_markup(
     }
 }
 
-/// Sends a Bot API 10.2 ephemeral HTML message visible only to `receiver_user_id` in groups.
-/// In private chats sends a regular message; if the Telegram API or client rejects ephemeral
-/// parameters, transparently falls back to a standard group message with 7-minute auto-cleanup.
+/// Applies Bot API 10.x inline button styles (`primary` / `success` / `danger`) by
+/// `callback_data` prefix for Slovobot interactive panels.
+pub fn style_slovobot_keyboard(kb: &InlineKeyboardMarkup) -> serde_json::Value {
+    tg_raw::style_keyboard(kb, |btn| {
+        let data = match &btn.kind {
+            InlineKeyboardButtonKind::CallbackData(d) => d.as_str(),
+            _ => return None,
+        };
+        if data.starts_with("del:") {
+            Some(tg_raw::ButtonStyle::Danger)
+        } else if data.starts_with("tagv:") {
+            if data.ends_with(":yes") {
+                Some(tg_raw::ButtonStyle::Success)
+            } else if data.ends_with(":no") || data.ends_with(":cancel") {
+                Some(tg_raw::ButtonStyle::Danger)
+            } else {
+                None
+            }
+        } else if data.starts_with("sh:") {
+            Some(tg_raw::ButtonStyle::Primary)
+        } else {
+            None
+        }
+    })
+}
+
+/// Sends a Bot API 10.2 ephemeral HTML message visible only to `receiver_user_id` in
+/// groups. In private chats sends a regular message. Rate limiting (429/`RetryAfter`)
+/// silently drops the message; only a `400` API rejection specifically indicating
+/// unsupported ephemeral messages falls back to a standard group message with 7-minute
+/// auto-cleanup. Timeouts, network errors, redirects and 5xx never fall back so private
+/// text cannot leak into the public chat.
 #[allow(clippy::too_many_arguments)]
 pub async fn send_user_only_html(
     bot: &AppBot,
@@ -2065,78 +2114,65 @@ pub async fn send_user_only_html(
         return Ok(Some(sent.id));
     }
 
-    let api_base = state
-        .cfg
-        .telegram
-        .api_url
-        .as_deref()
-        .unwrap_or("https://api.telegram.org");
-    let url = format!(
-        "{}/bot{}/sendMessage",
-        api_base.trim_end_matches('/'),
-        state.cfg.telegram.token
-    );
-    let mut payload = serde_json::json!({
-        "chat_id": chat_id.0,
-        "text": html,
-        "parse_mode": "HTML",
-        "link_preview_options": { "is_disabled": true },
-        "ephemeral_message_parameters": {
-            "receiver_user_id": receiver_user_id,
-        },
-    });
-    if let Some(tid) = thread_id {
-        payload["message_thread_id"] = serde_json::json!(tid.0.0);
-    }
-    if let Some(kb) = &markup {
-        payload["reply_markup"] = serde_json::json!(kb);
-    }
+    let styled_markup = markup.as_ref().map(style_slovobot_keyboard);
+    let ephemeral = tg_raw::EphemeralMessageParameters {
+        receiver_user_id: Some(receiver_user_id),
+        ..Default::default()
+    };
 
-    #[cfg(any(feature = "renderer", feature = "fun"))]
-    let client = &state.http;
-    #[cfg(not(any(feature = "renderer", feature = "fun")))]
-    let fallback_client = reqwest::Client::new();
-    #[cfg(not(any(feature = "renderer", feature = "fun")))]
-    let client = &fallback_client;
-
-    let attempt = client
-        .post(&url)
-        .timeout(EPHEMERAL_REQUEST_TIMEOUT)
-        .json(&payload)
-        .send()
-        .await;
-
-    match attempt {
-        Ok(resp) if resp.status().is_success() => {
-            if let Ok(body) = resp.json::<TgEphemeralResponse>().await
-                && let Some(msg) = body.result
-            {
-                let id = MessageId(msg.message_id);
-                if !msg.is_ephemeral {
-                    let _ =
-                        schedule_content_message_cleanup(bot, state, chat_id, id, None, Some(id))
-                            .await;
-                }
-                return Ok(Some(id));
+    match state
+        .tg_raw
+        .send_message_html(
+            chat_id.0,
+            thread_id.map(|t| t.0.0),
+            html,
+            styled_markup,
+            None,
+            Some(ephemeral),
+            EPHEMERAL_REQUEST_TIMEOUT,
+        )
+        .await
+    {
+        Ok(msg) => {
+            let id = MessageId(msg.message_id);
+            if !msg.is_ephemeral {
+                let _ =
+                    schedule_content_message_cleanup(bot, state, chat_id, id, None, Some(id)).await;
             }
-            return Ok(None);
+            Ok(Some(id))
         }
-        Ok(resp) if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+        Err(err) if matches!(err.request_error, teloxide::RequestError::RetryAfter(_)) => {
             warn!(
                 chat_id = chat_id.0,
                 "rate-limited sending ephemeral message"
             );
-            return Ok(None);
+            Ok(None)
         }
-        _ => {}
-    }
-
-    let sent =
-        send_plain_html_with_optional_markup(bot, &state.metrics, chat_id, thread_id, html, markup)
+        Err(err) if err.is_unsupported_ephemeral() => {
+            let sent = send_plain_html_with_optional_markup(
+                bot,
+                &state.metrics,
+                chat_id,
+                thread_id,
+                html,
+                markup,
+            )
             .await?;
-    let _ =
-        schedule_content_message_cleanup(bot, state, chat_id, sent.id, None, Some(sent.id)).await;
-    Ok(Some(sent.id))
+            let _ =
+                schedule_content_message_cleanup(bot, state, chat_id, sent.id, None, Some(sent.id))
+                    .await;
+            Ok(Some(sent.id))
+        }
+        Err(err) => {
+            warn!(
+                chat_id = chat_id.0,
+                status = ?err.http_status,
+                error = %err.request_error,
+                "ephemeral sendMessage failed without public fallback"
+            );
+            Ok(None)
+        }
+    }
 }
 
 /// Best-effort chat action feedback (e.g., `Typing`, `ChooseSticker`) for slow/backgrounded commands.
@@ -3439,5 +3475,29 @@ mod tests {
         )]]);
         let untouched = append_delete_button(qset_kb, 777, None);
         assert_eq!(untouched.inline_keyboard.len(), 1);
+    }
+
+    #[test]
+    fn style_slovobot_keyboard_assigns_expected_button_styles() {
+        let kb = InlineKeyboardMarkup::new(vec![
+            vec![
+                InlineKeyboardButton::callback("За", "tagv:5:yes"),
+                InlineKeyboardButton::callback("Против", "tagv:5:no"),
+                InlineKeyboardButton::callback("Отказаться", "tagv:5:veto"),
+                InlineKeyboardButton::callback("Отменить", "tagv:5:cancel"),
+            ],
+            vec![
+                InlineKeyboardButton::callback("Показать", "sh:deadbeef"),
+                InlineKeyboardButton::callback("Удалить", "del:123"),
+            ],
+        ]);
+        let styled = style_slovobot_keyboard(&kb);
+        let rows = styled["inline_keyboard"].as_array().unwrap();
+        assert_eq!(rows[0][0]["style"].as_str(), Some("success"));
+        assert_eq!(rows[0][1]["style"].as_str(), Some("danger"));
+        assert!(rows[0][2].get("style").is_none());
+        assert_eq!(rows[0][3]["style"].as_str(), Some("danger"));
+        assert_eq!(rows[1][0]["style"].as_str(), Some("primary"));
+        assert_eq!(rows[1][1]["style"].as_str(), Some("danger"));
     }
 }

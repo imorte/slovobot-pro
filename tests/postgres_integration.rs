@@ -1750,6 +1750,12 @@ fn test_bot_state(db: &Database) -> (AppBot, AppState) {
         cfg,
         db: db.clone(),
         llm_http: http.clone(),
+        tg_raw: tg_raw::TgRaw::new(
+            http.clone(),
+            bot.inner().api_url().as_str(),
+            "test-token",
+            slovobot_pro::bot::metrics_raw_observer(Arc::clone(&metrics)),
+        ),
         http,
         renderer: QuoteRenderer::new(1),
         metrics,

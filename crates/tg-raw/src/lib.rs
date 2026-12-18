@@ -1,0 +1,716 @@
+//! Thin raw client for Telegram Bot API 9.2-10.5 features that `teloxide 0.17.0`
+//! does not cover yet (ephemeral messages, styled inline buttons, member tags).
+//!
+//! Reusable across Rust bots (`slovobot-pro`, `dndbot`): zero dependencies on DB,
+//! `AppState`, or user-facing strings.
+
+#![forbid(unsafe_code)]
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context as _;
+use reqwest::redirect::Policy;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use teloxide::types::{ChatId, InlineKeyboardButton, InlineKeyboardMarkup, Seconds};
+use teloxide::{ApiError, RequestError};
+
+/// Builds the shared `reqwest::ClientBuilder` for Telegram Bot API calls:
+/// redirects disabled (bot tokens in URLs are never forwarded), TCP nodelay,
+/// bounded connection pool, HTTP/2 keep-alive pings, and an optional proxy.
+pub fn telegram_http_client_builder(
+    proxy_url: Option<&str>,
+) -> anyhow::Result<reqwest::ClientBuilder> {
+    let mut builder = teloxide::net::default_reqwest_settings()
+        .redirect(Policy::none())
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_secs(5))
+        .pool_idle_timeout(Duration::from_secs(60))
+        .pool_max_idle_per_host(8)
+        .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+        .http2_keep_alive_while_idle(true);
+
+    if let Some(proxy_url) = proxy_url {
+        builder = builder.proxy(reqwest::Proxy::all(proxy_url).context("invalid proxy URL")?);
+    }
+
+    Ok(builder)
+}
+
+/// Ready-to-use HTTP client for Telegram Bot API calls.
+pub fn build_telegram_http_client(proxy_url: Option<&str>) -> anyhow::Result<reqwest::Client> {
+    telegram_http_client_builder(proxy_url)?
+        .build()
+        .context("failed to build Telegram HTTP client")
+}
+
+/// Bot API token wrapper that never leaks through `Debug` or `Display`.
+#[derive(Clone)]
+pub struct RedactedToken(Arc<str>);
+
+impl fmt::Debug for RedactedToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl fmt::Display for RedactedToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl RedactedToken {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Hook for metrics/logging observers that want to record every failed raw Bot API call.
+pub trait RawObserver: Send + Sync {
+    fn on_error(&self, method: &str, err: &RequestError);
+}
+
+/// Default no-op observer (for tests or bots without custom metrics).
+#[derive(Debug, Default)]
+pub struct NoopObserver;
+
+impl RawObserver for NoopObserver {
+    fn on_error(&self, _method: &str, _err: &RequestError) {}
+}
+
+/// Failure of a raw Bot API call: HTTP status (when a response was received) plus
+/// the matching [`teloxide::RequestError`] with all URLs stripped.
+#[derive(Debug)]
+pub struct RawTelegramError {
+    pub http_status: Option<u16>,
+    pub request_error: RequestError,
+}
+
+impl fmt::Display for RawTelegramError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "telegram raw call failed (status={:?}): {}",
+            self.http_status, self.request_error
+        )
+    }
+}
+
+impl std::error::Error for RawTelegramError {}
+
+impl RawTelegramError {
+    /// True for transient failures (429, network/IO, 5xx) that are safe to retry later;
+    /// permanent 4xx and JSON decode failures return `false`.
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            &self.request_error,
+            RequestError::RetryAfter(_) | RequestError::Network(_) | RequestError::Io(_)
+        ) || self.http_status.is_some_and(|status| status >= 500)
+    }
+
+    /// True when Telegram rejected a 400 request specifically because ephemeral messages
+    /// are not supported (excluding entity-parsing errors).
+    pub fn is_unsupported_ephemeral(&self) -> bool {
+        if self.http_status != Some(400) {
+            return false;
+        }
+        let RequestError::Api(ApiError::Unknown(desc)) = &self.request_error else {
+            return false;
+        };
+        let lower = desc.to_ascii_lowercase();
+        !lower.contains("parse entities")
+            && (lower.contains("ephemeral") || lower.contains("not supported"))
+    }
+}
+
+/// Bot API 10.x inline keyboard button style (`primary` | `success` | `danger`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ButtonStyle {
+    Primary,
+    Success,
+    Danger,
+}
+
+/// Serializes a `teloxide` [`InlineKeyboardMarkup`] to JSON and attaches `"style"`
+/// to every button for which `rule` returns `Some(ButtonStyle)`.
+pub fn style_keyboard(
+    kb: &InlineKeyboardMarkup,
+    rule: impl Fn(&InlineKeyboardButton) -> Option<ButtonStyle>,
+) -> Value {
+    let rows: Vec<Vec<Value>> = kb
+        .inline_keyboard
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|button| {
+                    let mut val = serde_json::to_value(button)
+                        .expect("InlineKeyboardButton always serializes");
+                    if let Some(style) = rule(button)
+                        && let Some(obj) = val.as_object_mut()
+                    {
+                        obj.insert(
+                            "style".to_owned(),
+                            serde_json::to_value(style).expect("ButtonStyle always serializes"),
+                        );
+                    }
+                    val
+                })
+                .collect()
+        })
+        .collect();
+    json!({ "inline_keyboard": rows })
+}
+
+/// Bot API 10.5 `EphemeralMessageParameters` for `sendMessage`.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct EphemeralMessageParameters {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receiver_user_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callback_query_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replace_callback_query_message: Option<bool>,
+}
+
+/// Minimal `Message` projection returned by raw `sendMessage`.
+#[derive(Debug, Deserialize)]
+pub struct SentRawMessage {
+    pub message_id: i32,
+    #[serde(default)]
+    pub is_ephemeral: bool,
+}
+
+/// Normalized `getChatMember` answer including Bot API 9.5+ `tag` and `can_manage_tags`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawChatMemberInfo {
+    pub status: String,
+    pub tag: Option<String>,
+    pub can_manage_tags: bool,
+}
+
+#[derive(Deserialize)]
+struct RawChatMemberWire {
+    status: String,
+    #[serde(default)]
+    tag: Option<String>,
+    #[serde(default)]
+    can_manage_tags: Option<bool>,
+}
+
+impl From<RawChatMemberWire> for RawChatMemberInfo {
+    fn from(member: RawChatMemberWire) -> Self {
+        let clean_tag = member
+            .tag
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty());
+        Self {
+            can_manage_tags: member.status == "creator" || member.can_manage_tags.unwrap_or(false),
+            status: member.status,
+            tag: clean_tag,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawTelegramEnvelope<R> {
+    ok: bool,
+    result: Option<R>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    parameters: Option<RawTelegramErrorParameters>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawTelegramErrorParameters {
+    #[serde(default)]
+    retry_after: Option<u32>,
+    #[serde(default)]
+    migrate_to_chat_id: Option<i64>,
+}
+
+fn body_snippet(bytes: &[u8]) -> Box<str> {
+    let end = bytes.len().min(256);
+    String::from_utf8_lossy(&bytes[..end])
+        .into_owned()
+        .into_boxed_str()
+}
+
+/// Thin raw Bot API client sharing the bot's HTTP/2 + proxy pool.
+#[derive(Clone)]
+pub struct TgRaw {
+    http: reqwest::Client,
+    api_base: Arc<str>,
+    token: RedactedToken,
+    obs: Arc<dyn RawObserver>,
+}
+
+impl fmt::Debug for TgRaw {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TgRaw")
+            .field("api_base", &self.api_base)
+            .field("token", &self.token)
+            .finish()
+    }
+}
+
+impl TgRaw {
+    pub fn new(
+        http: reqwest::Client,
+        api_base: impl Into<String>,
+        token: impl Into<String>,
+        obs: Arc<dyn RawObserver>,
+    ) -> Self {
+        let base = api_base.into();
+        let trimmed = base.trim_end_matches('/');
+        Self {
+            http,
+            api_base: Arc::from(trimmed),
+            token: RedactedToken(Arc::from(token.into())),
+            obs,
+        }
+    }
+
+    fn record_error(
+        &self,
+        method: &str,
+        http_status: Option<u16>,
+        request_error: RequestError,
+    ) -> RawTelegramError {
+        self.obs.on_error(method, &request_error);
+        RawTelegramError {
+            http_status,
+            request_error,
+        }
+    }
+
+    /// Calls `<api_base>/bot<token>/<method>` with JSON body and per-request timeout.
+    ///
+    /// - Transport errors -> `RequestError::Network` (URL stripped via `without_url()`).
+    /// - Non-JSON responses -> `RequestError::InvalidJson` (<=256-byte snippet, no URL).
+    /// - HTTP 429 / `parameters.retry_after` -> `RequestError::RetryAfter` (defaults to 5s).
+    /// - `parameters.migrate_to_chat_id` -> `RequestError::MigrateToChatId`.
+    /// - Other failures -> `RequestError::Api(ApiError::Unknown(description))`.
+    pub async fn call<P, R>(
+        &self,
+        method: &str,
+        payload: &P,
+        timeout: Duration,
+    ) -> Result<R, RawTelegramError>
+    where
+        P: Serialize,
+        R: DeserializeOwned,
+    {
+        let url = format!("{}/bot{}/{method}", self.api_base, self.token.as_str());
+        let resp = match self
+            .http
+            .post(&url)
+            .timeout(timeout)
+            .json(payload)
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                return Err(self.record_error(
+                    method,
+                    None,
+                    RequestError::Network(Arc::new(err.without_url())),
+                ));
+            }
+        };
+
+        let status = resp.status();
+        let http_status = status.as_u16();
+        let raw_bytes = match resp.bytes().await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return Err(self.record_error(
+                    method,
+                    Some(http_status),
+                    RequestError::Network(Arc::new(err.without_url())),
+                ));
+            }
+        };
+
+        let body = match serde_json::from_slice::<RawTelegramEnvelope<R>>(&raw_bytes) {
+            Ok(body) => body,
+            Err(source) => {
+                return Err(self.record_error(
+                    method,
+                    Some(http_status),
+                    RequestError::InvalidJson {
+                        source: Arc::new(source),
+                        raw: body_snippet(&raw_bytes),
+                    },
+                ));
+            }
+        };
+
+        if body.ok && status.is_success() {
+            if let Some(result) = body.result {
+                return Ok(result);
+            }
+            let desc = body
+                .description
+                .unwrap_or_else(|| "Telegram returned ok=true without a result".to_owned());
+            return Err(self.record_error(
+                method,
+                Some(http_status),
+                RequestError::Api(ApiError::Unknown(desc)),
+            ));
+        }
+
+        let retry_after = body.parameters.as_ref().and_then(|p| p.retry_after);
+        let request_error = if retry_after.is_some() || http_status == 429 {
+            RequestError::RetryAfter(Seconds::from_seconds(retry_after.unwrap_or(5)))
+        } else if let Some(chat_id) = body.parameters.as_ref().and_then(|p| p.migrate_to_chat_id) {
+            RequestError::MigrateToChatId(ChatId(chat_id))
+        } else {
+            let desc = body.description.unwrap_or_else(|| {
+                format!("Telegram API rejected the request (HTTP {http_status})")
+            });
+            RequestError::Api(ApiError::Unknown(desc))
+        };
+
+        Err(self.record_error(method, Some(http_status), request_error))
+    }
+
+    /// Raw `sendMessage` with HTML parse mode, disabled link preview, optional forum topic,
+    /// reply parameters, styled `reply_markup`, and Bot API 10.2+ `ephemeral_message_parameters`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_message_html(
+        &self,
+        chat_id: i64,
+        thread_id: Option<i32>,
+        html: &str,
+        reply_markup: Option<Value>,
+        reply_to_message_id: Option<i32>,
+        ephemeral: Option<EphemeralMessageParameters>,
+        timeout: Duration,
+    ) -> Result<SentRawMessage, RawTelegramError> {
+        let mut payload = json!({
+            "chat_id": chat_id,
+            "text": html,
+            "parse_mode": "HTML",
+            "link_preview_options": { "is_disabled": true },
+        });
+        if let Some(tid) = thread_id {
+            payload["message_thread_id"] = json!(tid);
+        }
+        if let Some(kb) = reply_markup {
+            payload["reply_markup"] = kb;
+        }
+        if let Some(reply_id) = reply_to_message_id {
+            payload["reply_parameters"] = json!({
+                "message_id": reply_id,
+                "allow_sending_without_reply": true,
+            });
+        }
+        if let Some(eph) = ephemeral {
+            payload["ephemeral_message_parameters"] = json!(eph);
+        }
+        self.call("sendMessage", &payload, timeout).await
+    }
+
+    /// Raw `editMessageReplyMarkup` (preserves Bot API 10.x button `style` fields).
+    pub async fn edit_message_reply_markup(
+        &self,
+        chat_id: i64,
+        message_id: i32,
+        reply_markup: Value,
+        timeout: Duration,
+    ) -> Result<Value, RawTelegramError> {
+        let payload = json!({
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "reply_markup": reply_markup,
+        });
+        self.call("editMessageReplyMarkup", &payload, timeout).await
+    }
+
+    /// Bot API 10.5 `editEphemeralMessageText`.
+    pub async fn edit_ephemeral_message_text(
+        &self,
+        chat_id: i64,
+        receiver_user_id: u64,
+        ephemeral_message_id: i32,
+        html: &str,
+        reply_markup: Option<Value>,
+        timeout: Duration,
+    ) -> Result<bool, RawTelegramError> {
+        let mut payload = json!({
+            "chat_id": chat_id,
+            "receiver_user_id": receiver_user_id,
+            "ephemeral_message_id": ephemeral_message_id,
+            "text": html,
+            "parse_mode": "HTML",
+            "link_preview_options": { "is_disabled": true },
+        });
+        if let Some(kb) = reply_markup {
+            payload["reply_markup"] = kb;
+        }
+        self.call("editEphemeralMessageText", &payload, timeout)
+            .await
+    }
+
+    /// Bot API 10.5 `deleteEphemeralMessage`.
+    pub async fn delete_ephemeral_message(
+        &self,
+        chat_id: i64,
+        receiver_user_id: u64,
+        ephemeral_message_id: i32,
+        timeout: Duration,
+    ) -> Result<bool, RawTelegramError> {
+        let payload = json!({
+            "chat_id": chat_id,
+            "receiver_user_id": receiver_user_id,
+            "ephemeral_message_id": ephemeral_message_id,
+        });
+        self.call("deleteEphemeralMessage", &payload, timeout).await
+    }
+
+    /// Raw `getChatMember` including `tag` and `can_manage_tags` (Bot API 9.5+).
+    pub async fn get_chat_member(
+        &self,
+        chat_id: i64,
+        user_id: u64,
+        timeout: Duration,
+    ) -> Result<RawChatMemberInfo, RawTelegramError> {
+        let payload = json!({
+            "chat_id": chat_id,
+            "user_id": user_id,
+        });
+        let wire: RawChatMemberWire = self.call("getChatMember", &payload, timeout).await?;
+        Ok(wire.into())
+    }
+
+    /// Bot API 9.5+ `setChatMemberTag` (empty string clears the tag).
+    pub async fn set_chat_member_tag(
+        &self,
+        chat_id: i64,
+        user_id: u64,
+        tag: &str,
+        timeout: Duration,
+    ) -> Result<(), RawTelegramError> {
+        let payload = json!({
+            "chat_id": chat_id,
+            "user_id": user_id,
+            "tag": tag,
+        });
+        let _: Value = self.call("setChatMemberTag", &payload, timeout).await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    const TOKEN: &str = "123456789:AAH-test-token-SECRET";
+
+    #[derive(Default)]
+    struct RecordingObserver {
+        hits: AtomicUsize,
+        last_method: Mutex<Option<String>>,
+    }
+
+    impl RawObserver for RecordingObserver {
+        fn on_error(&self, method: &str, _err: &RequestError) {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+            *self.last_method.lock().unwrap() = Some(method.to_owned());
+        }
+    }
+
+    fn http_response(status_line: &str, extra_headers: &str, body: &str) -> String {
+        format!(
+            "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n{body}",
+            body.len()
+        )
+    }
+
+    async fn spawn_mock_server(response: String) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut req_buf = Vec::with_capacity(1024);
+                let mut tmp = [0u8; 1024];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    match stream.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&tmp[..n]);
+                            if header_end.is_none()
+                                && let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                header_end = Some(pos + 4);
+                                let headers = String::from_utf8_lossy(&req_buf[..pos]);
+                                for line in headers.lines() {
+                                    if let Some((k, v)) = line.split_once(':')
+                                        && k.trim().eq_ignore_ascii_case("content-length")
+                                    {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            if let Some(end) = header_end
+                                && req_buf.len() >= end + content_len
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    fn test_http_client() -> reqwest::Client {
+        telegram_http_client_builder(None)
+            .unwrap()
+            .no_proxy()
+            .build()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn retry_after_429_is_retryable_observed_and_redacted() {
+        let body = r#"{"ok":false,"error_code":429,"description":"Too Many Requests: retry after 12","parameters":{"retry_after":12}}"#;
+        let (base_url, _hits) =
+            spawn_mock_server(http_response("HTTP/1.1 429 Too Many Requests", "", body)).await;
+        let observer = Arc::new(RecordingObserver::default());
+        let tg = TgRaw::new(test_http_client(), base_url, TOKEN, observer.clone());
+
+        let err = tg
+            .call::<_, Value>(
+                "sendMessage",
+                &json!({ "chat_id": -1001, "text": "hi" }),
+                Duration::from_secs(2),
+            )
+            .await
+            .expect_err("expected 429 error");
+
+        assert_eq!(err.http_status, Some(429));
+        assert!(matches!(
+            err.request_error,
+            RequestError::RetryAfter(secs) if secs.seconds() == 12
+        ));
+        assert!(err.is_retryable());
+        assert_eq!(observer.hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            observer.last_method.lock().unwrap().as_deref(),
+            Some("sendMessage")
+        );
+        let shown = format!("{err} {err:?}");
+        assert!(!shown.contains(TOKEN), "token leaked: {shown}");
+    }
+
+    #[tokio::test]
+    async fn redirect_is_not_followed_and_maps_to_non_retryable_invalid_json() {
+        let resp = http_response(
+            "HTTP/1.1 302 Found",
+            "Location: /leaked\r\n",
+            "Redirecting to /leaked",
+        );
+        let (base_url, hits) = spawn_mock_server(resp).await;
+        let tg = TgRaw::new(test_http_client(), base_url, TOKEN, Arc::new(NoopObserver));
+
+        let err = tg
+            .call::<_, Value>(
+                "sendMessage",
+                &json!({ "chat_id": -1001, "text": "hi" }),
+                Duration::from_secs(2),
+            )
+            .await
+            .expect_err("302 must fail without following redirect");
+
+        assert_eq!(err.http_status, Some(302));
+        assert!(matches!(
+            err.request_error,
+            RequestError::InvalidJson { .. }
+        ));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(!err.is_retryable());
+        let shown = format!("{err} {err:?}");
+        assert!(!shown.contains(TOKEN), "token leaked: {shown}");
+    }
+
+    #[tokio::test]
+    async fn connection_refused_maps_to_network_error_and_redacts_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+        let tg = TgRaw::new(
+            test_http_client(),
+            format!("http://{closed_addr}"),
+            TOKEN,
+            Arc::new(NoopObserver),
+        );
+
+        let err = tg
+            .call::<_, Value>("getMe", &json!({}), Duration::from_secs(2))
+            .await
+            .expect_err("closed port must fail");
+
+        assert_eq!(err.http_status, None);
+        assert!(matches!(err.request_error, RequestError::Network(_)));
+        assert!(err.is_retryable());
+        let shown = format!("{err} {err:?}");
+        assert!(!shown.contains(TOKEN), "token leaked: {shown}");
+    }
+
+    #[test]
+    fn style_keyboard_styles_only_matched_buttons() {
+        let markup = InlineKeyboardMarkup::new(vec![
+            vec![
+                InlineKeyboardButton::callback("За", "tagv:1:yes"),
+                InlineKeyboardButton::callback("Против", "tagv:1:no"),
+            ],
+            vec![
+                InlineKeyboardButton::callback("Показать", "sh:abcd1234"),
+                InlineKeyboardButton::callback("Обычная", "noop:1"),
+            ],
+        ]);
+
+        let value = style_keyboard(&markup, |btn| {
+            let data = match &btn.kind {
+                teloxide::types::InlineKeyboardButtonKind::CallbackData(d) => d.as_str(),
+                _ => return None,
+            };
+            if data.ends_with(":yes") {
+                Some(ButtonStyle::Success)
+            } else if data.ends_with(":no") {
+                Some(ButtonStyle::Danger)
+            } else if data.starts_with("sh:") {
+                Some(ButtonStyle::Primary)
+            } else {
+                None
+            }
+        });
+
+        let rows = value["inline_keyboard"].as_array().expect("rows");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0][0]["style"].as_str(), Some("success"));
+        assert_eq!(rows[0][1]["style"].as_str(), Some("danger"));
+        assert_eq!(rows[1][0]["style"].as_str(), Some("primary"));
+        assert!(rows[1][1].get("style").is_none());
+    }
+}
