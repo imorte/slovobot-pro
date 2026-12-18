@@ -14,6 +14,12 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  TRIVY_DB_REPOSITORY: mirror.gcr.io/aquasec/trivy-db
+  TRIVY_JAVA_DB_REPOSITORY: mirror.gcr.io/aquasec/trivy-java-db
 
 jobs:
   lint:
@@ -81,12 +87,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install system fonts & native build toolchain
+      - name: Install system fonts & mold linker
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential clang cmake pkg-config \
-            fonts-dejavu-core fonts-liberation2 fonts-noto-core
+            mold fonts-dejavu-core fonts-liberation2 fonts-noto-core
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
@@ -96,12 +101,15 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy strict lints
+        env:
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
         run: cargo clippy --all-targets --all-features -- -D warnings
 
       - name: Run full test suite (unit + Postgres 19 + quote renderer)
         env:
           DATABASE_URL: postgres://slovobot@127.0.0.1:5432/slovobot_test
           TWEMOJI_OFFLINE: "1"
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
         run: cargo test --all-targets --locked -- --nocapture
 
       - name: Restore a PostgreSQL backup and verify data

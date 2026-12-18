@@ -17,8 +17,42 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_NET_RETRY: "10"
+  TRIVY_DB_REPOSITORY: mirror.gcr.io/aquasec/trivy-db
+  TRIVY_JAVA_DB_REPOSITORY: mirror.gcr.io/aquasec/trivy-java-db
 
 jobs:
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      docker: ${{ steps.detect.outputs.docker }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "docker=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          FILES="$(git diff --name-only "$BASE_SHA" HEAD)"
+          if printf '%s\n' "$FILES" | grep -qE '^(Dockerfile|\.dockerignore|Cargo\.(toml|lock)|src/|crates/|migrations/|assets/|build\.rs|\.github/workflows/(ci|docker-build)\.yml)'; then
+            echo "docker=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "docker=false" >> "$GITHUB_OUTPUT"
+          fi
+
   lint:
     name: Workflow, Shell, Dockerfile & IaC Lint
     runs-on: ubuntu-24.04
@@ -84,12 +118,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install system fonts & native build toolchain
+      - name: Install system fonts & mold linker
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential clang cmake pkg-config \
-            fonts-dejavu-core fonts-liberation2 fonts-noto-core
+            mold fonts-dejavu-core fonts-liberation2 fonts-noto-core
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
@@ -97,12 +130,15 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          shared-key: rust-ci-v1
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
       - name: Check Cargo feature matrix
+        env:
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
         run: |
           cargo check --no-default-features
           cargo check --no-default-features --features stats,reputation
@@ -112,19 +148,23 @@ jobs:
           cargo check --no-default-features --features challenges
 
       - name: Clippy strict lints
+        env:
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
         run: cargo clippy --all-targets --all-features -- -D warnings
 
       - name: Run full test suite (unit + Postgres 19 + quote renderer)
         env:
           DATABASE_URL: postgres://slovobot@127.0.0.1:5432/slovobot_test
           TWEMOJI_OFFLINE: "1"
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
         run: cargo test --all-targets --locked -- --nocapture
 
       - name: Restore a PostgreSQL backup and verify data
         run: bash tests/backup_restore.sh
 
   docker-build:
-    needs: [lint, rust-ci]
+    needs: [changes, lint, rust-ci]
+    if: needs.changes.outputs.docker == 'true'
     uses: ./.github/workflows/docker-build.yml
     with:
       use_cache: true

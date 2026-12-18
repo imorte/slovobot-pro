@@ -16,6 +16,10 @@ on:
 permissions:
   contents: read
 
+env:
+  TRIVY_DB_REPOSITORY: mirror.gcr.io/aquasec/trivy-db
+  TRIVY_JAVA_DB_REPOSITORY: mirror.gcr.io/aquasec/trivy-java-db
+
 jobs:
   docker:
     name: Docker Build & Trivy Gate (${{ matrix.arch }})
@@ -82,7 +86,10 @@ jobs:
 
       - name: Generate CycloneDX SBOM
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_SKIP_DB_UPDATE: "true"
         with:
+          skip-setup-trivy: true
           scan-type: image
           image-ref: slovobot-pro:ci-scan
           format: cyclonedx
@@ -122,14 +129,16 @@ jobs:
           provenance: mode=max
           sbom: true
           cache-from: ${{ inputs.use_cache && format('type=gha,scope=docker-{0}', matrix.arch) || '' }}
-          cache-to: ${{ inputs.use_cache && format('type=gha,mode=max,scope=docker-{0}', matrix.arch) || '' }}
+          cache-to: ${{ inputs.use_cache && github.ref == 'refs/heads/main' && format('type=gha,mode=max,scope=docker-{0}', matrix.arch) || '' }}
 
       - name: Re-scan exact pushed per-arch GHCR digest (close TOCTOU gap)
         if: success() && steps.push.outputs.digest != ''
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         env:
           TRIVY_PLATFORM: ${{ matrix.platform }}
+          TRIVY_SKIP_DB_UPDATE: "true"
         with:
+          skip-setup-trivy: true
           scan-type: image
           image-ref: ${{ steps.repo.outputs.image }}@${{ steps.push.outputs.digest }}
           format: table
