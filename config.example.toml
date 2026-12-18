@@ -56,10 +56,10 @@ synchronous_commit = true
 message_text_retention_days = 0
 
 [llm]
-# OpenAI-compatible API for /ia jokes (Z.AI GLM-5.3-Flash).
+# OpenAI-compatible API for /ia jokes (Z.AI GLM-5.3).
 base_url = "https://api.z.ai/api/paas/v4"
 api_key = ""
-model = "glm-5.3-flash"
+model = "glm-5.3"
 timeout_secs = 25
 user_cooldown_secs = 30
 # Per-chat daily request cap for /ia (0 = unlimited; env: LLM_DAILY_CHAT_LIMIT)

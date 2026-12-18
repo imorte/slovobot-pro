@@ -153,6 +153,8 @@
 
 Для `/ia` задавайте URL, модель и ключ одного провайдера вместе. В production Compose укажите `LLM_BASE_URL`, `LLM_MODEL` и `LLM_API_KEY` в `.env` или заполните секцию `[llm]` в `config/config.toml`. Пустые переменные `LLM_*` оставляют в силе значения из файла и встроенные значения по умолчанию.
 
+При переходе с GLM-5.3-Flash укажите `LLM_MODEL=glm-5.3` в `.env` или `model = "glm-5.3"` в секции `[llm]`. Если резервная модель для сводок задана явно, укажите `SUMMARY_FALLBACK_MODEL=glm-5.3` в `.env` или `fallback_model = "glm-5.3"` в секции `[summary]`.
+
 | Переменная окружения | Секция `config.toml` | По умолчанию | Назначение и ограничения |
 | :--- | :--- | :--- | :--- |
 | `TELOXIDE_TOKEN` (или `SLOVOBOT_TELEGRAM_TOKEN`) | `telegram.token` | пусто (обязательно) | Токен бота от `@BotFather` |
@@ -183,7 +185,7 @@
 | нет | `storage.gif_approval_score` | `1` | Минимальный суммарный рейтинг GIF для `/gif`, целое число от 1. При запуске бот применяет порог и к ранее сохраненным GIF. Для стикеров порог всегда равен 1 |
 | `LLM_BASE_URL` | `llm.base_url` | `https://api.openai.com/v1` | Базовый URL OpenAI-совместимого API. В шаблоне указан Z.AI (`https://api.z.ai/api/paas/v4`). HTTP-редиректы отключены |
 | `LLM_API_KEY` | `llm.api_key` | пусто | Bearer-ключ выбранного API для `/ia`. При подключении по loopback ключ можно опустить |
-| `LLM_MODEL` | `llm.model` | `gpt-4o-mini` | Имя модели. В шаблоне указан `glm-5.3-flash` (`timeout_secs = 25`, `user_cooldown_secs = 30`) |
+| `LLM_MODEL` | `llm.model` | `gpt-4o-mini` | Имя модели. В шаблоне указан `glm-5.3` (`timeout_secs = 25`, `user_cooldown_secs = 30`) |
 | `LLM_DAILY_CHAT_LIMIT` | `llm.daily_chat_limit` | `50` | Суточный лимит запросов `/ia` на один чат (`0` снимает лимит) |
 | `WEBAPP_ENABLED` | `webapp.enabled` | `false` | Включает встроенный HTTP-сервер Telegram Mini App (`/app`, `/quiz_off`) |
 | `WEBAPP_BIND` | `webapp.bind` | `0.0.0.0:8080` | Адрес прослушивания HTTP-сервера Mini App внутри контейнера |
