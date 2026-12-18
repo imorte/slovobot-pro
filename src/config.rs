@@ -309,7 +309,7 @@ pub struct LlmConfig {
     /// Optional explicit `max_tokens` override for `/ia` chat completions.
     #[serde(default)]
     pub max_tokens: Option<u32>,
-    /// Optional explicit `reasoning_effort` override (e.g. `"low"` for Z.AI GLM-5.3-Flash).
+    /// Optional explicit `reasoning_effort` override (e.g. `"low"` for Z.AI GLM-5.3).
     #[serde(default)]
     pub reasoning_effort: Option<String>,
     /// Optional HTTP/SOCKS proxy for `/ia` and fallback `[llm]` requests.
@@ -377,7 +377,7 @@ pub struct SummaryConfig {
     /// Reasoning effort for OpenAI Responses API (`none` | `minimal` | `low` | `medium`).
     #[serde(default = "default_summary_effort")]
     pub effort: String,
-    /// Fallback model on the `[llm]` OpenAI-compatible provider (e.g. Z.AI `glm-5.3-flash`).
+    /// Fallback model on the `[llm]` OpenAI-compatible provider (e.g. Z.AI `glm-5.3`).
     #[serde(default = "default_summary_fallback_model")]
     pub fallback_model: String,
     /// Maximum OpenAI OAuth daily summary calls across all chats per UTC day (`0` = unlimited).
@@ -401,7 +401,7 @@ fn default_summary_effort() -> String {
     "low".to_owned()
 }
 fn default_summary_fallback_model() -> String {
-    "glm-5.3-flash".to_owned()
+    "glm-5.3".to_owned()
 }
 const fn default_summary_daily_openai_limit() -> u32 {
     20

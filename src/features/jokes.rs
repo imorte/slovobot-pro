@@ -887,7 +887,7 @@ mod tests {
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         let cfg = LlmConfig {
             base_url: "https://api.z.ai/api/paas/v4/".to_owned(),
-            model: "glm-5.3-flash".to_owned(),
+            model: "glm-5.3".to_owned(),
             api_key: "fixture-key".to_owned(),
             ..LlmConfig::default()
         };
@@ -905,7 +905,7 @@ mod tests {
         );
         let body: serde_json::Value =
             serde_json::from_slice(request.body().unwrap().as_bytes().unwrap()).unwrap();
-        assert_eq!(body["model"], "glm-5.3-flash");
+        assert_eq!(body["model"], "glm-5.3");
         assert_eq!(body["reasoning_effort"], "low");
         assert_eq!(body["max_tokens"], 2048);
         assert!(
