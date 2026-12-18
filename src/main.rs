@@ -758,9 +758,11 @@ async fn async_main(healthcheck: bool) -> Result<()> {
                 warn!(error = %err, "failed to get Telegram webhook info");
             }
         }
-        let mut listener = Polling::builder(bot)
-            .timeout(Duration::from_secs(10))
-            .build();
+        let mut listener = TolerantUpdateListener(
+            Polling::builder(bot)
+                .timeout(Duration::from_secs(10))
+                .build(),
+        );
         let stop_polling = listener.stop_token();
         let shutdown_task = tokio::spawn(async move {
             wait_for_shutdown_signal().await;
@@ -810,9 +812,11 @@ async fn async_main(healthcheck: bool) -> Result<()> {
                 warn!(error = %err, "failed to get Telegram webhook info");
             }
         }
-        let mut listener = Polling::builder(bot)
-            .timeout(Duration::from_secs(10))
-            .build();
+        let mut listener = TolerantUpdateListener(
+            Polling::builder(bot)
+                .timeout(Duration::from_secs(10))
+                .build(),
+        );
         let stop_polling = listener.stop_token();
         let shutdown_task = tokio::spawn(async move {
             wait_for_shutdown_signal().await;
@@ -941,6 +945,39 @@ async fn register_bot_commands(bot: &AppBot, metrics: &Metrics, llm_configured: 
             metrics.record_telegram_error(&err);
             warn!(error = %err, "failed registering scoped bot commands");
         }
+    }
+}
+
+struct TolerantUpdateListener<L>(L);
+
+impl<'a, L> teloxide::update_listeners::AsUpdateStream<'a> for TolerantUpdateListener<L>
+where
+    L: teloxide::update_listeners::UpdateListener + 'static,
+    L::Err: Send,
+{
+    type StreamErr = L::Err;
+    type Stream = futures_util::stream::Map<
+        <L as teloxide::update_listeners::AsUpdateStream<'a>>::Stream,
+        fn(Result<teloxide::types::Update, L::Err>) -> Result<teloxide::types::Update, L::Err>,
+    >;
+
+    fn as_stream(&'a mut self) -> Self::Stream {
+        use futures_util::StreamExt as _;
+        self.0
+            .as_stream()
+            .map(|res| res.map(tg_raw::recover_update))
+    }
+}
+
+impl<L> UpdateListener for TolerantUpdateListener<L>
+where
+    L: UpdateListener + 'static,
+    L::Err: Send,
+{
+    type Err = L::Err;
+
+    fn stop_token(&mut self) -> teloxide::stop::StopToken {
+        self.0.stop_token()
     }
 }
 

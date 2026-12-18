@@ -127,7 +127,7 @@ pub fn build_router_with_webhook(
 async fn telegram_webhook_handler(
     headers: HeaderMap,
     State(wh): State<WebhookEndpointState>,
-    Json(update): Json<teloxide::types::Update>,
+    Json(raw_update): Json<serde_json::Value>,
 ) -> StatusCode {
     let provided = headers
         .get("x-telegram-bot-api-secret-token")
@@ -136,6 +136,13 @@ async fn telegram_webhook_handler(
     if !auth::ct_eq(provided.as_bytes(), &wh.secret) {
         return StatusCode::FORBIDDEN;
     }
+    let update = match tg_raw::parse_update_tolerant(raw_update) {
+        Ok(u) => u,
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to parse incoming Telegram webhook update");
+            return StatusCode::OK;
+        }
+    };
     if wh.seen_updates.contains_key(&update.id.0) {
         return StatusCode::OK;
     }

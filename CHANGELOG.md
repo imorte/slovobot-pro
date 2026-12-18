@@ -2,6 +2,22 @@
 
 Изменения разложены по версиям. Формат опирается на [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), номера версий следуют [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.3] - 2026-12-18
+
+### Для пользователей
+
+- Тихие ответы бота в группах теперь стабильно работают через прокси и не вываливаются в общий чат при сбоях.
+- Кнопки голосований за теги (/tag, /untag) и «Показать в чат» получили нативные цвета Telegram, а ошибки команд видны только вызвавшему.
+- После нажатия «Показать в чат» тихое сообщение обновляется без лишней кнопки, а устаревший снимок удаляется.
+- Бот больше не пропускает сообщения с новыми элементами разметки Telegram (номерами карт, IMEI) и видео без указанного формата.
+
+### Технические изменения
+
+- Выделен независимый workspace-крейт `crates/tg-raw` (`0.1.0`) поверх `teloxide 0.17.0` и `reqwest 0.12`: общий HTTP/2-клиент с `TELEGRAM_PROXY`, `redirect::Policy::none()`, `RedactedToken`, `RawObserver`, `ButtonStyle` + `style_keyboard`, `EphemeralMessageParameters`, `editEphemeralMessageText`, `deleteEphemeralMessage`, `getChatMember` / `setChatMemberTag`.
+- В `crates/tg-raw` добавлена защита входящих апдейтов (`sanitize_update_json`, `parse_update_tolerant`, `recover_update`), подключенная в `TolerantUpdateListener` (long-polling) и `telegram_webhook_handler` (webhook).
+- В `src/bot/tag_votes.rs` убрано пересоздание HTTP-клиента на каждый вызов, создание опроса оставлено на `Throttle` с best-effort стилизацией, а при временных ошибках (`429`, `Network`, `5xx`) на экспирации голосование остается в `applying` (30-минутное окно повтора, ранний `break`).
+- Обновлены `Dockerfile` (кэш и `touch` для `crates/tg-raw`) и `MetricsRawObserver` (фильтрация best-effort 400 `ApiError` от эфемерных и стилизованных правок).
+
 ## [1.9.2] - 2026-12-18
 
 ### Для пользователей

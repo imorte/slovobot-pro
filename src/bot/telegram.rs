@@ -1585,7 +1585,7 @@ pub async fn handle_share_callback(
             .show_alert(true)
             .await;
         if msg.chat.id.0 < 0 {
-            let _ = state
+            let eph_res = state
                 .tg_raw
                 .delete_ephemeral_message(
                     msg.chat.id.0,
@@ -1594,6 +1594,12 @@ pub async fn handle_share_callback(
                     EPHEMERAL_REQUEST_TIMEOUT,
                 )
                 .await;
+            if matches!(
+                eph_res,
+                Err(err) if matches!(err.request_error, teloxide::RequestError::Api(_))
+            ) {
+                let _ = bot.delete_message(msg.chat.id, msg.id).await;
+            }
         } else {
             let _ = bot.delete_message(msg.chat.id, msg.id).await;
         }
@@ -1624,7 +1630,7 @@ pub async fn handle_share_callback(
         .text("📢 Опубликовано в чат.")
         .await;
     if msg.chat.id.0 < 0 {
-        let _ = state
+        let eph_res = state
             .tg_raw
             .edit_ephemeral_message_text(
                 msg.chat.id.0,
@@ -1635,6 +1641,14 @@ pub async fn handle_share_callback(
                 EPHEMERAL_REQUEST_TIMEOUT,
             )
             .await;
+        if matches!(
+            eph_res,
+            Err(err) if matches!(err.request_error, teloxide::RequestError::Api(_))
+        ) {
+            let _ = bot
+                .edit_message_text(msg.chat.id, msg.id, "✅ Опубликовано в чат.")
+                .await;
+        }
     } else {
         let _ = bot
             .edit_message_text(msg.chat.id, msg.id, "✅ Опубликовано в чат.")

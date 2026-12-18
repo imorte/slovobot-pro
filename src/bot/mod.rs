@@ -60,11 +60,12 @@ struct MetricsRawObserver(Arc<Metrics>);
 
 impl tg_raw::RawObserver for MetricsRawObserver {
     fn on_error(&self, method: &str, err: &teloxide::RequestError) {
-        // Best-effort ephemeral cleanup/edit on fallback messages returns 400 ApiError;
-        // do not fire false Zabbix alerts for those, while still recording 429/Network.
+        // Best-effort ephemeral cleanup/edit and button styling can return 400 ApiError
+        // (e.g. fallback messages or "message is not modified"); do not fire false Zabbix
+        // alerts for those, while still recording 429 and Network errors.
         if matches!(
             method,
-            "editEphemeralMessageText" | "deleteEphemeralMessage"
+            "editEphemeralMessageText" | "deleteEphemeralMessage" | "editMessageReplyMarkup"
         ) && matches!(err, teloxide::RequestError::Api(_))
         {
             return;

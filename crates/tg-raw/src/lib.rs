@@ -508,6 +508,116 @@ impl TgRaw {
     }
 }
 
+const KNOWN_TELOXIDE_017_ENTITY_TYPES: &[&str] = &[
+    "mention",
+    "hashtag",
+    "cashtag",
+    "bot_command",
+    "url",
+    "email",
+    "phone_number",
+    "bold",
+    "italic",
+    "underline",
+    "strikethrough",
+    "spoiler",
+    "blockquote",
+    "expandable_blockquote",
+    "code",
+    "pre",
+    "text_link",
+    "text_mention",
+    "custom_emoji",
+];
+
+/// Recursively sanitizes raw Telegram update JSON so `teloxide 0.17.0` does not drop
+/// entire updates when Telegram sends newer Bot API 9.2+ entities (`bank_card_number`,
+/// `ton_address`, `date_time`) or omits optional `mime_type` on media objects (#1490).
+pub fn sanitize_update_json(val: &mut Value) {
+    sanitize_update_json_inner(val, 0);
+}
+
+fn sanitize_update_json_inner(val: &mut Value, depth: usize) {
+    if depth >= 32 {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if matches!(
+                    k.as_str(),
+                    "entities"
+                        | "caption_entities"
+                        | "question_entities"
+                        | "explanation_entities"
+                        | "text_entities"
+                ) && let Value::Array(items) = v
+                {
+                    items.retain(|item| {
+                        item.get("type")
+                            .and_then(Value::as_str)
+                            .is_some_and(|t| KNOWN_TELOXIDE_017_ENTITY_TYPES.contains(&t))
+                    });
+                }
+                if matches!(k.as_str(), "video" | "animation" | "audio" | "voice")
+                    && let Value::Object(media) = v
+                    && !media.contains_key("mime_type")
+                {
+                    media.insert("mime_type".to_owned(), Value::Null);
+                }
+                sanitize_update_json_inner(v, depth + 1);
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                sanitize_update_json_inner(item, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn deserialize_update_value(val: &Value) -> Result<teloxide::types::Update, serde_json::Error> {
+    let bytes = serde_json::to_vec(val)?;
+    serde_json::from_slice(&bytes)
+}
+
+/// Parses a raw Telegram webhook JSON payload into [`teloxide::types::Update`],
+/// sanitizing unknown Bot API 9.2+ entities and omitted optional `mime_type` fields
+/// so `teloxide 0.17` never drops messages into `UpdateKind::Error` or `MessageKind::Empty`.
+pub fn parse_update_tolerant(mut raw: Value) -> Result<teloxide::types::Update, serde_json::Error> {
+    sanitize_update_json(&mut raw);
+    deserialize_update_value(&raw)
+}
+
+/// Attempts to recover a `teloxide 0.17` [`teloxide::types::Update`] that fell into
+/// [`teloxide::types::UpdateKind::Error`] during polling due to newer Bot API 9.2+ fields.
+pub fn recover_update(update: teloxide::types::Update) -> teloxide::types::Update {
+    let teloxide::types::UpdateKind::Error(raw) = update.kind else {
+        return update;
+    };
+    if !raw.is_object() || raw.as_object().is_none_or(|m| m.is_empty()) {
+        return teloxide::types::Update {
+            id: update.id,
+            kind: teloxide::types::UpdateKind::Error(raw),
+        };
+    }
+    let mut sanitized = raw.clone();
+    if let Some(obj) = sanitized.as_object_mut() {
+        obj.entry("update_id").or_insert_with(|| json!(update.id.0));
+    }
+    sanitize_update_json(&mut sanitized);
+    match deserialize_update_value(&sanitized) {
+        Ok(recovered) if !matches!(recovered.kind, teloxide::types::UpdateKind::Error(_)) => {
+            recovered
+        }
+        _ => teloxide::types::Update {
+            id: update.id,
+            kind: teloxide::types::UpdateKind::Error(raw),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -712,5 +822,72 @@ mod tests {
         assert_eq!(rows[0][1]["style"].as_str(), Some("danger"));
         assert_eq!(rows[1][0]["style"].as_str(), Some("primary"));
         assert!(rows[1][1].get("style").is_none());
+    }
+
+    #[test]
+    fn tolerant_update_parser_recovers_unknown_10x_entities_and_omitted_mime_type() {
+        let raw_entity = json!({
+            "update_id": 1001,
+            "message": {
+                "message_id": 42,
+                "date": 1795500000,
+                "chat": { "id": -1001234567890_i64, "type": "supergroup", "title": "Test" },
+                "text": "490154203237518 hi",
+                "entities": [
+                    { "offset": 0, "length": 15, "type": "bank_card_number" },
+                    { "offset": 16, "length": 2, "type": "bold" }
+                ]
+            }
+        });
+        let parsed = parse_update_tolerant(raw_entity).expect("must recover bank_card_number");
+        match parsed.kind {
+            teloxide::types::UpdateKind::Message(msg) => {
+                assert_eq!(msg.text(), Some("490154203237518 hi"));
+                assert_eq!(msg.entities().unwrap().len(), 1);
+            }
+            other => panic!("expected Message, got {other:?}"),
+        }
+
+        let raw_video = json!({
+            "update_id": 1002,
+            "message": {
+                "message_id": 43,
+                "date": 1795500001,
+                "chat": { "id": -1001234567890_i64, "type": "supergroup", "title": "Test" },
+                "video": {
+                    "file_id": "vid123",
+                    "file_unique_id": "u123",
+                    "width": 640,
+                    "height": 480,
+                    "duration": 5
+                }
+            }
+        });
+        let parsed_vid = parse_update_tolerant(raw_video).expect("must recover omitted mime_type");
+        assert!(matches!(
+            parsed_vid.kind,
+            teloxide::types::UpdateKind::Message(_)
+        ));
+
+        let error_update = teloxide::types::Update {
+            id: teloxide::types::UpdateId(2002),
+            kind: teloxide::types::UpdateKind::Error(json!({
+                "message": {
+                    "message_id": 44,
+                    "date": 1795500002,
+                    "chat": { "id": -1001234567890_i64, "type": "supergroup", "title": "Test" },
+                    "text": "490154203237518",
+                    "entities": [
+                        { "offset": 0, "length": 15, "type": "bank_card_number" }
+                    ]
+                }
+            })),
+        };
+        let recovered = recover_update(error_update);
+        assert_eq!(recovered.id.0, 2002);
+        assert!(matches!(
+            recovered.kind,
+            teloxide::types::UpdateKind::Message(_)
+        ));
     }
 }
