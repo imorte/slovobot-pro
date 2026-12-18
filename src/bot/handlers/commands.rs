@@ -1146,8 +1146,11 @@ async fn run_command(
             let bot_c = bot.clone();
             let state_c = state.clone();
             let msg_id = msg.id;
+            let is_private_chat = msg.chat.is_private();
             let topic = args.to_owned();
             spawn_heavy_command(state, cmd, chat_id.0, msg_id.0, started, async move {
+                static DRAFT_UNSUPPORTED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
                 let refund_daily_quota = || {
                     if daily_limit > 0 {
                         state_c
@@ -1162,22 +1165,89 @@ async fn run_command(
                             });
                     }
                 };
-                send_chat_action(
-                    &bot_c,
-                    &state_c.metrics,
-                    chat_id,
-                    thread_id,
-                    ChatAction::Typing,
-                )
-                .await;
-                let (outcome, meta) = jokes::generate_ai_joke_with_meta(
-                    &state_c.llm_http,
-                    &state_c.cfg.llm,
-                    &state_c.llm_cooldowns,
-                    uid,
-                    Some(&topic),
-                )
-                .await;
+                let mut draft_params: Option<tg_raw::SendMessageDraft> =
+                    if is_private_chat && !DRAFT_UNSUPPORTED.load(Ordering::Relaxed) {
+                        let draft_id = std::num::NonZeroI64::new(i64::from(msg_id.0))
+                            .unwrap_or(std::num::NonZeroI64::MIN);
+                        let params = tg_raw::SendMessageDraft {
+                            chat_id: chat_id.0,
+                            message_thread_id: thread_id.map(|t| t.0.0),
+                            draft_id,
+                            text: Some(String::new()),
+                            parse_mode: None,
+                            can_stop: None,
+                            keep_on_stop: None,
+                        };
+                        match state_c
+                            .tg_raw
+                            .send_message_draft(&params, Duration::from_secs(4))
+                            .await
+                        {
+                            Ok(_) => Some(params),
+                            Err(err) => {
+                                if err.is_unsupported_method() {
+                                    DRAFT_UNSUPPORTED.store(true, Ordering::Relaxed);
+                                }
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                if draft_params.is_none() {
+                    send_chat_action(
+                        &bot_c,
+                        &state_c.metrics,
+                        chat_id,
+                        thread_id,
+                        ChatAction::Typing,
+                    )
+                    .await;
+                }
+                let (outcome, meta) = if let Some(params) = draft_params.take() {
+                    let gen_fut = jokes::generate_ai_joke_with_meta(
+                        &state_c.llm_http,
+                        &state_c.cfg.llm,
+                        &state_c.llm_cooldowns,
+                        uid,
+                        Some(&topic),
+                    );
+                    tokio::pin!(gen_fut);
+                    let mut refreshes_left = 2_u8;
+                    let mut refresh_interval = tokio::time::interval(Duration::from_secs(20));
+                    refresh_interval
+                        .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    // Skip the immediate first tick since we just sent the initial draft.
+                    refresh_interval.tick().await;
+                    loop {
+                        tokio::select! {
+                            biased;
+                            res = &mut gen_fut => break res,
+                            _ = refresh_interval.tick(), if refreshes_left > 0 => {
+                                refreshes_left -= 1;
+                                if let Err(err) = state_c
+                                    .tg_raw
+                                    .send_message_draft(&params, Duration::from_secs(4))
+                                    .await
+                                {
+                                    if err.is_unsupported_method() {
+                                        DRAFT_UNSUPPORTED.store(true, Ordering::Relaxed);
+                                    }
+                                    refreshes_left = 0;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    jokes::generate_ai_joke_with_meta(
+                        &state_c.llm_http,
+                        &state_c.cfg.llm,
+                        &state_c.llm_cooldowns,
+                        uid,
+                        Some(&topic),
+                    )
+                    .await
+                };
                 let provider_metric = match meta.provider {
                     "openai" => crate::observability::AiProvider::OpenAi,
                     "zai" => crate::observability::AiProvider::Zai,

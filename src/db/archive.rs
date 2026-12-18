@@ -768,7 +768,9 @@ pub async fn migrate_chat_id(
             module_stats, module_reputation, module_quotes, module_daily, module_challenges, module_fun, module_miniapp,
             quiz_profanity_filter, quiz_last_summary_date,
             delete_trigger_commands, home_thread_id, weekly_digest_enabled, weekly_digest_last_sent_week,
-            daily_autodraw_enabled, daily_autodraw_hour, daily_autodraw_last_attempt, welcome_message_id
+            daily_autodraw_enabled, daily_autodraw_hour, daily_autodraw_last_attempt, welcome_message_id,
+            tag_votes_enabled, tag_vote_quorum, tag_vote_duration_mins, taboo_admin_only,
+            daily_summary_enabled, daily_summary_last_sent_date, release_notification_command_id
         )
         SELECT $2, 'supergroup', title, username, is_forum,
                rating_enabled, gif_enabled, nofuck_hardcore, custom_rep_triggers, command_cooldowns,
@@ -778,7 +780,9 @@ pub async fn migrate_chat_id(
                module_stats, module_reputation, module_quotes, module_daily, module_challenges, module_fun, module_miniapp,
                quiz_profanity_filter, quiz_last_summary_date,
                delete_trigger_commands, home_thread_id, weekly_digest_enabled, weekly_digest_last_sent_week,
-               daily_autodraw_enabled, daily_autodraw_hour, daily_autodraw_last_attempt, welcome_message_id
+               daily_autodraw_enabled, daily_autodraw_hour, daily_autodraw_last_attempt, welcome_message_id,
+               tag_votes_enabled, tag_vote_quorum, tag_vote_duration_mins, taboo_admin_only,
+               daily_summary_enabled, daily_summary_last_sent_date, NULL
         FROM chats
         WHERE chat_id = $1
         ON CONFLICT (chat_id) DO UPDATE SET
@@ -818,6 +822,12 @@ pub async fn migrate_chat_id(
             daily_autodraw_hour = EXCLUDED.daily_autodraw_hour,
             daily_autodraw_last_attempt = GREATEST(chats.daily_autodraw_last_attempt, EXCLUDED.daily_autodraw_last_attempt),
             welcome_message_id = COALESCE(chats.welcome_message_id, EXCLUDED.welcome_message_id),
+            tag_votes_enabled = EXCLUDED.tag_votes_enabled,
+            tag_vote_quorum = EXCLUDED.tag_vote_quorum,
+            tag_vote_duration_mins = EXCLUDED.tag_vote_duration_mins,
+            taboo_admin_only = EXCLUDED.taboo_admin_only,
+            daily_summary_enabled = EXCLUDED.daily_summary_enabled,
+            daily_summary_last_sent_date = GREATEST(chats.daily_summary_last_sent_date, EXCLUDED.daily_summary_last_sent_date),
             created_at = LEAST(chats.created_at, EXCLUDED.created_at),
             updated_at = NOW()
         "#,
@@ -1556,16 +1566,75 @@ pub async fn migrate_chat_id(
     .bind(new_chat_id)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("UPDATE tag_votes SET chat_id = $2 WHERE chat_id = $1")
+    // Resolve partial unique index collisions on `idx_tag_votes_open_target` before moving rows:
+    // keep 'applying' over 'open', then newer created_at, tie-break keeping new_chat_id.
+    sqlx::query(
+        r#"
+        UPDATE tag_votes old_v
+        SET status = 'cancelled', resolved_at = NOW()
+        FROM tag_votes new_v
+        WHERE old_v.chat_id = $1
+          AND old_v.status IN ('open', 'applying')
+          AND new_v.chat_id = $2
+          AND new_v.target_user_id = old_v.target_user_id
+          AND new_v.status IN ('open', 'applying')
+          AND (
+              (new_v.status = 'applying' AND old_v.status <> 'applying')
+              OR (new_v.status = old_v.status AND new_v.created_at >= old_v.created_at)
+          )
+        "#,
+    )
+    .bind(old_chat_id)
+    .bind(new_chat_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        r#"
+        UPDATE tag_votes new_v
+        SET status = 'cancelled', resolved_at = NOW()
+        FROM tag_votes old_v
+        WHERE new_v.chat_id = $2
+          AND new_v.status IN ('open', 'applying')
+          AND old_v.chat_id = $1
+          AND old_v.target_user_id = new_v.target_user_id
+          AND old_v.status IN ('open', 'applying')
+        "#,
+    )
+    .bind(old_chat_id)
+    .bind(new_chat_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE tag_votes SET chat_id = $2, poll_message_id = NULL WHERE chat_id = $1")
         .bind(old_chat_id)
         .bind(new_chat_id)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("UPDATE taboo_rounds SET chat_id = $2 WHERE chat_id = $1")
-        .bind(old_chat_id)
-        .bind(new_chat_id)
-        .execute(&mut *tx)
-        .await?;
+
+    // Resolve partial unique index collision on `idx_taboo_rounds_active_chat`:
+    // if the supergroup already has an active round, cancel the old group's active round.
+    sqlx::query(
+        r#"
+        UPDATE taboo_rounds
+        SET status = 'cancelled', finished_at = NOW()
+        WHERE chat_id = $1
+          AND status = 'active'
+          AND EXISTS (
+              SELECT 1 FROM taboo_rounds tr
+              WHERE tr.chat_id = $2 AND tr.status = 'active'
+          )
+        "#,
+    )
+    .bind(old_chat_id)
+    .bind(new_chat_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE taboo_rounds SET chat_id = $2, announce_message_id = NULL WHERE chat_id = $1",
+    )
+    .bind(old_chat_id)
+    .bind(new_chat_id)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query("UPDATE taboo_events SET chat_id = $2 WHERE chat_id = $1")
         .bind(old_chat_id)
         .bind(new_chat_id)
@@ -1576,6 +1645,47 @@ pub async fn migrate_chat_id(
         .execute(&mut *tx)
         .await?;
     sqlx::query("DELETE FROM word_category_stats WHERE chat_id = $1")
+        .bind(old_chat_id)
+        .execute(&mut *tx)
+        .await?;
+
+    // 7f. Migrate analytics schema tables (migration 0025).
+    sqlx::query("UPDATE analytics.ai_summary_runs SET chat_id = $2 WHERE chat_id = $1")
+        .bind(old_chat_id)
+        .bind(new_chat_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE analytics.ai_joke_runs SET chat_id = $2 WHERE chat_id = $1")
+        .bind(old_chat_id)
+        .bind(new_chat_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        r#"
+        INSERT INTO analytics.feature_events_daily (day, chat_id, feature, source, ok_count, err_count)
+        SELECT day, $2, feature, source, ok_count, err_count
+        FROM analytics.feature_events_daily
+        WHERE chat_id = $1
+        ON CONFLICT (day, chat_id, feature, source) DO UPDATE SET
+            ok_count = analytics.feature_events_daily.ok_count + EXCLUDED.ok_count,
+            err_count = analytics.feature_events_daily.err_count + EXCLUDED.err_count
+        "#,
+    )
+    .bind(old_chat_id)
+    .bind(new_chat_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM analytics.feature_events_daily WHERE chat_id = $1")
+        .bind(old_chat_id)
+        .execute(&mut *tx)
+        .await?;
+
+    // 7g. Retire stale pending auto-cleanup rows referencing old group message IDs.
+    sqlx::query("DELETE FROM bot_event_notice_deletions WHERE chat_id = $1")
+        .bind(old_chat_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM bot_event_notices WHERE chat_id = $1")
         .bind(old_chat_id)
         .execute(&mut *tx)
         .await?;

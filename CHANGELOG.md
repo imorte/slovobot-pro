@@ -2,6 +2,21 @@
 
 Изменения разложены по версиям. Формат опирается на [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), номера версий следуют [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.4] - 2026-12-18
+
+### Для пользователей
+
+- В личных сообщениях команда /ia теперь показывает нативный индикатор «Думает...» во время генерации анекдота.
+- Улучшен перенос настроек, аналитики, активных раундов «Табу» и голосований за теги при обновлении группы до супергруппы.
+- Антимат-фильтр теперь ловит подстановку цифры 6 вместо буквы «д» (например, «пиз6а»).
+
+### Технические изменения
+
+- В `crates/tg-raw` добавлены `SendMessageDraft`, `TgRaw::send_message_draft` (Bot API 10.5) и `RawTelegramError::is_unsupported_method` (строго HTTP 404 или явный `method not found` / `unknown method`); в `src/bot/handlers/commands.rs` подключен best-effort черновик-индикатор для `/ia` в ЛС с обновлением раз в 20 с (до 2 раз) и гарантированной остановкой до отправки ответа.
+- В `src/db/archive.rs` (`migrate_chat_id`) доперенесены колонки `chats` из миграций `0022`/`0023` (`tag_votes_*`, `taboo_admin_only`, `daily_summary_*`), добавлена миграция `analytics.ai_summary_runs`, `analytics.ai_joke_runs` и агрегация `analytics.feature_events_daily`, устранены конфликты частичных уникальных индексов `tag_votes` и `taboo_rounds` чистым DML без DDL-блокировок, а устаревшие записи автоудаления очищаются.
+- В `src/bot/schedulers.rs` добавлен `send_content_html_migrating` (однократный ретрай на новый `chat_id` без повторного вызова LLM и защита от дублей в рамках одного тика), в `src/bot/telegram.rs` и `src/bot/handlers/lifecycle.rs` добавлены автозапуск миграции при `MigrateToChatId` в очистке уведомлений и атомарный перенос `llm_daily_usage`.
+- В `src/features/profanity.rs` добавлено визуальное отображение цифры `'6'` в `'д'` в `map_cyrillic_visual_alt` и таблице дизамбигуации.
+
 ## [1.9.3] - 2026-12-18
 
 ### Для пользователей

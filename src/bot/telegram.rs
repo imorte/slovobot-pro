@@ -15,7 +15,7 @@ use teloxide::types::{
     InlineKeyboardMarkup, InputFile, LinkPreviewOptions, MessageEntity, MessageEntityKind,
     MessageId, ParseMode, PollType, ReplyParameters, ThreadId,
 };
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 #[cfg(any(test, feature = "reputation"))]
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -1326,7 +1326,14 @@ pub async fn delete_event_notices(
     pool: &PgPool,
     chat: Option<ChatId>,
 ) -> AppResult<()> {
-    let _ = delete_due_event_notices_inner(bot, metrics, pool, chat, None).await?;
+    let (_, migrated_chats) =
+        delete_due_event_notices_inner(bot, metrics, pool, chat, None).await?;
+    for (old_chat_id, new_chat_id) in migrated_chats {
+        info!(
+            old_chat_id,
+            new_chat_id, "stale notice cleanup hit MigrateToChatId (no AppState available)"
+        );
+    }
     Ok(())
 }
 
@@ -1336,11 +1343,29 @@ async fn delete_due_event_notices_with_state(
     chat: Option<ChatId>,
     message: Option<MessageId>,
 ) -> AppResult<()> {
-    let armed_triggers =
+    let (armed_triggers, mut migrated_chats) =
         delete_due_event_notices_inner(bot, &state.metrics, state.db.pool(), chat, message).await?;
     for (chat_id, trigger_id, delay_secs) in armed_triggers {
         let delay = std::time::Duration::from_secs(u64::try_from(delay_secs.max(0)).unwrap_or(0));
         spawn_message_cleanup(bot, state, chat_id, trigger_id, delay);
+    }
+    migrated_chats.sort_unstable();
+    migrated_chats.dedup();
+    for (old_chat_id, new_chat_id) in migrated_chats {
+        info!(
+            old_chat_id,
+            new_chat_id, "notice cleanup hit MigrateToChatId; migrating chat state"
+        );
+        if let Err(err) =
+            crate::bot::handlers::handle_chat_migration(state, old_chat_id, new_chat_id).await
+        {
+            warn!(
+                old_chat_id,
+                new_chat_id,
+                error = %err,
+                "handle_chat_migration failed after notice cleanup"
+            );
+        }
     }
     Ok(())
 }
@@ -1388,8 +1413,9 @@ async fn delete_due_event_notices_inner(
     pool: &PgPool,
     chat: Option<ChatId>,
     message: Option<MessageId>,
-) -> AppResult<Vec<(ChatId, MessageId, i32)>> {
+) -> AppResult<(Vec<(ChatId, MessageId, i32)>, Vec<(i64, i64)>)> {
     let mut armed_triggers = Vec::new();
+    let mut migrated_chats = Vec::new();
     let chat_id = chat.map(|id| id.0);
     if chat_id.is_none() {
         sqlx::query("DELETE FROM bot_event_notice_deletions WHERE expires_at <= NOW()")
@@ -1435,6 +1461,9 @@ async fn delete_due_event_notices_inner(
                     | teloxide::ApiError::UserDeactivated,
                 )),
             ) => {
+                if let Ok(Err(teloxide::RequestError::MigrateToChatId(new_id))) = &deleted {
+                    migrated_chats.push((chat_id, new_id.0));
+                }
                 sqlx::query("DELETE FROM bot_event_notices WHERE chat_id = $1 AND message_id = $2")
                     .bind(chat_id)
                     .bind(message_id)
@@ -1501,7 +1530,7 @@ async fn delete_due_event_notices_inner(
             }
         }
     }
-    Ok(armed_triggers)
+    Ok((armed_triggers, migrated_chats))
 }
 
 /// Timeout for a Bot API 10.2 ephemeral `sendMessage` request.

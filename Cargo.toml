@@ -3,7 +3,7 @@ members = [".", "crates/tg-raw"]
 
 [package]
 name = "slovobot-pro"
-version = "1.9.3"
+version = "1.9.4"
 edition = "2024"
 description = "Rust Telegram bot combining Slovobot analytics, reputation, toxic hidden mechanics, anti-profanity, jokes, media pools, and native QuotLy quote rendering"
 license = "MIT"

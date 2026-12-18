@@ -125,6 +125,20 @@ impl RawTelegramError {
         !lower.contains("parse entities")
             && (lower.contains("ephemeral") || lower.contains("not supported"))
     }
+
+    /// True when Telegram rejected a request because the Bot API method does not exist
+    /// (HTTP 404 or an explicit "method not found" / "unknown method" error; never matches
+    /// unrelated 400 errors like "chat not found" or "message thread not found").
+    pub fn is_unsupported_method(&self) -> bool {
+        if self.http_status == Some(404) {
+            return true;
+        }
+        let RequestError::Api(ApiError::Unknown(desc)) = &self.request_error else {
+            return false;
+        };
+        let lower = desc.to_ascii_lowercase();
+        lower.contains("method not found") || lower.contains("unknown method")
+    }
 }
 
 /// Bot API 10.x inline keyboard button style (`primary` | `success` | `danger`).
@@ -175,6 +189,26 @@ pub struct EphemeralMessageParameters {
     pub callback_query_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replace_callback_query_message: Option<bool>,
+}
+
+/// Bot API 10.5 `sendMessageDraft` payload (private chats only).
+///
+/// Passing `text: Some(String::new())` serializes `"text": ""`, which tells Telegram to display
+/// its native `"Thinking..."` placeholder until replaced or persisted via `sendMessage`.
+#[derive(Debug, Clone, Serialize)]
+pub struct SendMessageDraft {
+    pub chat_id: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message_thread_id: Option<i32>,
+    pub draft_id: std::num::NonZeroI64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parse_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub can_stop: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_on_stop: Option<bool>,
 }
 
 /// Minimal `Message` projection returned by raw `sendMessage`.
@@ -488,6 +522,15 @@ impl TgRaw {
         });
         let wire: RawChatMemberWire = self.call("getChatMember", &payload, timeout).await?;
         Ok(wire.into())
+    }
+
+    /// Bot API 10.5 `sendMessageDraft` (private chats only; 30s ephemeral preview).
+    pub async fn send_message_draft(
+        &self,
+        params: &SendMessageDraft,
+        timeout: Duration,
+    ) -> Result<bool, RawTelegramError> {
+        self.call("sendMessageDraft", params, timeout).await
     }
 
     /// Bot API 9.5+ `setChatMemberTag` (empty string clears the tag).
@@ -889,5 +932,45 @@ mod tests {
             recovered.kind,
             teloxide::types::UpdateKind::Message(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn send_message_draft_serializes_empty_placeholder_and_omits_none_fields() {
+        let params = SendMessageDraft {
+            chat_id: 123456,
+            message_thread_id: None,
+            draft_id: std::num::NonZeroI64::new(42).unwrap(),
+            text: Some(String::new()),
+            parse_mode: None,
+            can_stop: None,
+            keep_on_stop: None,
+        };
+        let serialized = serde_json::to_value(&params).unwrap();
+        assert_eq!(serialized["chat_id"], 123456);
+        assert_eq!(serialized["draft_id"], 42);
+        assert_eq!(serialized["text"], "");
+        assert!(serialized.get("message_thread_id").is_none());
+        assert!(serialized.get("parse_mode").is_none());
+        assert!(serialized.get("can_stop").is_none());
+        assert!(serialized.get("keep_on_stop").is_none());
+
+        let (base_url, hits) = spawn_mock_server(http_response(
+            "HTTP/1.1 200 OK",
+            "",
+            r#"{"ok":true,"result":true}"#,
+        ))
+        .await;
+        let raw = TgRaw::new(
+            test_http_client(),
+            base_url,
+            "123456:FAKE_TOKEN".to_owned(),
+            Arc::new(NoopObserver),
+        );
+        let ok = raw
+            .send_message_draft(&params, Duration::from_secs(5))
+            .await
+            .expect("send_message_draft should succeed");
+        assert!(ok);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 }

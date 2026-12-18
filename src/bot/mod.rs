@@ -65,7 +65,10 @@ impl tg_raw::RawObserver for MetricsRawObserver {
         // alerts for those, while still recording 429 and Network errors.
         if matches!(
             method,
-            "editEphemeralMessageText" | "deleteEphemeralMessage" | "editMessageReplyMarkup"
+            "editEphemeralMessageText"
+                | "deleteEphemeralMessage"
+                | "editMessageReplyMarkup"
+                | "sendMessageDraft"
         ) && matches!(err, teloxide::RequestError::Api(_))
         {
             return;

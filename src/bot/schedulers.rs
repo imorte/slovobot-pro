@@ -2,6 +2,7 @@
 //! - Ежедневный авторозыгрыш («Человек дня» / «Пидор дня») в заданный час чата (по умолчанию 12:00).
 //! - Еженедельный дайджест чата по воскресеньям в 20:00 по времени чата (тихие чаты пропускаются).
 
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -26,6 +27,74 @@ fn home_thread(raw: Option<i64>) -> Option<ThreadId> {
     raw.and_then(|v| i32::try_from(v).ok())
         .filter(|v| *v > 0)
         .map(|v| ThreadId(MessageId(v)))
+}
+
+enum MigratingSendOutcome {
+    Sent,
+    DuplicateSkipped,
+    Failed {
+        err: crate::error::AppError,
+        effective_chat_id: i64,
+        migration_failed: bool,
+    },
+}
+
+/// Sends a scheduler digest/summary with transparent `migrate_to_chat_id` handling: on
+/// `RequestError::MigrateToChatId(new_id)`, migrates DB/cache state and retries ONCE against
+/// `new_id` with the exact same HTML payload (no second LLM call) and `thread_id = None`.
+async fn send_content_html_migrating(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: i64,
+    thread_id: Option<ThreadId>,
+    html: &str,
+    handled: &mut HashSet<i64>,
+) -> MigratingSendOutcome {
+    match send_content_html(bot, state, ChatId(chat_id), thread_id, None, html).await {
+        Ok(_) => {
+            handled.insert(chat_id);
+            MigratingSendOutcome::Sent
+        }
+        Err(crate::error::AppError::Telegram(teloxide::RequestError::MigrateToChatId(new_id))) => {
+            warn!(
+                old_chat_id = chat_id,
+                new_chat_id = new_id.0,
+                "chat upgraded to supergroup during scheduler send; migrating"
+            );
+            let migration_failed = if let Err(err) =
+                crate::bot::handlers::handle_chat_migration(state, chat_id, new_id.0).await
+            {
+                warn!(
+                    old_chat_id = chat_id,
+                    new_chat_id = new_id.0,
+                    error = %err,
+                    "handle_chat_migration failed after migrate_to_chat_id"
+                );
+                true
+            } else {
+                false
+            };
+            let duplicate = handled.contains(&new_id.0);
+            handled.insert(chat_id);
+            handled.insert(new_id.0);
+            if duplicate {
+                return MigratingSendOutcome::DuplicateSkipped;
+            }
+            match send_content_html(bot, state, new_id, None, None, html).await {
+                Ok(_) => MigratingSendOutcome::Sent,
+                Err(err) => MigratingSendOutcome::Failed {
+                    err,
+                    effective_chat_id: new_id.0,
+                    migration_failed,
+                },
+            }
+        }
+        Err(err) => MigratingSendOutcome::Failed {
+            err,
+            effective_chat_id: chat_id,
+            migration_failed: false,
+        },
+    }
 }
 
 /// Запускает фоновую задачу планировщиков (тик каждые 60 секунд до отмены `shutdown`).
@@ -307,8 +376,12 @@ pub async fn run_weekly_digest_tick(
 
     let mut sent = 0usize;
     let since = now - chrono::Duration::days(7);
+    let mut handled_chat_ids: HashSet<i64> = HashSet::new();
 
     for cand in candidates {
+        if handled_chat_ids.contains(&cand.chat_id) {
+            continue;
+        }
         if state.shutdown.is_cancelled() {
             break;
         }
@@ -409,19 +482,32 @@ pub async fn run_weekly_digest_tick(
             }
         };
 
-        let cid = ChatId(cand.chat_id);
         let tid = home_thread(chat.home_thread_id);
-        match send_content_html(bot, state, cid, tid, None, &html).await {
-            Ok(_) => {
+        match send_content_html_migrating(
+            bot,
+            state,
+            cand.chat_id,
+            tid,
+            &html,
+            &mut handled_chat_ids,
+        )
+        .await
+        {
+            MigratingSendOutcome::Sent => {
                 sent += 1;
                 state
                     .metrics
                     .bot_digest_sent_total
                     .fetch_add(1, Ordering::Relaxed);
             }
-            Err(err) => {
+            MigratingSendOutcome::DuplicateSkipped => {}
+            MigratingSendOutcome::Failed {
+                err,
+                effective_chat_id,
+                migration_failed,
+            } => {
                 warn!(
-                    chat_id = cand.chat_id,
+                    chat_id = effective_chat_id,
                     iso_week = %cand.iso_week,
                     error = %err,
                     "failed sending weekly digest; releasing claim if transient"
@@ -437,7 +523,10 @@ pub async fn run_weekly_digest_tick(
                             | teloxide::ApiError::GroupDeactivated
                     ))
                 ) {
-                    release_digest_claim(state.db.pool(), cand.chat_id, &cand.iso_week).await;
+                    release_digest_claim(state.db.pool(), effective_chat_id, &cand.iso_week).await;
+                    if migration_failed && effective_chat_id != cand.chat_id {
+                        release_digest_claim(state.db.pool(), cand.chat_id, &cand.iso_week).await;
+                    }
                 }
             }
         }
@@ -551,8 +640,12 @@ pub async fn run_daily_summary_tick(
     .await?;
 
     let mut sent = 0usize;
+    let mut handled_chat_ids: HashSet<i64> = HashSet::new();
 
     for cand in candidates {
+        if handled_chat_ids.contains(&cand.chat_id) {
+            continue;
+        }
         if state.shutdown.is_cancelled() {
             break;
         }
@@ -712,10 +805,18 @@ pub async fn run_daily_summary_tick(
             }
         };
 
-        let cid = ChatId(cand.chat_id);
         let tid = home_thread(chat.home_thread_id);
-        match send_content_html(bot, state, cid, tid, None, &html).await {
-            Ok(_) => {
+        match send_content_html_migrating(
+            bot,
+            state,
+            cand.chat_id,
+            tid,
+            &html,
+            &mut handled_chat_ids,
+        )
+        .await
+        {
+            MigratingSendOutcome::Sent => {
                 sent += 1;
                 state.metrics.record_daily_summary_sent();
                 state
@@ -723,9 +824,14 @@ pub async fn run_daily_summary_tick(
                     .bot_digest_sent_total
                     .fetch_add(1, Ordering::Relaxed);
             }
-            Err(err) => {
+            MigratingSendOutcome::DuplicateSkipped => {}
+            MigratingSendOutcome::Failed {
+                err,
+                effective_chat_id,
+                migration_failed,
+            } => {
                 warn!(
-                    chat_id = cand.chat_id,
+                    chat_id = effective_chat_id,
                     local_date = %cand.local_date,
                     error = %err,
                     "failed sending daily summary; releasing claim if transient"
@@ -746,8 +852,16 @@ pub async fn run_daily_summary_tick(
                     ))
                 );
                 if !is_permanent_api_error {
-                    release_daily_summary_claim(state.db.pool(), cand.chat_id, cand.local_date)
-                        .await;
+                    release_daily_summary_claim(
+                        state.db.pool(),
+                        effective_chat_id,
+                        cand.local_date,
+                    )
+                    .await;
+                    if migration_failed && effective_chat_id != cand.chat_id {
+                        release_daily_summary_claim(state.db.pool(), cand.chat_id, cand.local_date)
+                            .await;
+                    }
                 }
             }
         }
@@ -1250,7 +1364,11 @@ pub async fn run_daily_quiz_summary_tick(
     .await?;
 
     let mut sent = 0usize;
+    let mut handled_chat_ids: HashSet<i64> = HashSet::new();
     for cand in candidates {
+        if handled_chat_ids.contains(&cand.chat_id) {
+            continue;
+        }
         let claimed: Option<i64> = sqlx::query_scalar(
             r#"
             UPDATE chats
@@ -1322,12 +1440,29 @@ pub async fn run_daily_quiz_summary_tick(
         }
         html.push_str("\nНовый раунд откроется завтра в /app.");
 
-        let cid = ChatId(cand.chat_id);
         let tid = home_thread(cand.home_thread_id);
-        match send_content_html(bot, state, cid, tid, None, &html).await {
-            Ok(_) => sent += 1,
-            Err(err) => {
-                warn!(chat_id = cand.chat_id, error = %err, "failed sending daily quiz summary");
+        match send_content_html_migrating(
+            bot,
+            state,
+            cand.chat_id,
+            tid,
+            &html,
+            &mut handled_chat_ids,
+        )
+        .await
+        {
+            MigratingSendOutcome::Sent => sent += 1,
+            MigratingSendOutcome::DuplicateSkipped => {}
+            MigratingSendOutcome::Failed {
+                err,
+                effective_chat_id,
+                ..
+            } => {
+                warn!(
+                    chat_id = effective_chat_id,
+                    error = %err,
+                    "failed sending daily quiz summary"
+                );
             }
         }
     }
