@@ -314,7 +314,7 @@ async fn run_command(
                                     url,
                                 ),
                             ]]);
-                            if crate::bot::telegram::send_user_only_html(
+                            match crate::bot::telegram::send_user_only_html(
                                 bot,
                                 state,
                                 chat_id,
@@ -324,20 +324,26 @@ async fn run_command(
                                 Some(kb),
                             )
                             .await
-                            .is_ok()
                             {
-                                let _ = crate::bot::telegram::schedule_trigger_cleanup(
-                                    bot,
-                                    state,
-                                    chat_id,
-                                    None,
-                                    Some(msg.id),
-                                    std::time::Duration::from_secs(
-                                        crate::bot::telegram::TRIGGER_CLEANUP_DELAY_SECS as u64,
-                                    ),
-                                )
-                                .await;
-                                return Ok(());
+                                Ok(Some(_)) => {
+                                    let _ = crate::bot::telegram::schedule_trigger_cleanup(
+                                        bot,
+                                        state,
+                                        chat_id,
+                                        None,
+                                        Some(msg.id),
+                                        std::time::Duration::from_secs(
+                                            crate::bot::telegram::TRIGGER_CLEANUP_DELAY_SECS as u64,
+                                        ),
+                                    )
+                                    .await;
+                                    return Ok(());
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    tracing::warn!(chat_id = chat_id.0, error = %err, "ephemeral /settings delivery failed");
+                                    return Ok(());
+                                }
                             }
                         }
                     }
@@ -1064,8 +1070,86 @@ async fn run_command(
             }
             let daily_limit = state.cfg.llm.daily_chat_limit;
             let today = Utc::now().date_naive();
+            let ia_provider = jokes::infer_llm_provider(&state.cfg.llm.base_url);
+            if state
+                .ai_cost
+                .is_budget_exceeded_for(today, ia_provider, &state.cfg.llm.model)
+            {
+                state.metrics.record_ai_feature_run(
+                    crate::observability::AiFeature::Ia,
+                    crate::observability::AiFeatureOutcome::Quota,
+                );
+                let pool_ia = state.db.pool().clone();
+                let provider_ia = jokes::infer_llm_provider(&state.cfg.llm.base_url);
+                let model_ia = state.cfg.llm.model.clone();
+                let has_topic_ia = !args.trim().is_empty();
+                tokio::spawn(async move {
+                    let _ = crate::db::llm_cost::record_quota_denial(
+                        &pool_ia,
+                        today,
+                        crate::db::llm_cost::QUOTA_SCOPE_GLOBAL,
+                        0,
+                        "ia",
+                    )
+                    .await;
+                    let _ = crate::features::ai_summary::record_ai_joke_run(
+                        &pool_ia,
+                        crate::features::ai_summary::AiJokeRunRecord {
+                            chat_id: chat_id.0,
+                            provider: provider_ia,
+                            model: &model_ia,
+                            status: "quota_exceeded",
+                            has_topic: has_topic_ia,
+                            latency_ms: 0,
+                            tokens_in: 0,
+                            tokens_out: 0,
+                            error_class: Some("daily_budget"),
+                        },
+                    )
+                    .await;
+                });
+                state.outbound.enqueue_ephemeral_html(
+                    bot,
+                    state,
+                    chat_id,
+                    thread_id,
+                    Some(msg.id),
+                    "Дневной бюджет ИИ-запросов исчерпан. Попробуйте завтра или используйте /anek."
+                        .to_owned(),
+                );
+                return Ok(());
+            }
+            // Check per-user LLM cooldown BEFORE claiming chat command cooldown or DB quota so a
+            // rejected /ia call never pollutes cooldowns or quota counters.
+            if let Some(secs) =
+                jokes::llm_cooldown_remaining(&state.llm_cooldowns, &state.cfg.llm, uid)
+            {
+                state.outbound.enqueue_ephemeral_html(
+                    bot,
+                    state,
+                    chat_id,
+                    thread_id,
+                    Some(msg.id),
+                    format!(
+                        "Подождите еще {} перед следующим ИИ-анекдотом. ⏳",
+                        format_ru_duration_accusative(secs as i64)
+                    ),
+                );
+                return Ok(());
+            }
+            if !acquire_command_cooldown(bot, state, msg, cmd).await? {
+                return Ok(());
+            }
             if daily_limit > 0
-                && state.llm_daily_usage.get(&(chat_id.0, today)).unwrap_or(0) >= daily_limit
+                && !crate::db::llm_cost::try_reserve_quota(
+                    state.db.pool(),
+                    today,
+                    crate::db::llm_cost::QUOTA_SCOPE_CHAT,
+                    chat_id.0,
+                    "ia",
+                    daily_limit,
+                )
+                .await?
             {
                 state.metrics.record_ai_feature_run(
                     crate::observability::AiFeature::Ia,
@@ -1104,55 +1188,6 @@ async fn run_command(
                 );
                 return Ok(());
             }
-            // Check per-user LLM cooldown BEFORE claiming chat command cooldown so a rejected
-            // /ia call never pollutes the chat's global cooldown slot.
-            if let Some(secs) =
-                jokes::llm_cooldown_remaining(&state.llm_cooldowns, &state.cfg.llm, uid)
-            {
-                state.outbound.enqueue_ephemeral_html(
-                    bot,
-                    state,
-                    chat_id,
-                    thread_id,
-                    Some(msg.id),
-                    format!(
-                        "Подождите еще {} перед следующим ИИ-анекдотом. ⏳",
-                        format_ru_duration_accusative(secs as i64)
-                    ),
-                );
-                return Ok(());
-            }
-            if !acquire_command_cooldown(bot, state, msg, cmd).await? {
-                return Ok(());
-            }
-            if daily_limit > 0 {
-                let mut exceeded = false;
-                state
-                    .llm_daily_usage
-                    .entry((chat_id.0, today))
-                    .and_compute_with(|entry| {
-                        let current = entry.map_or(0, |e| e.into_value());
-                        if current >= daily_limit {
-                            exceeded = true;
-                            moka::ops::compute::Op::Nop
-                        } else {
-                            moka::ops::compute::Op::Put(current + 1)
-                        }
-                    });
-                if exceeded {
-                    state.outbound.enqueue_ephemeral_html(
-                        bot,
-                        state,
-                        chat_id,
-                        thread_id,
-                        Some(msg.id),
-                        format!(
-                            "Дневной лимит ИИ-анекдотов в этом чате ({daily_limit}) исчерпан. Попробуйте завтра или используйте /anek."
-                        ),
-                    );
-                    return Ok(());
-                }
-            }
             state
                 .metrics
                 .llm_requests_total
@@ -1167,16 +1202,17 @@ async fn run_command(
                     std::sync::atomic::AtomicBool::new(false);
                 let refund_daily_quota = || {
                     if daily_limit > 0 {
-                        state_c
-                            .llm_daily_usage
-                            .entry((chat_id.0, today))
-                            .and_compute_with(|entry| match entry {
-                                Some(e) if *e.value() > 1 => {
-                                    moka::ops::compute::Op::Put(e.into_value() - 1)
-                                }
-                                Some(_) => moka::ops::compute::Op::Remove,
-                                None => moka::ops::compute::Op::Nop,
-                            });
+                        let pool_ref = state_c.db.pool().clone();
+                        tokio::spawn(async move {
+                            crate::db::llm_cost::refund_quota(
+                                &pool_ref,
+                                today,
+                                crate::db::llm_cost::QUOTA_SCOPE_CHAT,
+                                chat_id.0,
+                                "ia",
+                            )
+                            .await;
+                        });
                     }
                 };
                 let mut draft_req = if is_private_chat && !DRAFT_UNSUPPORTED.load(Ordering::Relaxed)
@@ -1295,6 +1331,7 @@ async fn run_command(
                         .record_ai_feature_run(crate::observability::AiFeature::Ia, ia_outcome);
                 }
                 let pool_ia = state_c.db.pool().clone();
+                let cost_ia = Arc::clone(&state_c.ai_cost);
                 let model_ia = state_c.cfg.llm.model.clone();
                 let has_topic_ia = !topic.trim().is_empty();
                 let meta_for_db = meta.clone();
@@ -1314,6 +1351,35 @@ async fn run_command(
                         },
                     )
                     .await;
+                    if meta_for_db.status != "cooldown" && meta_for_db.status != "not_configured" {
+                        let cost_outcome = match meta_for_db.status {
+                            "ok" => "ok",
+                            "filtered" => "filtered",
+                            _ if meta_for_db.error_class.as_deref() == Some("timeout") => "timeout",
+                            _ if meta_for_db.error_class.as_deref() == Some("ratelimit") => {
+                                "ratelimit"
+                            }
+                            _ => "error",
+                        };
+                        let _ = crate::db::llm_cost::record_llm_call(
+                            &pool_ia,
+                            &cost_ia,
+                            crate::db::llm_cost::LlmCallUsage {
+                                day: Utc::now().date_naive(),
+                                chat_id: chat_id.0,
+                                feature: "ia",
+                                provider: meta_for_db.provider,
+                                model: &model_ia,
+                                outcome: cost_outcome,
+                                plan: "free",
+                                input_tokens: i64::from(meta_for_db.tokens_in),
+                                cached_tokens: 0,
+                                output_tokens: i64::from(meta_for_db.tokens_out),
+                                latency_ms: i64::from(meta_for_db.latency_ms),
+                            },
+                        )
+                        .await;
+                    }
                 });
                 match outcome {
                     AiJokeOutcome::Joke(j) => {
@@ -1354,7 +1420,12 @@ async fn run_command(
                         );
                     }
                     AiJokeOutcome::UpstreamError(err) => {
-                        refund_daily_quota();
+                        // Only refund daily chat quota when the provider did NOT bill tokens
+                        // (e.g. transport error / timeout / 5xx). Prompt-triggered truncated,
+                        // filtered, or too-long responses consumed real tokens and keep quota.
+                        if meta.tokens_in <= 0 && meta.tokens_out <= 0 {
+                            refund_daily_quota();
+                        }
                         state_c
                             .metrics
                             .llm_errors_total
@@ -3789,7 +3860,7 @@ async fn handle_app_command(bot: &AppBot, state: &AppState, msg: &Message) -> Ap
                 )],
                 vec![crate::bot::telegram::share_to_chat_button(&share_id)],
             ]);
-            if let Ok(Some(id)) = crate::bot::telegram::send_user_only_html(
+            match crate::bot::telegram::send_user_only_html(
                 bot,
                 state,
                 chat_id,
@@ -3800,25 +3871,34 @@ async fn handle_app_command(bot: &AppBot, state: &AppState, msg: &Message) -> Ap
             )
             .await
             {
-                crate::bot::telegram::set_share_snapshot_ephemeral_id(
-                    state,
-                    &share_id,
-                    tg_raw::EphemeralMessageId(id.0),
-                );
-                let _ = crate::bot::telegram::schedule_trigger_cleanup(
-                    bot,
-                    state,
-                    chat_id,
-                    None,
-                    Some(msg.id),
-                    std::time::Duration::from_secs(
-                        crate::bot::telegram::TRIGGER_CLEANUP_DELAY_SECS as u64,
-                    ),
-                )
-                .await;
-                return Ok(());
+                Ok(Some(id)) => {
+                    crate::bot::telegram::set_share_snapshot_ephemeral_id(
+                        state,
+                        &share_id,
+                        tg_raw::EphemeralMessageId(id.0),
+                    );
+                    let _ = crate::bot::telegram::schedule_trigger_cleanup(
+                        bot,
+                        state,
+                        chat_id,
+                        None,
+                        Some(msg.id),
+                        std::time::Duration::from_secs(
+                            crate::bot::telegram::TRIGGER_CLEANUP_DELAY_SECS as u64,
+                        ),
+                    )
+                    .await;
+                    return Ok(());
+                }
+                Ok(None) => {
+                    state.share_snapshots.remove(&share_id);
+                }
+                Err(err) => {
+                    tracing::warn!(chat_id = chat_id.0, error = %err, "ephemeral /app delivery failed");
+                    state.share_snapshots.remove(&share_id);
+                    return Ok(());
+                }
             }
-            state.share_snapshots.remove(&share_id);
         }
         state.outbound.enqueue_ephemeral_markup_html(
             bot,
@@ -3865,25 +3945,32 @@ async fn handle_summary_command(bot: &AppBot, state: &AppState, msg: &Message) -
         } else {
             "Вечерние саммари выключены в /settings, а сохраненных выпусков пока нет."
         };
-        if let Some(user) = msg.from.as_ref()
-            && matches!(
-                crate::bot::telegram::send_user_only_html(
-                    bot, state, chat_id, thread_id, user.id.0, reply, None,
-                )
-                .await,
-                Ok(Some(_))
+        if let Some(user) = msg.from.as_ref() {
+            match crate::bot::telegram::send_user_only_html(
+                bot, state, chat_id, thread_id, user.id.0, reply, None,
             )
-        {
-            let _ = crate::bot::telegram::schedule_trigger_cleanup(
-                bot,
-                state,
-                chat_id,
-                None,
-                Some(msg.id),
-                Duration::from_secs(crate::bot::telegram::TRIGGER_CLEANUP_DELAY_SECS as u64),
-            )
-            .await;
-            return Ok(());
+            .await
+            {
+                Ok(Some(_)) => {
+                    let _ = crate::bot::telegram::schedule_trigger_cleanup(
+                        bot,
+                        state,
+                        chat_id,
+                        None,
+                        Some(msg.id),
+                        Duration::from_secs(
+                            crate::bot::telegram::TRIGGER_CLEANUP_DELAY_SECS as u64,
+                        ),
+                    )
+                    .await;
+                    return Ok(());
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(chat_id = chat_id.0, error = %err, "ephemeral /summary empty notice failed");
+                    return Ok(());
+                }
+            }
         }
         state.outbound.enqueue_ephemeral_html(
             bot,
@@ -3921,6 +4008,8 @@ async fn handle_summary_command(bot: &AppBot, state: &AppState, msg: &Message) -
         ]]);
         let total_chunks = chunks.len();
         let mut all_ok = total_chunks > 0;
+        let mut any_sent = false;
+        let mut transport_err = false;
         for (idx, chunk) in chunks.iter().enumerate() {
             let chunk_kb = if idx + 1 == total_chunks {
                 Some(kb.clone())
@@ -3933,6 +4022,7 @@ async fn handle_summary_command(bot: &AppBot, state: &AppState, msg: &Message) -
             .await
             {
                 Ok(Some(id)) => {
+                    any_sent = true;
                     if idx + 1 == total_chunks {
                         crate::bot::telegram::set_share_snapshot_ephemeral_id(
                             state,
@@ -3941,30 +4031,48 @@ async fn handle_summary_command(bot: &AppBot, state: &AppState, msg: &Message) -
                         );
                     }
                 }
-                Ok(None) | Err(_) => {
+                Ok(None) => {
                     state.share_snapshots.remove(&share_id);
                     all_ok = false;
                     break;
                 }
+                Err(err) => {
+                    tracing::warn!(chat_id = chat_id.0, error = %err, "ephemeral /summary delivery failed");
+                    state.share_snapshots.remove(&share_id);
+                    all_ok = false;
+                    transport_err = true;
+                    break;
+                }
             }
         }
-        if all_ok {
-            let _ = crate::bot::telegram::schedule_trigger_cleanup(
-                bot,
-                state,
-                chat_id,
-                None,
-                Some(msg.id),
-                Duration::from_secs(crate::bot::telegram::TRIGGER_CLEANUP_DELAY_SECS as u64),
-            )
-            .await;
+        if all_ok || any_sent || transport_err {
+            if all_ok {
+                let _ = crate::bot::telegram::schedule_trigger_cleanup(
+                    bot,
+                    state,
+                    chat_id,
+                    None,
+                    Some(msg.id),
+                    Duration::from_secs(crate::bot::telegram::TRIGGER_CLEANUP_DELAY_SECS as u64),
+                )
+                .await;
+            }
             return Ok(());
         }
     }
 
-    state
-        .outbound
-        .enqueue_ephemeral_html(bot, state, chat_id, thread_id, Some(msg.id), full_html);
+    if let Err(err) = crate::bot::telegram::send_content_html(
+        bot,
+        state,
+        chat_id,
+        thread_id,
+        Some(msg.id),
+        &full_html,
+    )
+    .await
+    {
+        tracing::warn!(chat_id = chat_id.0, error = %err, "public /summary fallback send failed");
+    }
     Ok(())
 }
 

@@ -85,6 +85,8 @@ timeout_secs = 25
 user_cooldown_secs = 30
 # Per-chat daily request cap for /ia (0 = unlimited; env: LLM_DAILY_CHAT_LIMIT)
 daily_chat_limit = 50
+# Optional global daily metered AI spend fuse in USD (0 = unlimited; env: AI_DAILY_BUDGET_USD)
+daily_budget_usd = 0.0
 
 [reputation]
 # Allowed explicit delta range: [-max_delta .. +max_delta]

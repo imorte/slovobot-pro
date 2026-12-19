@@ -338,16 +338,33 @@ async fn handle_mat_me(bot: &AppBot, state: &AppState, msg: &Message) -> AppResu
     let profile =
         get_user_profanity_profile(state.db.pool(), msg.chat.id.0, user.id.0 as i64).await?;
     let Some(p) = profile else {
-        let _ = send_user_only_html(
+        let empty_msg = "По вам пока нет данных по мату в этом чате. Пишите сообщения, статистика собирается автоматически.";
+        match send_user_only_html(
             bot,
             state,
             msg.chat.id,
             msg.thread_id,
             user.id.0,
-            "По вам пока нет данных по мату в этом чате. Пишите сообщения, статистика собирается автоматически.",
+            empty_msg,
             None,
         )
-        .await;
+        .await
+        {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                state.outbound.enqueue_ephemeral_html(
+                    bot,
+                    state,
+                    msg.chat.id,
+                    msg.thread_id,
+                    Some(msg.id),
+                    empty_msg.to_owned(),
+                );
+            }
+            Err(err) => {
+                warn!(chat_id = msg.chat.id.0, error = %err, "ephemeral /mat me empty notice failed");
+            }
+        }
         return Ok(());
     };
 
@@ -410,7 +427,23 @@ async fn handle_mat_me(bot: &AppBot, state: &AppState, msg: &Message) -> AppResu
                 tg_raw::EphemeralMessageId(sent_id.0),
             );
         }
-        Ok(None) | Err(_) => {
+        Ok(None) => {
+            state.share_snapshots.remove(&share_id);
+            if let Err(err) = send_content_html(
+                bot,
+                state,
+                msg.chat.id,
+                msg.thread_id,
+                Some(msg.id),
+                &public_html,
+            )
+            .await
+            {
+                warn!(chat_id = msg.chat.id.0, error = %err, "public /mat me fallback failed");
+            }
+        }
+        Err(err) => {
+            warn!(chat_id = msg.chat.id.0, error = %err, "ephemeral /mat me send failed");
             state.share_snapshots.remove(&share_id);
         }
     }
@@ -507,12 +540,21 @@ pub async fn send_weekly_mat_quiz(
                 .iter()
                 .map(|(_, l)| InputPollOption::new(l.clone()))
                 .collect();
+            let legacy_explanation: String = if data.winner_indices.len() > 1 {
+                data.winner_explanation
+                    .replace("засчитаны все лидеры!", "при ничьей засчитан первый лидер.")
+                    .chars()
+                    .take(200)
+                    .collect()
+            } else {
+                data.winner_explanation.chars().take(200).collect()
+            };
             let mut fallback = bot
                 .send_poll(chat_id, "🤬 Кто главный сапожник недели?", legacy_options)
                 .type_(PollType::Quiz)
                 .is_anonymous(false)
                 .correct_option_id(correct_id)
-                .explanation(data.winner_explanation)
+                .explanation(legacy_explanation.clone())
                 .open_period(300);
             if let Some(tid) = thread_id {
                 fallback = fallback.message_thread_id(tid);
@@ -528,6 +570,7 @@ pub async fn send_weekly_mat_quiz(
                         .type_(PollType::Quiz)
                         .is_anonymous(false)
                         .correct_option_id(correct_id)
+                        .explanation(legacy_explanation)
                         .open_period(300)
                         .await?;
                     Ok(true)

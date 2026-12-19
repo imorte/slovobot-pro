@@ -490,6 +490,31 @@ async fn open_tag_vote(
     Ok(())
 }
 
+async fn reply_user_only_or_ephemeral(
+    bot: &AppBot,
+    state: &AppState,
+    msg: &Message,
+    user_id: u64,
+    html: &str,
+) {
+    match send_user_only_html(bot, state, msg.chat.id, msg.thread_id, user_id, html, None).await {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            state.outbound.enqueue_ephemeral_html(
+                bot,
+                state,
+                msg.chat.id,
+                msg.thread_id,
+                Some(msg.id),
+                html.to_owned(),
+            );
+        }
+        Err(err) => {
+            warn!(chat_id = msg.chat.id.0, error = %err, "ephemeral /tag hint failed");
+        }
+    }
+}
+
 /// `/tag <текст>` (in reply to a message): propose a member tag via chat vote.
 pub async fn handle_tag_command(
     bot: &AppBot,
@@ -531,53 +556,45 @@ pub async fn handle_tag_command(
         .reply_to_message()
         .filter(|r| r.forum_topic_created().is_none() && msg.thread_id.map(|t| t.0) != Some(r.id))
     else {
-        let _ = send_user_only_html(
+        reply_user_only_or_ephemeral(
             bot,
             state,
-            msg.chat.id,
-            msg.thread_id,
+            msg,
             proposer.id.0,
             "Ответьте командой <code>/tag Текст тега</code> на сообщение участника (до 16 символов, без эмодзи).",
-            None,
         )
         .await;
         return Ok(());
     };
     let Some(target) = reply.from.as_ref() else {
-        let _ = send_user_only_html(
+        reply_user_only_or_ephemeral(
             bot,
             state,
-            msg.chat.id,
-            msg.thread_id,
+            msg,
             proposer.id.0,
             "Не удалось определить автора сообщения.",
-            None,
         )
         .await;
         return Ok(());
     };
     if target.is_bot {
-        let _ = send_user_only_html(
+        reply_user_only_or_ephemeral(
             bot,
             state,
-            msg.chat.id,
-            msg.thread_id,
+            msg,
             proposer.id.0,
             "Ботам теги через голосование не назначаются.",
-            None,
         )
         .await;
         return Ok(());
     }
     if target.id == proposer.id {
-        let _ = send_user_only_html(
+        reply_user_only_or_ephemeral(
             bot,
             state,
-            msg.chat.id,
-            msg.thread_id,
+            msg,
             proposer.id.0,
             "Предложить тег самому себе нельзя, попросите кого-нибудь из чата.",
-            None,
         )
         .await;
         return Ok(());
@@ -586,16 +603,8 @@ pub async fn handle_tag_command(
     let proposed_tag = match validate_tag_text(args) {
         Ok(t) => t,
         Err(reason) => {
-            let _ = send_user_only_html(
-                bot,
-                state,
-                msg.chat.id,
-                msg.thread_id,
-                proposer.id.0,
-                &escape_html(reason),
-                None,
-            )
-            .await;
+            reply_user_only_or_ephemeral(bot, state, msg, proposer.id.0, &escape_html(reason))
+                .await;
             return Ok(());
         }
     };
@@ -603,14 +612,12 @@ pub async fn handle_tag_command(
     let target_member = match check_bot_and_target(bot, state, msg.chat.id.0, target.id.0).await {
         Ok(m) => m,
         Err(err) => {
-            let _ = send_user_only_html(
+            reply_user_only_or_ephemeral(
                 bot,
                 state,
-                msg.chat.id,
-                msg.thread_id,
+                msg,
                 proposer.id.0,
                 &escape_html(&err.user_message()),
-                None,
             )
             .await;
             return Ok(());
@@ -697,14 +704,12 @@ pub async fn handle_untag_command(bot: &AppBot, state: &AppState, msg: &Message)
     let target_member = match check_bot_and_target(bot, state, msg.chat.id.0, target.id.0).await {
         Ok(m) => m,
         Err(err) => {
-            let _ = send_user_only_html(
+            reply_user_only_or_ephemeral(
                 bot,
                 state,
-                msg.chat.id,
-                msg.thread_id,
+                msg,
                 caller.id.0,
                 &escape_html(&err.user_message()),
-                None,
             )
             .await;
             return Ok(());

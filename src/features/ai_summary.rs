@@ -27,8 +27,10 @@ use crate::config::{LlmConfig, SummaryConfig};
 use crate::http::read_response_bytes_limited;
 
 const MAX_SUMMARY_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
-const MAX_SUMMARY_RAW_OUTPUT_CHARS: usize = 1800;
-const MAX_SUMMARY_RENDERED_UTF16: usize = 2200;
+const MAX_SUMMARY_RAW_OUTPUT_CHARS: usize = 2600;
+const MAX_SUMMARY_RENDERED_UTF16: usize = 2800;
+const MAX_TOPIC_TEXT_CHARS: usize = 800;
+const MAX_QUOTE_TEXT_CHARS: usize = 340;
 static RAW_LINK_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:https?://|t\.me/|www\.)[^\s<>()]+").expect("valid link regex")
 });
@@ -637,6 +639,16 @@ pub fn prepare_transcript(
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
+pub struct SummaryProviderAttempt {
+    pub provider: &'static str,
+    pub model: String,
+    pub outcome: &'static str,
+    pub tokens_in: i32,
+    pub tokens_out: i32,
+    pub latency_ms: i32,
+}
+
+#[derive(Debug, Clone)]
 pub struct AiSummaryResult {
     /// Готовый безопасный HTML (только escape_html + буллиты •).
     pub html_section: Option<String>,
@@ -650,6 +662,8 @@ pub struct AiSummaryResult {
     pub latency_ms: i32,
     pub error_class: Option<String>,
     pub oauth_needs_relogin: bool,
+    /// Exact per-provider HTTP attempts actually executed (empty when LLM was skipped).
+    pub attempts: Vec<SummaryProviderAttempt>,
 }
 
 // ---------------------------------------------------------------------------
@@ -677,6 +691,73 @@ fn truncate_with_ellipsis(s: &str, max: usize) -> String {
     let mut out = truncate_chars(s, max.saturating_sub(1));
     out.push('…');
     out
+}
+
+/// Soft prose truncation that never slices mid-word or on decimals/versions/URLs (`12.50`, `v1.10`,
+/// `main.rs`, `example.com`). Prefers the last complete sentence boundary (`.`, `!`, `?`, `…`
+/// followed by whitespace, closing quote/paren, or end-of-string) in the upper 40% of `max`;
+/// otherwise trims cleanly to the last word boundary and appends `…`.
+fn truncate_at_sentence_or_word(s: &str, max: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max {
+        return trimmed.to_owned();
+    }
+    if max <= 1 {
+        return "…".to_owned();
+    }
+    let slice = truncate_chars(trimmed, max);
+    let min_sentence_chars = (max * 3) / 5;
+    let all_chars: Vec<char> = trimmed.chars().collect();
+    let chars: Vec<(usize, char)> = slice.char_indices().collect();
+    let mut last_sentence_byte: Option<usize> = None;
+    for (idx, &(byte_pos, ch)) in chars.iter().enumerate() {
+        if idx >= min_sentence_chars && matches!(ch, '.' | '!' | '?' | '…') {
+            // Inspect `all_chars` (full source, not truncated `slice`) so a cut landing right
+            // on the dot of `12.50`, `v1.10`, or `main.rs` is never mistaken for end-of-string.
+            let next_char = all_chars.get(idx + 1).copied();
+            let boundary_after = match next_char {
+                None => true,
+                Some(nc) if nc.is_whitespace() => true,
+                Some('»' | ')' | ']' | '"') => all_chars
+                    .get(idx + 2)
+                    .map(|c2| c2.is_whitespace())
+                    .unwrap_or(true),
+                Some(_) => false,
+            };
+            if boundary_after {
+                let end = match next_char {
+                    Some('»' | ')' | ']' | '"') => chars
+                        .get(idx + 1)
+                        .map(|&(pos, c)| pos + c.len_utf8())
+                        .unwrap_or(byte_pos + ch.len_utf8()),
+                    _ => byte_pos + ch.len_utf8(),
+                };
+                last_sentence_byte = Some(end);
+            }
+        }
+    }
+    if let Some(end) = last_sentence_byte {
+        return slice[..end].trim_end().to_owned();
+    }
+    let limit = truncate_chars(trimmed, max.saturating_sub(1));
+    let min_word_chars = max / 2;
+    let mut last_space_byte: Option<usize> = None;
+    for (idx, (byte_pos, ch)) in limit.char_indices().enumerate() {
+        if idx >= min_word_chars && ch.is_whitespace() {
+            last_space_byte = Some(byte_pos);
+        }
+    }
+    let base = match last_space_byte {
+        Some(pos) => limit[..pos].trim_end_matches(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ',' | ';' | ':' | '(' | '[' | '-' | '\u{2014}' | '\u{2013}' | '«' | '"'
+                )
+        }),
+        None => limit.trim_end(),
+    };
+    format!("{base}…")
 }
 
 fn sanitize_speaker_name(raw: &str) -> String {
@@ -1284,7 +1365,7 @@ fn daily_summary_instructions() -> String {
            \"topics\": [\n\
              {\n\
                \"title\": \"Короткий заголовок на 2-6 слов без точки и двоеточия\",\n\
-               \"text\": \"Абзац из 1-3 живых предложений без буллитов и ссылок.\",\n\
+               \"text\": \"Абзац из 1-3 живых законченных предложений (до 500 символов) без буллитов и ссылок.\",\n\
                \"anchor_id\": 12,\n\
                \"evidence_ids\": [12, 15]\n\
              }\n\
@@ -1473,7 +1554,7 @@ fn render_structured_summary_html(
         accepted_evidence.push(valid_ev);
 
         let title_escaped = escape_html(&truncate_chars(&title, 70));
-        let text_escaped = escape_html(&truncate_with_ellipsis(&text, 420));
+        let text_escaped = escape_html(&truncate_at_sentence_or_word(&text, MAX_TOPIC_TEXT_CHARS));
         let heading = if let Some(url) = supergroup_message_link(
             chat_id,
             anchor.tg_message_id,
@@ -1510,9 +1591,10 @@ fn render_structured_summary_html(
         if stripped.is_empty() {
             return None;
         }
-        let safe_quote = escape_html(&RAW_LINK_RE.replace_all(
-            &truncate_with_ellipsis(stripped, 220).replace('@', "＠"),
-            "[ссылка]",
+        let defanged = RAW_LINK_RE.replace_all(stripped, "[ссылка]");
+        let safe_quote = escape_html(&truncate_at_sentence_or_word(
+            &defanged.replace('@', "＠"),
+            MAX_QUOTE_TEXT_CHARS,
         ));
         let safe_author = escape_html(&entry.author);
         let attr = if let Some(url) = supergroup_message_link(
@@ -1542,7 +1624,14 @@ fn render_structured_summary_html(
     let mut used = quote_len;
     for blk in accepted_blocks {
         let cost = blk.encode_utf16().count() + usize::from(!final_blocks.is_empty()) * 2;
-        if used + cost > MAX_SUMMARY_RENDERED_UTF16 && !final_blocks.is_empty() {
+        if used + cost > MAX_SUMMARY_RENDERED_UTF16 {
+            if !final_blocks.is_empty() {
+                break;
+            }
+            if blk.encode_utf16().count() <= MAX_SUMMARY_RENDERED_UTF16 {
+                final_blocks.push(blk);
+                return Some(final_blocks.join("\n\n"));
+            }
             break;
         }
         used += cost;
@@ -1550,6 +1639,9 @@ fn render_structured_summary_html(
     }
     if let Some(qb) = quote_block {
         final_blocks.push(qb);
+    }
+    if final_blocks.is_empty() {
+        return None;
     }
     Some(final_blocks.join("\n\n"))
 }
@@ -1638,6 +1730,48 @@ fn summary_direct_http() -> &'static reqwest::Client {
             .build()
             .expect("summary direct HTTP client must build")
     })
+}
+
+/// Resolves a cached Stage 1 HTTP client.
+/// - When `proxy` is `None`/empty: returns the direct `.no_proxy()` singleton.
+/// - When `proxy` is set: caches the built `reqwest::Client` keyed by proxy URL for connection reuse
+///   and FAILS CLOSED (`Err("proxy_config")`) if the URL is invalid (never silently bypassing proxy).
+fn resolve_summary_stage1_client(proxy: Option<&str>) -> Result<reqwest::Client, &'static str> {
+    let Some(raw) = proxy.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(summary_direct_http().clone());
+    };
+    static CACHED: OnceLock<std::sync::Mutex<Option<(String, reqwest::Client)>>> = OnceLock::new();
+    let lock = CACHED.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cached_url, client)) = guard.as_ref()
+        && cached_url == raw
+    {
+        return Ok(client.clone());
+    }
+    let p = reqwest::Proxy::all(raw).map_err(|err| {
+        warn!(error = %err.without_url(), "invalid SUMMARY_PROXY URL; refusing fail-open bypass");
+        "proxy_config"
+    })?;
+    let client = reqwest::Client::builder()
+        .proxy(p)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|err| {
+            warn!(error = %err.without_url(), "failed building SUMMARY_PROXY client; refusing fail-open bypass");
+            "proxy_config"
+        })?;
+    *guard = Some((raw.to_owned(), client.clone()));
+    Ok(client)
+}
+
+fn outcome_from_error_code(code: &str) -> &'static str {
+    match code {
+        "timeout" => "timeout",
+        "http_429" | "quota" => "ratelimit",
+        "safety" => "filtered",
+        _ => "error",
+    }
 }
 
 /// Infers the summary provider label from base URL and model name.
@@ -1800,6 +1934,22 @@ struct OpenAiCompatResult {
     tokens_out: i32,
 }
 
+struct OpenAiCompatErr {
+    code: &'static str,
+    tokens_in: i32,
+    tokens_out: i32,
+}
+
+impl OpenAiCompatErr {
+    const fn no_tokens(code: &'static str) -> Self {
+        Self {
+            code,
+            tokens_in: 0,
+            tokens_out: 0,
+        }
+    }
+}
+
 /// Builds OpenAI-compatible `chat/completions` JSON body.
 /// Omits `temperature` for Gemini 4-line models (which ignore custom temperature),
 /// sets `response_format: json_object`, and omits `reasoning_effort` when `None`/empty/`"none"`.
@@ -1843,9 +1993,10 @@ async fn run_openai_compatible_stage(
     instructions: &str,
     wrapped: &str,
     timeout: Duration,
-) -> Result<OpenAiCompatResult, &'static str> {
+) -> Result<OpenAiCompatResult, OpenAiCompatErr> {
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
-    let is_gemini = infer_summary_provider(base_url, model) == "gemini";
+    let provider_label = infer_summary_provider(base_url, model);
+    let is_gemini = provider_label == "gemini";
     let body = openai_compat_chat_body(model, effort, is_gemini, max_tokens, instructions, wrapped);
     let resp = http
         .post(&url)
@@ -1856,44 +2007,37 @@ async fn run_openai_compatible_stage(
         .await
         .map_err(|e| {
             let is_timeout = e.is_timeout();
-            debug!(error = %e.without_url(), "openai-compatible summary request failed");
-            if is_timeout { "timeout" } else { "network" }
+            let is_connect = e.is_connect();
+            warn!(
+                provider = provider_label,
+                model,
+                is_timeout,
+                is_connect,
+                error = %e.without_url(),
+                "openai-compatible summary request failed"
+            );
+            OpenAiCompatErr::no_tokens(if is_timeout { "timeout" } else { "network" })
         })?;
     let status = resp.status();
     let Some(bytes) = read_response_bytes_limited(resp, MAX_SUMMARY_RESPONSE_BYTES).await else {
-        return Err("response_too_large");
+        return Err(OpenAiCompatErr::no_tokens("response_too_large"));
     };
     if !status.is_success() {
-        debug!(
+        warn!(
+            provider = provider_label,
+            model,
             status = status.as_u16(),
             "openai-compatible summary non-2xx"
         );
-        return Err(match status.as_u16() {
+        return Err(OpenAiCompatErr::no_tokens(match status.as_u16() {
             429 => "http_429",
             401 => "http_401",
             s if s >= 500 => "http_5xx",
             _ => "http_4xx",
-        });
+        }));
     }
-    let parsed: Value = serde_json::from_slice(&bytes).map_err(|_| "invalid_json")?;
-    let finish_reason = parsed
-        .pointer("/choices/0/finish_reason")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if finish_reason.eq_ignore_ascii_case("length") {
-        return Err("truncated");
-    }
-    if finish_reason.eq_ignore_ascii_case("content_filter")
-        || finish_reason.eq_ignore_ascii_case("safety")
-    {
-        return Err("safety");
-    }
-    let content = parsed
-        .pointer("/choices/0/message/content")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_owned();
+    let parsed: Value =
+        serde_json::from_slice(&bytes).map_err(|_| OpenAiCompatErr::no_tokens("invalid_json"))?;
     let tokens_in = parsed
         .pointer("/usage/prompt_tokens")
         .and_then(Value::as_i64)
@@ -1904,8 +2048,38 @@ async fn run_openai_compatible_stage(
         .and_then(Value::as_i64)
         .unwrap_or(0)
         .clamp(0, i64::from(i32::MAX)) as i32;
+    let finish_reason = parsed
+        .pointer("/choices/0/finish_reason")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if finish_reason.eq_ignore_ascii_case("length") {
+        return Err(OpenAiCompatErr {
+            code: "truncated",
+            tokens_in,
+            tokens_out,
+        });
+    }
+    if finish_reason.eq_ignore_ascii_case("content_filter")
+        || finish_reason.eq_ignore_ascii_case("safety")
+    {
+        return Err(OpenAiCompatErr {
+            code: "safety",
+            tokens_in,
+            tokens_out,
+        });
+    }
+    let content = parsed
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_owned();
     if content.is_empty() {
-        return Err("empty");
+        return Err(OpenAiCompatErr {
+            code: "empty",
+            tokens_in,
+            tokens_out,
+        });
     }
     Ok(OpenAiCompatResult {
         content,
@@ -2205,6 +2379,7 @@ async fn generate_daily_ai_summary_inner(
                 latency_ms: started.elapsed().as_millis() as i32,
                 error_class: Some("db".to_owned()),
                 oauth_needs_relogin: false,
+                attempts: Vec::new(),
             };
         }
     };
@@ -2231,6 +2406,7 @@ async fn generate_daily_ai_summary_inner(
             latency_ms: started.elapsed().as_millis() as i32,
             error_class: None,
             oauth_needs_relogin: false,
+            attempts: Vec::new(),
         };
     }
 
@@ -2254,6 +2430,7 @@ async fn generate_daily_ai_summary_inner(
     let mut provider: &'static str = "local";
     let mut model = "local".to_owned();
     let mut effort = "none".to_owned();
+    let mut attempts: Vec<SummaryProviderAttempt> = Vec::new();
 
     let direct_base_url = summary_cfg
         .base_url
@@ -2267,7 +2444,6 @@ async fn generate_daily_ai_summary_inner(
         if quota_exceeded {
             err_class = Some("quota");
         } else {
-            openai_attempted = true;
             let inferred = infer_summary_provider(base_url, &summary_cfg.model);
             let effective_effort = if inferred == "gemini"
                 && considered >= 300
@@ -2284,55 +2460,92 @@ async fn generate_daily_ai_summary_inner(
             } else {
                 8_192
             };
-            let first = run_openai_compatible_stage(
-                summary_direct_http(),
-                base_url,
-                &summary_cfg.api_key,
-                &summary_cfg.model,
-                Some(effective_effort),
-                max_tokens,
-                &instructions,
-                &wrapped,
-                timeout,
-            )
-            .await;
-            let stage_res = match first {
-                Err("truncated") => {
-                    tracing::info!(
-                        event = "ai_truncated",
-                        provider = inferred,
-                        model = %summary_cfg.model,
-                        chat_id,
-                        "ai summary response truncated (finish_reason=length); retrying with higher max_tokens"
-                    );
-                    run_openai_compatible_stage(
-                        summary_direct_http(),
+            match resolve_summary_stage1_client(summary_cfg.proxy.as_deref()) {
+                Err(code) => {
+                    any_provider_failed = true;
+                    err_class = Some(code);
+                }
+                Ok(stage1_http) => {
+                    openai_attempted = true;
+                    let t1 = Instant::now();
+                    let first = run_openai_compatible_stage(
+                        &stage1_http,
                         base_url,
                         &summary_cfg.api_key,
                         &summary_cfg.model,
-                        Some("low"),
-                        12_000,
+                        Some(effective_effort),
+                        max_tokens,
                         &instructions,
                         &wrapped,
                         timeout,
                     )
-                    .await
-                }
-                other => other,
-            };
-            match stage_res {
-                Ok(res) => {
-                    final_text = Some(res.content);
-                    tokens_in = res.tokens_in;
-                    tokens_out = res.tokens_out;
-                    provider = inferred;
-                    model = summary_cfg.model.clone();
-                    effort = effective_effort.to_owned();
-                    primary_succeeded = true;
-                }
-                Err(code) => {
-                    any_provider_failed = true;
-                    err_class = Some(code);
+                    .await;
+                    let first_ms = t1.elapsed().as_millis() as i32;
+                    let stage_res = match first {
+                        Err(err) if err.code == "truncated" => {
+                            attempts.push(SummaryProviderAttempt {
+                                provider: inferred,
+                                model: summary_cfg.model.clone(),
+                                outcome: "error",
+                                tokens_in: err.tokens_in,
+                                tokens_out: err.tokens_out,
+                                latency_ms: first_ms,
+                            });
+                            tracing::info!(
+                                event = "ai_truncated",
+                                provider = inferred,
+                                model = %summary_cfg.model,
+                                chat_id,
+                                "ai summary response truncated (finish_reason=length); retrying with higher max_tokens"
+                            );
+                            let t2 = Instant::now();
+                            let retry = run_openai_compatible_stage(
+                                &stage1_http,
+                                base_url,
+                                &summary_cfg.api_key,
+                                &summary_cfg.model,
+                                Some("low"),
+                                12_000,
+                                &instructions,
+                                &wrapped,
+                                timeout,
+                            )
+                            .await;
+                            (retry, t2.elapsed().as_millis() as i32)
+                        }
+                        other => (other, first_ms),
+                    };
+                    match stage_res {
+                        (Ok(res), call_ms) => {
+                            attempts.push(SummaryProviderAttempt {
+                                provider: inferred,
+                                model: summary_cfg.model.clone(),
+                                outcome: "ok",
+                                tokens_in: res.tokens_in,
+                                tokens_out: res.tokens_out,
+                                latency_ms: call_ms,
+                            });
+                            final_text = Some(res.content);
+                            tokens_in = res.tokens_in;
+                            tokens_out = res.tokens_out;
+                            provider = inferred;
+                            model = summary_cfg.model.clone();
+                            effort = effective_effort.to_owned();
+                            primary_succeeded = true;
+                        }
+                        (Err(err), call_ms) => {
+                            attempts.push(SummaryProviderAttempt {
+                                provider: inferred,
+                                model: summary_cfg.model.clone(),
+                                outcome: outcome_from_error_code(err.code),
+                                tokens_in: err.tokens_in,
+                                tokens_out: err.tokens_out,
+                                latency_ms: call_ms,
+                            });
+                            any_provider_failed = true;
+                            err_class = Some(err.code);
+                        }
+                    }
                 }
             }
         }
@@ -2344,12 +2557,21 @@ async fn generate_daily_ai_summary_inner(
             err_class = Some("oauth_relogin");
         } else {
             openai_attempted = true;
+            let t1 = Instant::now();
             match run_openai_stage(store, summary_cfg, &instructions, &wrapped, timeout).await {
                 OpenAiStageOutcome::Success {
                     text,
                     tokens_in: tin,
                     tokens_out: tout,
                 } => {
+                    attempts.push(SummaryProviderAttempt {
+                        provider: "openai",
+                        model: summary_cfg.model.clone(),
+                        outcome: "ok",
+                        tokens_in: tin,
+                        tokens_out: tout,
+                        latency_ms: t1.elapsed().as_millis() as i32,
+                    });
                     final_text = Some(text);
                     tokens_in = tin;
                     tokens_out = tout;
@@ -2359,13 +2581,20 @@ async fn generate_daily_ai_summary_inner(
                     primary_succeeded = true;
                 }
                 OpenAiStageOutcome::NeedsRelogin => {
+                    attempts.push(SummaryProviderAttempt {
+                        provider: "openai",
+                        model: summary_cfg.model.clone(),
+                        outcome: "error",
+                        tokens_in: 0,
+                        tokens_out: 0,
+                        latency_ms: t1.elapsed().as_millis() as i32,
+                    });
                     oauth_needs_relogin = true;
                     any_provider_failed = true;
                     err_class = Some("oauth_relogin");
                 }
                 OpenAiStageOutcome::Retryable(code) | OpenAiStageOutcome::Hard(code) => {
-                    any_provider_failed = true;
-                    err_class = Some(match code.as_str() {
+                    let mapped = match code.as_str() {
                         "http_401" => "http_401",
                         "http_429" => "http_429",
                         "http_5xx" => "http_5xx",
@@ -2375,7 +2604,17 @@ async fn generate_daily_ai_summary_inner(
                         "empty" => "empty",
                         "oauth_read" => "oauth_read",
                         _ => "openai_error",
+                    };
+                    attempts.push(SummaryProviderAttempt {
+                        provider: "openai",
+                        model: summary_cfg.model.clone(),
+                        outcome: outcome_from_error_code(mapped),
+                        tokens_in: 0,
+                        tokens_out: 0,
+                        latency_ms: t1.elapsed().as_millis() as i32,
                     });
+                    any_provider_failed = true;
+                    err_class = Some(mapped);
                 }
             }
         }
@@ -2388,6 +2627,9 @@ async fn generate_daily_ai_summary_inner(
         && summary_cfg.allow_fallback_provider
         && !llm_cfg.api_key.trim().is_empty()
     {
+        let t2 = Instant::now();
+        let fb_provider =
+            infer_summary_provider(llm_cfg.base_url.trim(), &summary_cfg.fallback_model);
         match run_openai_compatible_stage(
             http_default,
             llm_cfg.base_url.trim(),
@@ -2402,18 +2644,37 @@ async fn generate_daily_ai_summary_inner(
         .await
         {
             Ok(res) => {
+                attempts.push(SummaryProviderAttempt {
+                    provider: fb_provider,
+                    model: summary_cfg.fallback_model.clone(),
+                    outcome: "ok",
+                    tokens_in: res.tokens_in,
+                    tokens_out: res.tokens_out,
+                    latency_ms: t2.elapsed().as_millis() as i32,
+                });
                 final_text = Some(res.content);
                 tokens_in = res.tokens_in;
                 tokens_out = res.tokens_out;
-                provider = "zai";
+                provider = fb_provider;
                 model = summary_cfg.fallback_model.clone();
                 effort = "low".to_owned();
             }
-            Err(code) => {
+            Err(err) => {
+                attempts.push(SummaryProviderAttempt {
+                    provider: fb_provider,
+                    model: summary_cfg.fallback_model.clone(),
+                    outcome: outcome_from_error_code(err.code),
+                    tokens_in: err.tokens_in,
+                    tokens_out: err.tokens_out,
+                    latency_ms: t2.elapsed().as_millis() as i32,
+                });
                 any_provider_failed = true;
-                warn!(error_class = code, "ai summary: fallback provider failed");
+                warn!(
+                    error_class = err.code,
+                    "ai summary: fallback provider failed"
+                );
                 if err_class.is_none() {
-                    err_class = Some(code);
+                    err_class = Some(err.code);
                 }
             }
         }
@@ -2462,6 +2723,7 @@ async fn generate_daily_ai_summary_inner(
         latency_ms,
         error_class: err_class.map(str::to_owned),
         oauth_needs_relogin,
+        attempts,
     }
 }
 
@@ -2995,5 +3257,47 @@ mod tests {
         let html_no_fwd =
             render_structured_summary_html(fwd_quote_json, &pack, -1001987654321).unwrap();
         assert!(!html_no_fwd.contains("Цитата дня"));
+    }
+
+    #[test]
+    fn soft_prose_truncation_keeps_complete_sentences_and_never_cuts_mid_word() {
+        let short = "Первое предложение. Второе предложение.";
+        assert_eq!(truncate_at_sentence_or_word(short, 100), short);
+
+        let two_sentences = "Первое длинное предложение о боте и его настройках. Второе длинное предложение про гитару и мастера.";
+        assert_eq!(
+            truncate_at_sentence_or_word(two_sentences, 70),
+            "Первое длинное предложение о боте и его настройках."
+        );
+
+        let with_version =
+            "Обновили бот до v1.10.0 с ценой 12.50 и файлом main.rs для новой аналитики чата";
+        let trimmed_v = truncate_at_sentence_or_word(with_version, 45);
+        assert!(trimmed_v.ends_with('…'));
+        assert!(!trimmed_v.ends_with("v1."));
+        assert!(!trimmed_v.ends_with("12."));
+        assert!(trimmed_v.chars().count() <= 45);
+
+        // Edge case: `max` lands EXACTLY on the dot of `12.50`!
+        let exact_dot = "Обновили бот с ценой 12.50 за штуку";
+        let dot_pos = exact_dot.chars().position(|c| c == '.').unwrap() + 1; // ends at "12."
+        let trimmed_dot = truncate_at_sentence_or_word(exact_dot, dot_pos);
+        assert!(trimmed_dot.ends_with('…'));
+        assert!(!trimmed_dot.ends_with("12."));
+
+        let no_period = "Очень длинная фраза без единой точки про рейтинг матершинников с процентом мата к обычным словам";
+        let trimmed = truncate_at_sentence_or_word(no_period, 55);
+        assert!(trimmed.ends_with('…'));
+        assert!(!trimmed.ends_with(" …"));
+        assert!(trimmed.chars().count() <= 55);
+        let prefix = trimmed.trim_end_matches('…');
+        assert!(
+            no_period.starts_with(prefix)
+                && no_period[prefix.len()..].starts_with(|c: char| c.is_whitespace())
+        );
+
+        let emoji_html = "Тест <tag> & 🚀🔥 очень длинная строка без пробелов_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+        let safe = escape_html(&truncate_at_sentence_or_word(emoji_html, 40));
+        assert!(safe.contains("&lt;tag&gt; &amp;"));
     }
 }

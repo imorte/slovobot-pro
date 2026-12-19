@@ -307,29 +307,6 @@ async fn retry_bot_membership(state: &AppState, chat_id: i64, seq: Option<u64>) 
     Ok(())
 }
 
-#[cfg(feature = "fun")]
-fn remap_llm_daily_usage(state: &AppState, old_chat_id: i64, new_chat_id: i64) {
-    let stale_dates: Vec<chrono::NaiveDate> = state
-        .llm_daily_usage
-        .iter()
-        .filter(|(k, _)| k.0 == old_chat_id)
-        .map(|(k, _)| k.1)
-        .collect();
-    for date in stale_dates {
-        let old_key = (old_chat_id, date);
-        let Some(count) = state.llm_daily_usage.remove(&old_key) else {
-            continue;
-        };
-        state
-            .llm_daily_usage
-            .entry((new_chat_id, date))
-            .and_compute_with(|entry| {
-                let current = entry.map_or(0, |e| e.into_value());
-                moka::ops::compute::Op::Put(current + count)
-            });
-    }
-}
-
 pub(crate) async fn handle_chat_migration(
     state: &AppState,
     old_chat_id: i64,
@@ -386,8 +363,6 @@ pub(crate) async fn handle_chat_migration(
         state.active_nofuck.remove(&(old_chat_id, uid));
         state.active_nofuck.insert((new_chat_id, uid));
     }
-    #[cfg(feature = "fun")]
-    remap_llm_daily_usage(state, old_chat_id, new_chat_id);
     Ok(())
 }
 

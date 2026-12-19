@@ -123,6 +123,7 @@ Try it · Open `/help` for the module menu with quick-launch buttons, `/app` for
 | `/stat` | Stats | Everyone | Group activity summary with period tabs (Today, 7d, 30d, All time) and Top Members. |
 | `/me` | Stats | Everyone | Your personal stats in this group (with a PNG card button), or across shared groups in DM. |
 | `/top` | Stats | Everyone | Top 20 frequent words in the group with period tabs (or your personal lexicon in DM). |
+| `/mat` | Stats | Everyone | Group profanity leaderboard by share, count, or cleanest speaker (`/mat me`, `/mat quiz`). |
 | `/rating` | Reputation | Everyone | Group reputation leaderboard. |
 | `/rating_commands` | Reputation | Everyone | View or configure custom reputation words and emoji reactions. |
 | `/rating_switch` | Reputation | Admin | Toggle reputation reply notifications in the chat. |

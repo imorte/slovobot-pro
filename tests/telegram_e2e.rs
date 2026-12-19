@@ -115,7 +115,7 @@ impl TestContext {
             anekdot_base_url: mock.url().to_string().into(),
             anek_searches: slovobot_pro::features::jokes::anek_search_cache(),
             llm_cooldowns: Cache::new(100),
-            llm_daily_usage: Cache::new(100),
+            ai_cost: Arc::new(slovobot_pro::db::llm_cost::LlmCostTracker::in_memory(0.0)),
             command_cooldowns,
             dm_forward_batches: Default::default(),
             command_tasks: Default::default(),

@@ -31,8 +31,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
-#[cfg(feature = "fun")]
-use chrono::NaiveDate;
 use dashmap::{DashMap, DashSet};
 use moka::sync::Cache as SyncCache;
 use teloxide::adaptors::Throttle;
@@ -123,8 +121,7 @@ pub struct AppState {
     pub anek_searches: SyncCache<String, Arc<AnekSearchEntry>>,
     #[cfg(feature = "fun")]
     pub llm_cooldowns: SyncCache<i64, Instant>,
-    #[cfg(feature = "fun")]
-    pub llm_daily_usage: SyncCache<(i64, NaiveDate), u32>,
+    pub ai_cost: Arc<crate::db::llm_cost::LlmCostTracker>,
     pub command_cooldowns: cooldowns::CommandCooldowns,
     #[cfg(feature = "quotes")]
     pub dm_forward_batches: Arc<DashMap<(i64, i64), quote_handler::PendingForwardBatch>>,

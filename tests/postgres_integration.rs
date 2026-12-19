@@ -1770,7 +1770,7 @@ fn test_bot_state(db: &Database) -> (AppBot, AppState) {
         anekdot_base_url: slovobot_pro::features::jokes::ANEKDOT_BASE_URL.into(),
         anek_searches: slovobot_pro::features::jokes::anek_search_cache(),
         llm_cooldowns: Cache::new(10),
-        llm_daily_usage: Cache::new(10),
+        ai_cost: Arc::new(slovobot_pro::db::llm_cost::LlmCostTracker::in_memory(0.0)),
         command_cooldowns,
         dm_forward_batches: Default::default(),
         command_tasks: Default::default(),

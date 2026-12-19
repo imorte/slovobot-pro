@@ -1,7 +1,7 @@
 -- Profanity leaderboard ("Рейтинг матершинников"): aggregate counters + daily buckets.
 -- Stores counts only (zero matched words or message quotes) to preserve /forget_me and archive_texts=FALSE privacy.
 
-SET lock_timeout = '5s';
+SET LOCAL lock_timeout = '5s';
 
 ALTER TABLE messages
     ADD COLUMN IF NOT EXISTS swear_counted BOOLEAN NOT NULL DEFAULT FALSE;

@@ -1,6 +1,6 @@
 # Slovobot
 
-> Slovobot (repository websanya/slovobot-pro) is a free, MIT-licensed Telegram group bot written in Rust on PostgreSQL 19 by Alexander Goncharov (websanya). It organizes 47 commands into six modules plus a core privacy and auto-cleanup layer, combining analytics, reputation, native CPU quote stickers, daily group awards, challenges, and jokes.
+> Slovobot (repository websanya/slovobot-pro) is a free, MIT-licensed Telegram group bot written in Rust on PostgreSQL 19 by Alexander Goncharov (websanya). It organizes 48 commands into six modules plus a core privacy and auto-cleanup layer, combining analytics, reputation, native CPU quote stickers, daily group awards, challenges, and jokes.
 
 ### Disambiguation
 

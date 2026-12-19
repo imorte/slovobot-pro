@@ -38,6 +38,8 @@ pub const DEFAULT_EXPANDABLE_HTML_MAX_LINES: usize = 15;
 pub const INTERACTIVE_PANEL_MIN_CLEANUP_SECS: u64 = 120;
 /// Default auto-cleanup TTL (7 minutes) for content replies to group commands.
 pub const CONTENT_AUTO_CLEANUP_SECS: u64 = 420;
+/// Auto-cleanup TTL (1 hour) for evening daily summary digests in group chats.
+pub const DAILY_SUMMARY_AUTO_CLEANUP_SECS: u64 = 3600;
 /// Delay (20 seconds) AFTER a bot reply is deleted before deleting the trigger command.
 pub const TRIGGER_CLEANUP_DELAY_SECS: i32 = 20;
 const EXPANDABLE_BLOCKQUOTE_OPEN: &str = "<blockquote expandable>";
@@ -399,6 +401,28 @@ pub async fn schedule_content_message_cleanup(
     trigger_message_id: Option<MessageId>,
     group_root_id: Option<MessageId>,
 ) -> AppResult<bool> {
+    schedule_content_message_cleanup_with_ttl(
+        bot,
+        state,
+        chat_id,
+        message_id,
+        trigger_message_id,
+        group_root_id,
+        std::time::Duration::from_secs(CONTENT_AUTO_CLEANUP_SECS),
+    )
+    .await
+}
+
+/// Schedules a content reply for cleanup with a custom TTL (respecting chat `auto_cleanup_secs == 0`).
+pub async fn schedule_content_message_cleanup_with_ttl(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: ChatId,
+    message_id: MessageId,
+    trigger_message_id: Option<MessageId>,
+    group_root_id: Option<MessageId>,
+    ttl: std::time::Duration,
+) -> AppResult<bool> {
     if chat_id.0 >= 0 || message_id.0 <= 0 {
         return Ok(false);
     }
@@ -406,7 +430,6 @@ pub async fn schedule_content_message_cleanup(
     if seconds == 0 {
         return Ok(false);
     }
-    let ttl = std::time::Duration::from_secs(CONTENT_AUTO_CLEANUP_SECS);
     schedule_linked_message_cleanup(
         bot,
         state,
@@ -814,9 +837,33 @@ pub async fn send_content_html(
     reply_to: Option<MessageId>,
     html: &str,
 ) -> AppResult<Message> {
+    send_content_html_with_ttl(
+        bot,
+        state,
+        chat_id,
+        thread_id,
+        reply_to,
+        html,
+        std::time::Duration::from_secs(CONTENT_AUTO_CLEANUP_SECS),
+    )
+    .await
+}
+
+/// Like [`send_content_html`], but uses a custom auto-cleanup TTL (e.g. 1 hour for evening daily summaries).
+pub async fn send_content_html_with_ttl(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: ChatId,
+    thread_id: Option<ThreadId>,
+    reply_to: Option<MessageId>,
+    html: &str,
+    ttl: std::time::Duration,
+) -> AppResult<Message> {
     let chunks = split_telegram_html(html, MAX_TELEGRAM_HTML_UTF16);
-    send_content_html_chunks_inner(bot, state, chat_id, thread_id, reply_to, reply_to, &chunks)
-        .await
+    send_content_html_chunks_inner(
+        bot, state, chat_id, thread_id, reply_to, reply_to, &chunks, ttl,
+    )
+    .await
 }
 
 /// Sends an HTML reply to a non-command group message (e.g. a taboo violation notice) and schedules
@@ -830,7 +877,17 @@ pub async fn send_content_html_keep_parent(
     html: &str,
 ) -> AppResult<Message> {
     let chunks = split_telegram_html(html, MAX_TELEGRAM_HTML_UTF16);
-    send_content_html_chunks_inner(bot, state, chat_id, thread_id, reply_to, None, &chunks).await
+    send_content_html_chunks_inner(
+        bot,
+        state,
+        chat_id,
+        thread_id,
+        reply_to,
+        None,
+        &chunks,
+        std::time::Duration::from_secs(CONTENT_AUTO_CLEANUP_SECS),
+    )
+    .await
 }
 
 /// Sends HTML chunks for a group message and schedules all chunks
@@ -843,9 +900,20 @@ pub(super) async fn send_content_html_chunks(
     reply_to: Option<MessageId>,
     chunks: &[String],
 ) -> AppResult<Message> {
-    send_content_html_chunks_inner(bot, state, chat_id, thread_id, reply_to, reply_to, chunks).await
+    send_content_html_chunks_inner(
+        bot,
+        state,
+        chat_id,
+        thread_id,
+        reply_to,
+        reply_to,
+        chunks,
+        std::time::Duration::from_secs(CONTENT_AUTO_CLEANUP_SECS),
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_content_html_chunks_inner(
     bot: &AppBot,
     state: &AppState,
@@ -854,6 +922,7 @@ async fn send_content_html_chunks_inner(
     reply_to: Option<MessageId>,
     trigger_message_id: Option<MessageId>,
     chunks: &[String],
+    ttl: std::time::Duration,
 ) -> AppResult<Message> {
     let mut group_root = trigger_message_id;
     let mut last_msg = None;
@@ -882,13 +951,14 @@ async fn send_content_html_chunks_inner(
             sent_ids.push(sent.id.0);
             record_bot_message_owner(state, chat_id, sent.id, owner_uid);
             let root = group_root.get_or_insert(sent.id);
-            if let Err(err) = schedule_content_message_cleanup(
+            if let Err(err) = schedule_content_message_cleanup_with_ttl(
                 bot,
                 state,
                 chat_id,
                 sent.id,
                 trigger_message_id,
                 Some(*root),
+                ttl,
             )
             .await
             {
@@ -2191,36 +2261,35 @@ pub async fn send_user_only_html(
             }
             Ok(Some(id))
         }
-        Err(err) if matches!(err.request_error, teloxide::RequestError::RetryAfter(_)) => {
-            warn!(
+        Err(err) if err.is_unsupported_ephemeral() => {
+            debug!(
                 chat_id = chat_id.0,
-                "rate-limited sending ephemeral message"
+                error = %err.request_error,
+                "ephemeral sendMessage unsupported in this chat; caller may fall back"
             );
             Ok(None)
         }
-        Err(err) if err.is_unsupported_ephemeral() => {
-            let sent = send_plain_html_with_optional_markup(
-                bot,
-                &state.metrics,
-                chat_id,
-                thread_id,
-                html,
-                markup,
-            )
-            .await?;
-            let _ =
-                schedule_content_message_cleanup(bot, state, chat_id, sent.id, None, Some(sent.id))
-                    .await;
-            Ok(Some(sent.id))
-        }
         Err(err) => {
+            let is_admin_capability_err =
+                matches!(err.request_error, teloxide::RequestError::Api(_)) && {
+                    let desc = err.request_error.to_string();
+                    desc.contains("BOT_NOT_ADMIN") || desc.contains("CHAT_ADMIN_REQUIRED")
+                };
+            if is_admin_capability_err {
+                debug!(
+                    chat_id = chat_id.0,
+                    error = %err.request_error,
+                    "ephemeral sendMessage requires bot admin rights; caller may fall back"
+                );
+                return Ok(None);
+            }
             warn!(
                 chat_id = chat_id.0,
                 status = ?err.http_status,
                 error = %err.request_error,
                 "ephemeral sendMessage failed without public fallback"
             );
-            Ok(None)
+            Err(err.request_error.into())
         }
     }
 }

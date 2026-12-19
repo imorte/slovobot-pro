@@ -852,6 +852,117 @@
         },
         "overrides": []
       }
+    },
+    {
+      "type": "row",
+      "id": 21,
+      "title": "Расходы LLM и юнит-экономика (PostgreSQL)",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 71
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 22,
+      "title": "Дневные расходы LLM: shadow vs cash (USD)",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_POSTGRES}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 72
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "time_series",
+          "rawSql": "SELECT (day::TIMESTAMP AT TIME ZONE 'UTC') AS time, SUM(shadow_cost_usd) AS shadow_usd, SUM(cash_cost_usd) AS cash_usd FROM analytics.llm_cost_daily_v WHERE $__timeFilter(day::TIMESTAMP AT TIME ZONE 'UTC') GROUP BY 1 ORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "currencyUSD",
+          "decimals": 4,
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 50,
+            "lineWidth": 1
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "table",
+      "id": 23,
+      "title": "Топ чатов по shadow-расходам и отказам квоты (текущий месяц)",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_POSTGRES}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 72
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawSql": "SELECT m.chat_id, COALESCE(c.title, CASE WHEN m.chat_id = 0 THEN '[Личные чаты]' ELSE m.chat_id::TEXT END) AS chat_title, m.feature, m.requests, m.denied, ROUND(m.shadow_cost_musd::NUMERIC / 1000000.0, 4) AS shadow_usd FROM analytics.llm_usage_chat_monthly m LEFT JOIN analytics.chat_titles_v c ON c.chat_id = m.chat_id WHERE m.month = date_trunc('month', (NOW() AT TIME ZONE 'UTC')::DATE)::DATE ORDER BY m.shadow_cost_musd DESC, m.denied DESC LIMIT 30"
+        }
+      ],
+      "options": {
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "type": "table",
+      "id": 24,
+      "title": "Ночной KPI-снимок бота (bot_kpi_daily)",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_POSTGRES}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 80
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawSql": "SELECT day, active_chats, ai_active_chats, new_chats, left_chats, quota_denied_chats, quota_denied_users, ROUND(shadow_cost_musd::NUMERIC / 1000000.0, 4) AS shadow_usd, ROUND(cash_cost_musd::NUMERIC / 1000000.0, 4) AS cash_usd, stars_gross FROM analytics.bot_kpi_daily ORDER BY day DESC LIMIT 30"
+        }
+      ],
+      "options": {
+        "cellHeight": "sm",
+        "footer": {
+          "show": false
+        }
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      }
     }
   ]
 }

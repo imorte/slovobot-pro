@@ -2,6 +2,7 @@ pub mod anek;
 pub mod archive;
 pub mod cooldowns;
 pub mod daily_games;
+pub mod llm_cost;
 pub mod media_pool;
 pub mod nofuck;
 pub mod profanity;

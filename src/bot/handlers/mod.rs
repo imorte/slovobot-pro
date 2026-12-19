@@ -103,7 +103,8 @@ pub async fn handle_callback_query(
             } else if !matches!(
                 prefix,
                 "cfg" | "cfg_th" | "del" | "fm" | "h1" | "hrun" | "qpack" | "qset" | "sh"
-            ) {
+            ) && !data.starts_with("dg:badges:")
+            {
                 let _ =
                     crate::bot::telegram::cancel_message_cleanup(&state, msg.chat.id, msg.id).await;
             }

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Экспортер метрик slovobot-pro для Zabbix agent (UserParameter).
 
-Опрашивает loopback http://127.0.0.1:9095/healthz и /metrics (timeout 3s,
-лимит 128 KiB), фильтрует строки строгим allowlist regex и выводит результат
+Опрашивает loopback http://127.0.0.1:9095/readyz и /metrics (timeout 3s,
+лимит 512 KiB), фильтрует строки строгим allowlist regex и выводит результат
 для Zabbix.
 """
 
@@ -24,7 +24,7 @@ ALLOWLIST = re.compile(
 
 
 def fetch(path):
-    """GET к loopback-порту бота с таймаутом и лимитом 128 KiB."""
+    """GET к loopback-порту бота с таймаутом и лимитом 512 KiB."""
     conn = http.client.HTTPConnection(HOST, PORT, timeout=TIMEOUT_S)
     try:
         conn.request("GET", path, headers={"User-Agent": "slovobot-metrics/1.0"})

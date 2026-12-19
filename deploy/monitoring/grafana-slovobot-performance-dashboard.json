@@ -332,14 +332,20 @@
             {
               "type": "value",
               "options": {
-                "ok": {
-                  "text": "OK",
-                  "type": 1,
+                "0": {
+                  "text": "Primary OK",
                   "color": "green"
                 },
-                "error": {
-                  "text": "ERROR",
-                  "type": 1,
+                "1": {
+                  "text": "Z.AI Fallback",
+                  "color": "yellow"
+                },
+                "2": {
+                  "text": "Local / Quota",
+                  "color": "orange"
+                },
+                "3": {
+                  "text": "Fail",
                   "color": "red"
                 }
               }
@@ -453,7 +459,7 @@
     {
       "type": "timeseries",
       "id": 8,
-      "title": "DB Pool acquired / idle & Outbound queue depth",
+      "title": "DB Pool acquired / idle / max & Outbound queue depth",
       "datasource": {
         "type": "alexanderzobnin-zabbix-app",
         "uid": "${DS_ZABBIX}"
@@ -851,6 +857,195 @@
         "defaults": {},
         "overrides": []
       }
+    },
+    {
+      "type": "row",
+      "id": 19,
+      "title": "Масштабирование: Tokio, AI-латентность и свежесть планировщика (Zabbix)",
+      "collapsed": false,
+      "panels": [],
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 56
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 20,
+      "title": "AI request duration (sum & count; calc avg = change(sum)/change(count))",
+      "datasource": {
+        "type": "alexanderzobnin-zabbix-app",
+        "uid": "${DS_ZABBIX}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 57
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "alexanderzobnin-zabbix-app",
+            "uid": "${DS_ZABBIX}"
+          },
+          "group": "/.*/",
+          "host": "/.*/",
+          "item": "/slovobot_ai_request_duration_ms_(sum|count)/",
+          "units": "short"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 12,
+            "lineWidth": 2,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 21,
+      "title": "Tokio runtime tick lag (sum & count, 250ms probe)",
+      "datasource": {
+        "type": "alexanderzobnin-zabbix-app",
+        "uid": "${DS_ZABBIX}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 57
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "alexanderzobnin-zabbix-app",
+            "uid": "${DS_ZABBIX}"
+          },
+          "group": "/.*/",
+          "host": "/.*/",
+          "item": "/slovobot_runtime_tick_lag_ms_(sum|count)/",
+          "units": "short"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 12,
+            "lineWidth": 2,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "stat",
+      "id": 22,
+      "title": "Свежесть фоновых джоб (последний успех)",
+      "datasource": {
+        "type": "alexanderzobnin-zabbix-app",
+        "uid": "${DS_ZABBIX}"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 14,
+        "x": 0,
+        "y": 65
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "alexanderzobnin-zabbix-app",
+            "uid": "${DS_ZABBIX}"
+          },
+          "group": "/.*/",
+          "host": "/.*/",
+          "item": "/slovobot_job_last_success_timestamp_seconds/"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "auto",
+        "orientation": "horizontal"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "description": "Unix timestamp (секунды) последнего успешного тика джоб cleanup / daily_summary / weekly_digest / daily_games / weekly_mat_quiz. Для алерта в Zabbix: now() - value > порог."
+    },
+    {
+      "type": "stat",
+      "id": 23,
+      "title": "OAuth истечение токена (absolute timestamp)",
+      "datasource": {
+        "type": "alexanderzobnin-zabbix-app",
+        "uid": "${DS_ZABBIX}"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 10,
+        "x": 14,
+        "y": 65
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "alexanderzobnin-zabbix-app",
+            "uid": "${DS_ZABBIX}"
+          },
+          "group": "/.*/",
+          "host": "/.*/",
+          "item": "/slovobot_ai_oauth_expiry_timestamp_seconds/"
+        }
+      ],
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "auto",
+        "orientation": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "description": "Абсолютный Unix timestamp (секунды) истечения OAuth access-токена. Для алерта в Zabbix: value > 0 и value - now() < 3600."
     }
   ]
 }

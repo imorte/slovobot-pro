@@ -48,6 +48,7 @@ enum MigratingSendOutcome {
 /// Sends a scheduler digest/summary with transparent `migrate_to_chat_id` handling: on
 /// `RequestError::MigrateToChatId(new_id)`, migrates DB/cache state and retries ONCE against
 /// `new_id` with the exact same HTML payload (no second LLM call) and `thread_id = None`.
+#[allow(clippy::too_many_arguments)]
 async fn send_content_html_migrating(
     bot: &AppBot,
     state: &AppState,
@@ -55,9 +56,20 @@ async fn send_content_html_migrating(
     thread_id: Option<ThreadId>,
     html: &str,
     reply_markup: Option<InlineKeyboardMarkup>,
+    ttl: Duration,
     handled: &mut HashSet<i64>,
 ) -> MigratingSendOutcome {
-    match send_content_html(bot, state, ChatId(chat_id), thread_id, None, html).await {
+    match crate::bot::telegram::send_content_html_with_ttl(
+        bot,
+        state,
+        ChatId(chat_id),
+        thread_id,
+        None,
+        html,
+        ttl,
+    )
+    .await
+    {
         Ok(sent) => {
             attach_scheduler_inline_keyboard(bot, ChatId(chat_id), sent.id, reply_markup).await;
             handled.insert(chat_id);
@@ -90,7 +102,11 @@ async fn send_content_html_migrating(
             if duplicate {
                 return MigratingSendOutcome::DuplicateSkipped;
             }
-            match send_content_html(bot, state, new_id, None, None, html).await {
+            match crate::bot::telegram::send_content_html_with_ttl(
+                bot, state, new_id, None, None, html, ttl,
+            )
+            .await
+            {
                 Ok(sent) => {
                     attach_scheduler_inline_keyboard(bot, new_id, sent.id, reply_markup).await;
                     MigratingSendOutcome::Sent {
@@ -573,6 +589,7 @@ pub async fn run_weekly_digest_tick(
             tid,
             &html,
             None,
+            Duration::from_secs(crate::bot::telegram::CONTENT_AUTO_CLEANUP_SECS),
             &mut handled_chat_ids,
         )
         .await
@@ -682,9 +699,13 @@ pub async fn run_weekly_mat_quiz_tick(
     .await?;
 
     let mut sent = 0_usize;
+    let mut handled_chat_ids: HashSet<i64> = HashSet::new();
     for cand in candidates {
         if state.shutdown.is_cancelled() {
             break;
+        }
+        if handled_chat_ids.contains(&cand.chat_id) {
+            continue;
         }
         if !crate::db::profanity::claim_weekly_mat_quiz(
             state.db.pool(),
@@ -697,8 +718,69 @@ pub async fn run_weekly_mat_quiz_tick(
         }
         let tid = home_thread(cand.home_thread_id);
         match crate::bot::mat::send_weekly_mat_quiz(bot, state, ChatId(cand.chat_id), tid).await {
-            Ok(true) => sent += 1,
-            Ok(false) => {}
+            Ok(true) => {
+                handled_chat_ids.insert(cand.chat_id);
+                sent += 1;
+            }
+            Ok(false) => {
+                handled_chat_ids.insert(cand.chat_id);
+            }
+            Err(crate::error::AppError::Telegram(teloxide::RequestError::MigrateToChatId(
+                new_id,
+            ))) => {
+                warn!(
+                    old_chat_id = cand.chat_id,
+                    new_chat_id = new_id.0,
+                    "chat upgraded to supergroup during weekly mat quiz; migrating"
+                );
+                let migration_ok = match crate::bot::handlers::handle_chat_migration(
+                    state,
+                    cand.chat_id,
+                    new_id.0,
+                )
+                .await
+                {
+                    Ok(_) => true,
+                    Err(err) => {
+                        warn!(
+                            old_chat_id = cand.chat_id,
+                            new_chat_id = new_id.0,
+                            error = %err,
+                            "handle_chat_migration failed during weekly mat quiz"
+                        );
+                        false
+                    }
+                };
+                let duplicate = handled_chat_ids.contains(&new_id.0);
+                handled_chat_ids.insert(cand.chat_id);
+                handled_chat_ids.insert(new_id.0);
+                if duplicate {
+                    continue;
+                }
+                match crate::bot::mat::send_weekly_mat_quiz(bot, state, new_id, None).await {
+                    Ok(true) => sent += 1,
+                    Ok(false) => {}
+                    Err(retry_err) => {
+                        warn!(
+                            chat_id = new_id.0,
+                            error = %retry_err,
+                            "weekly mat quiz retry after migration failed"
+                        );
+                        if !matches!(
+                            retry_err,
+                            crate::error::AppError::Telegram(teloxide::RequestError::Api(_))
+                        ) {
+                            let release_id = if migration_ok { new_id.0 } else { cand.chat_id };
+                            crate::db::profanity::release_weekly_mat_quiz_claim(
+                                state.db.pool(),
+                                release_id,
+                                &cand.iso_week,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
             Err(err) => {
                 warn!(chat_id = cand.chat_id, error = %err, "weekly mat quiz send failed");
                 if !matches!(
@@ -901,64 +983,184 @@ pub async fn run_daily_summary_tick(
             miniapp: chat.module_miniapp,
         };
         let ai_section = if state.cfg.summary.enabled && chat.archive_texts {
-            #[cfg(feature = "fun")]
-            let fallback_http = &state.llm_http;
-            #[cfg(not(feature = "fun"))]
-            let fallback_http = &reqwest::Client::new();
-            let ai_res = crate::features::ai_summary::generate_daily_ai_summary(
-                state.db.pool(),
-                fallback_http,
-                state.openai_oauth.as_deref(),
-                &state.cfg.summary,
-                &state.cfg.llm,
-                cand.chat_id,
-                cand.local_date,
-                cand.day_start_utc,
-                cand.tz_offset_secs,
-            )
-            .await;
-            let provider = match ai_res.provider {
-                "openai" => crate::observability::AiProvider::OpenAi,
-                "zai" => crate::observability::AiProvider::Zai,
-                "gemini" => crate::observability::AiProvider::Gemini,
-                _ => crate::observability::AiProvider::Custom,
-            };
-            let result_label = match ai_res.status {
-                "ok" | "fallback_zai" => crate::observability::AiResult::Ok,
-                "quota_exceeded" => crate::observability::AiResult::Ratelimit,
-                _ => crate::observability::AiResult::Error,
-            };
-            if ai_res.provider != "local" {
-                state.metrics.record_ai_request(provider, result_label);
-                state
-                    .metrics
-                    .record_ai_request_duration_ms(provider, ai_res.latency_ms.max(0) as u64);
-                state.metrics.record_ai_tokens(
-                    provider,
-                    ai_res.tokens_in.max(0) as u64,
-                    ai_res.tokens_out.max(0) as u64,
+            let utc_today = now.date_naive();
+            let stage1_provider = state
+                .cfg
+                .summary
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .filter(|_| !state.cfg.summary.api_key.trim().is_empty())
+                .map(|u| {
+                    crate::features::ai_summary::infer_summary_provider(u, &state.cfg.summary.model)
+                })
+                .unwrap_or("openai");
+            let stage1_budget_blocked = state.ai_cost.is_budget_exceeded_for(
+                utc_today,
+                stage1_provider,
+                &state.cfg.summary.model,
+            );
+            let fallback_allowed_and_unblocked = state.cfg.summary.allow_fallback_provider
+                && !state.cfg.llm.api_key.trim().is_empty()
+                && !state.ai_cost.is_budget_exceeded_for(
+                    utc_today,
+                    crate::features::ai_summary::infer_summary_provider(
+                        state.cfg.llm.base_url.trim(),
+                        &state.cfg.summary.fallback_model,
+                    ),
+                    &state.cfg.summary.fallback_model,
                 );
-                state.metrics.record_handler_op_ms(
-                    crate::observability::HandlerOp::Summary,
-                    ai_res.latency_ms.max(0) as u64,
-                );
-            }
-            if ai_res.messages_considered >= state.cfg.summary.min_messages as i32 {
-                let (status_code, feat_outcome) = match ai_res.status {
-                    "ok" => (0, crate::observability::AiFeatureOutcome::Ok),
-                    "fallback_zai" => (1, crate::observability::AiFeatureOutcome::Fallback),
-                    "quota_exceeded" => (2, crate::observability::AiFeatureOutcome::Quota),
-                    "fallback_local" => (2, crate::observability::AiFeatureOutcome::Fallback),
-                    _ => (3, crate::observability::AiFeatureOutcome::Error),
+            if stage1_budget_blocked && !fallback_allowed_and_unblocked {
+                if daily_msgs >= state.cfg.summary.min_messages as i64 {
+                    let _ = crate::db::llm_cost::record_quota_denial(
+                        state.db.pool(),
+                        utc_today,
+                        crate::db::llm_cost::QUOTA_SCOPE_GLOBAL,
+                        0,
+                        "summary",
+                    )
+                    .await;
+                    state.metrics.record_summary_run_status(2);
+                    state.metrics.record_ai_feature_run(
+                        crate::observability::AiFeature::Summary,
+                        crate::observability::AiFeatureOutcome::Quota,
+                    );
+                }
+                None
+            } else {
+                #[cfg(feature = "fun")]
+                let fallback_http = &state.llm_http;
+                #[cfg(not(feature = "fun"))]
+                let fallback_http = &reqwest::Client::new();
+                // Respect billing-aware budget gating independently for Stage 1 and Stage 2 fallback.
+                let mut effective_summary_cfg = state.cfg.summary.clone();
+                effective_summary_cfg.allow_fallback_provider = fallback_allowed_and_unblocked;
+                let oauth_opt = if stage1_budget_blocked {
+                    effective_summary_cfg.base_url = None;
+                    effective_summary_cfg.api_key.clear();
+                    None
+                } else {
+                    state.openai_oauth.as_deref()
                 };
-                state.metrics.record_summary_run_status(status_code);
-                state
-                    .metrics
-                    .record_ai_feature_run(crate::observability::AiFeature::Summary, feat_outcome);
+                let ai_res = crate::features::ai_summary::generate_daily_ai_summary(
+                    state.db.pool(),
+                    fallback_http,
+                    oauth_opt,
+                    &effective_summary_cfg,
+                    &state.cfg.llm,
+                    cand.chat_id,
+                    cand.local_date,
+                    cand.day_start_utc,
+                    cand.tz_offset_secs,
+                )
+                .await;
+                for att in &ai_res.attempts {
+                    let prov_metric = match att.provider {
+                        "openai" => crate::observability::AiProvider::OpenAi,
+                        "zai" => crate::observability::AiProvider::Zai,
+                        "gemini" => crate::observability::AiProvider::Gemini,
+                        _ => crate::observability::AiProvider::Custom,
+                    };
+                    let res_metric = match att.outcome {
+                        "ok" => crate::observability::AiResult::Ok,
+                        "ratelimit" => crate::observability::AiResult::Ratelimit,
+                        "timeout" => crate::observability::AiResult::Timeout,
+                        _ => crate::observability::AiResult::Error,
+                    };
+                    state.metrics.record_ai_request(prov_metric, res_metric);
+                    state
+                        .metrics
+                        .record_ai_request_duration_ms(prov_metric, att.latency_ms.max(0) as u64);
+                    state.metrics.record_ai_tokens(
+                        prov_metric,
+                        att.tokens_in.max(0) as u64,
+                        att.tokens_out.max(0) as u64,
+                    );
+                    let _ = crate::db::llm_cost::record_llm_call(
+                        state.db.pool(),
+                        &state.ai_cost,
+                        crate::db::llm_cost::LlmCallUsage {
+                            day: Utc::now().date_naive(),
+                            chat_id: cand.chat_id,
+                            feature: "summary",
+                            provider: att.provider,
+                            model: &att.model,
+                            outcome: att.outcome,
+                            plan: "free",
+                            input_tokens: i64::from(att.tokens_in),
+                            cached_tokens: 0,
+                            output_tokens: i64::from(att.tokens_out),
+                            latency_ms: i64::from(att.latency_ms),
+                        },
+                    )
+                    .await;
+                }
+                if !ai_res.attempts.is_empty() {
+                    state.metrics.record_handler_op_ms(
+                        crate::observability::HandlerOp::Summary,
+                        ai_res.latency_ms.max(0) as u64,
+                    );
+                }
+                if ai_res.messages_considered >= state.cfg.summary.min_messages as i32 {
+                    let (status_code, feat_outcome) = match ai_res.status {
+                        "ok" => (0, crate::observability::AiFeatureOutcome::Ok),
+                        "fallback_zai" => (1, crate::observability::AiFeatureOutcome::Fallback),
+                        "quota_exceeded" => (2, crate::observability::AiFeatureOutcome::Quota),
+                        "fallback_local" => (2, crate::observability::AiFeatureOutcome::Fallback),
+                        _ => (3, crate::observability::AiFeatureOutcome::Error),
+                    };
+                    state.metrics.record_summary_run_status(status_code);
+                    state.metrics.record_ai_feature_run(
+                        crate::observability::AiFeature::Summary,
+                        feat_outcome,
+                    );
+                }
+                ai_res.html_section
             }
-            ai_res.html_section
         } else {
             None
+        };
+
+        let profanity_highlight: Option<String> = {
+            #[cfg(feature = "stats")]
+            {
+                if chat.module_stats
+                    && let Ok(Some(hl)) = crate::db::profanity::get_chat_daily_profanity_highlights(
+                        state.db.pool(),
+                        cand.chat_id,
+                        now.date_naive(),
+                    )
+                    .await
+                {
+                    if let Some((top_name, swears, pct)) = hl.top_swearer {
+                        let clean_part = hl
+                            .cleanest
+                            .map(|(n, _)| {
+                                format!(
+                                    " · Святой дня: <b>{}</b>",
+                                    crate::features::text::escape_html(&n)
+                                )
+                            })
+                            .unwrap_or_default();
+                        let mat_word = crate::db::profanity::plural_mat(swears);
+                        Some(format!(
+                            "🤬 Сапожник дня: <b>{}</b> ({swears} {mat_word}, {pct:.1}%){clean_part}",
+                            crate::features::text::escape_html(&top_name)
+                        ))
+                    } else if hl.total_swears == 0 {
+                        Some("🧼 Чистый день: ни одного мата в чате!".to_owned())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            #[cfg(not(feature = "stats"))]
+            {
+                None
+            }
         };
 
         let html = match build_daily_summary_html(
@@ -970,6 +1172,7 @@ pub async fn run_daily_summary_tick(
             cand.day_start_utc,
             cand.local_date,
             ai_section.as_deref(),
+            profanity_highlight.as_deref(),
         )
         .await
         {
@@ -982,37 +1185,6 @@ pub async fn run_daily_summary_tick(
             }
         };
 
-        #[cfg_attr(not(feature = "stats"), allow(unused_mut))]
-        let mut html = html;
-        #[cfg(feature = "stats")]
-        if chat.module_stats
-            && let Ok(Some(hl)) = crate::db::profanity::get_chat_daily_profanity_highlights(
-                state.db.pool(),
-                cand.chat_id,
-                now.date_naive(),
-            )
-            .await
-        {
-            if let Some((top_name, swears, pct)) = hl.top_swearer {
-                let clean_part = hl
-                    .cleanest
-                    .map(|(n, _)| {
-                        format!(
-                            " · Святой дня: <b>{}</b>",
-                            crate::features::text::escape_html(&n)
-                        )
-                    })
-                    .unwrap_or_default();
-                let mat_word = crate::db::profanity::plural_mat(swears);
-                html.push_str(&format!(
-                    "\n\n🤬 Сапожник дня: <b>{}</b> ({swears} {mat_word}, {pct:.1}%){clean_part}",
-                    crate::features::text::escape_html(&top_name)
-                ));
-            } else if hl.total_swears == 0 {
-                html.push_str("\n\n🧼 Чистый день: ни одного мата в чате!");
-            }
-        }
-
         let tid = home_thread(chat.home_thread_id);
         let summary_markup = daily_badge_summary_markup(state, cand.chat_id, cand.local_date).await;
         match send_content_html_migrating(
@@ -1022,6 +1194,7 @@ pub async fn run_daily_summary_tick(
             tid,
             &html,
             summary_markup,
+            Duration::from_secs(crate::bot::telegram::DAILY_SUMMARY_AUTO_CLEANUP_SECS),
             &mut handled_chat_ids,
         )
         .await
@@ -1115,6 +1288,7 @@ async fn build_daily_summary_html(
     day_start_utc: DateTime<Utc>,
     local_date: NaiveDate,
     ai_section: Option<&str>,
+    profanity_highlight: Option<&str>,
 ) -> AppResult<Option<String>> {
     let mut sections: Vec<String> = Vec::new();
     if let Some(ai_text) = ai_section.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1297,8 +1471,12 @@ async fn build_daily_summary_html(
         return Ok(None);
     }
 
+    if let Some(hl) = profanity_highlight.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(hl.to_owned());
+    }
+
     Ok(Some(format!(
-        "🌙 <b>Итоги дня: {}</b>\n\n{}\n\nОтключить саммари: /settings",
+        "🌙 <b>Итоги дня: {}</b>\n\n{}\n\n<i>Повторить сводку в любой момент: /summary · Настройки: /settings</i>",
         escape_html(chat_title),
         sections.join("\n\n"),
     )))
@@ -1673,6 +1851,7 @@ pub async fn run_daily_quiz_summary_tick(
             tid,
             &html,
             None,
+            Duration::from_secs(crate::bot::telegram::CONTENT_AUTO_CLEANUP_SECS),
             &mut handled_chat_ids,
         )
         .await

@@ -323,6 +323,9 @@ pub struct LlmConfig {
     /// Optional HTTP/SOCKS proxy for `/ia` and fallback `[llm]` requests.
     #[serde(default)]
     pub proxy: Option<String>,
+    /// Optional global daily metered AI spend cap in USD (`0` disables; env: `AI_DAILY_BUDGET_USD`).
+    #[serde(default)]
+    pub daily_budget_usd: f64,
 }
 
 impl fmt::Debug for LlmConfig {
@@ -344,6 +347,7 @@ impl fmt::Debug for LlmConfig {
             .field("max_tokens", &self.max_tokens)
             .field("reasoning_effort", &self.reasoning_effort)
             .field("proxy", &self.proxy.as_ref().map(|_| "[REDACTED]"))
+            .field("daily_budget_usd", &self.daily_budget_usd)
             .finish()
     }
 }
@@ -360,6 +364,7 @@ impl Default for LlmConfig {
             max_tokens: None,
             reasoning_effort: None,
             proxy: None,
+            daily_budget_usd: 0.0,
         }
     }
 }
@@ -379,6 +384,10 @@ pub struct SummaryConfig {
     /// Optional HTTP/SOCKS proxy specifically for OpenAI OAuth (`auth.openai.com` / `chatgpt.com`).
     #[serde(default)]
     pub openai_proxy: Option<String>,
+    /// Optional HTTP/SOCKS proxy for the OpenAI-compatible primary provider (`SUMMARY_PROXY`).
+    /// When unset, Stage 1 connects directly without inheriting ambient `HTTPS_PROXY`/`LLM_PROXY`.
+    #[serde(default)]
+    pub proxy: Option<String>,
     /// Base URL of an OpenAI-compatible primary provider (e.g. Google Gemini
     /// `https://generativelanguage.googleapis.com/v1beta/openai`). When set together
     /// with a non-empty `api_key`, it replaces the Codex OAuth stage.
@@ -439,6 +448,7 @@ impl Default for SummaryConfig {
             allow_fallback_provider: false,
             openai_oauth_file: None,
             openai_proxy: None,
+            proxy: None,
             base_url: None,
             api_key: String::new(),
             model: default_summary_model(),
@@ -465,6 +475,7 @@ impl fmt::Debug for SummaryConfig {
                 "openai_proxy",
                 &self.openai_proxy.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("proxy", &self.proxy.as_ref().map(|_| "[REDACTED]"))
             .field("base_url", &self.base_url)
             .field(
                 "api_key",
@@ -872,6 +883,13 @@ impl AppConfig {
         if let Some(v) = non_empty_env("LLM_PROXY") {
             self.llm.proxy = Some(v);
         }
+        if let Some(v) = parse_env::<f64>("AI_DAILY_BUDGET_USD")? {
+            anyhow::ensure!(
+                v.is_finite() && v >= 0.0,
+                "AI_DAILY_BUDGET_USD must be a non-negative finite number"
+            );
+            self.llm.daily_budget_usd = v;
+        }
         if let Some(v) = parse_bool_env("SUMMARY_ENABLED")? {
             self.summary.enabled = v;
         }
@@ -883,6 +901,9 @@ impl AppConfig {
         }
         if let Some(v) = non_empty_env("OPENAI_PROXY") {
             self.summary.openai_proxy = Some(v);
+        }
+        if let Some(v) = non_empty_env("SUMMARY_PROXY") {
+            self.summary.proxy = Some(v);
         }
         if let Some(v) = non_empty_env("SUMMARY_BASE_URL") {
             self.summary.base_url = Some(v);
@@ -1006,6 +1027,10 @@ impl AppConfig {
                 "summary.base_url must use https unless targeting a loopback host"
             );
         }
+        anyhow::ensure!(
+            self.llm.daily_budget_usd.is_finite() && self.llm.daily_budget_usd >= 0.0,
+            "llm.daily_budget_usd must be a non-negative finite number"
+        );
         anyhow::ensure!(
             self.telegram.gif_batch_cleanup_secs < 48 * 60 * 60,
             "telegram.gif_batch_cleanup_secs must be less than 48 hours"

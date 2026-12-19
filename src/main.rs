@@ -12,9 +12,7 @@ use teloxide::update_listeners::{Polling, UpdateListener};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
-#[cfg(any(feature = "fun", feature = "quotes", feature = "stats"))]
-use tracing::debug;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use slovobot_pro::bot::handlers::{
     handle_callback_query, handle_edited_message, handle_message, handle_message_reaction,
@@ -334,14 +332,7 @@ async fn async_main(healthcheck: bool) -> Result<()> {
     // Periodic maintenance GC (runs once at startup, then every 24h until shutdown)
     #[cfg(feature = "renderer")]
     let gc_assets = assets.clone();
-    #[cfg(any(feature = "fun", feature = "quotes", feature = "stats"))]
     let gc_pool = db.pool().clone();
-    #[cfg(any(
-        feature = "renderer",
-        feature = "fun",
-        feature = "quotes",
-        feature = "stats"
-    ))]
     let gc_cancel = shutdown.clone();
     let cleanup_bot = bot.clone();
     let cleanup_metrics = Arc::clone(&metrics);
@@ -363,7 +354,6 @@ async fn async_main(healthcheck: bool) -> Result<()> {
             }
         }
     });
-    #[cfg(any(feature = "renderer", feature = "fun", feature = "quotes", feature = "stats"))]
     tasks.spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(24 * 3600));
         loop {
@@ -389,6 +379,20 @@ async fn async_main(healthcheck: bool) -> Result<()> {
                         Ok(n) if n > 0 => debug!(pruned_rows = n, "pruned expired user_chat_daily_stats rows"),
                         Ok(_) => {}
                         Err(err) => warn!(error = %err, "failed pruning expired user_chat_daily_stats rows"),
+                    }
+                    match slovobot_pro::db::llm_cost::prune_old_quota_and_cost_rows(&gc_pool).await {
+                        Ok((q, m)) if q > 0 || m > 0 => {
+                            debug!(pruned_quota = q, pruned_monthly_cost = m, "pruned expired AI quota/cost rows");
+                        }
+                        Ok(_) => {}
+                        Err(err) => warn!(error = %err, "failed pruning expired AI quota/cost rows"),
+                    }
+                    let today_utc = chrono::Utc::now().date_naive();
+                    for offset in 1..=3 {
+                        let day = today_utc - chrono::Duration::days(offset);
+                        if let Err(err) = slovobot_pro::db::llm_cost::refresh_bot_kpi_daily(&gc_pool, day).await {
+                            warn!(day = %day, error = %err, "failed refreshing nightly bot_kpi_daily snapshot");
+                        }
                     }
                 }
             }
@@ -444,11 +448,9 @@ async fn async_main(healthcheck: bool) -> Result<()> {
         .max_capacity(10_000)
         .time_to_live(Duration::from_secs(cfg.llm.user_cooldown_secs.max(1)))
         .build();
-    #[cfg(feature = "fun")]
-    let llm_daily_usage = SyncCache::builder()
-        .max_capacity(2_000)
-        .time_to_live(Duration::from_secs(48 * 3600))
-        .build();
+    let ai_cost = Arc::new(
+        slovobot_pro::db::llm_cost::LlmCostTracker::load(db.pool(), cfg.llm.daily_budget_usd).await,
+    );
     let command_cooldowns = slovobot_pro::bot::cooldowns::CommandCooldowns::new(&cfg.cooldowns);
     let known_chats = SyncCache::builder()
         .max_capacity(2_000)
@@ -528,8 +530,7 @@ async fn async_main(healthcheck: bool) -> Result<()> {
         anek_searches: anek_search_cache(),
         #[cfg(feature = "fun")]
         llm_cooldowns,
-        #[cfg(feature = "fun")]
-        llm_daily_usage,
+        ai_cost,
         command_cooldowns,
         #[cfg(feature = "quotes")]
         dm_forward_batches: Arc::new(DashMap::new()),

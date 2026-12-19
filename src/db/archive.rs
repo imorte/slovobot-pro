@@ -1120,6 +1120,47 @@ pub async fn migrate_chat_id(
         .execute(&mut *tx)
         .await?;
 
+    sqlx::query(
+        r#"
+        INSERT INTO public.ai_quota_usage (day, scope, scope_id, feature, used, denied)
+        SELECT day, scope, $2, feature, used, denied
+        FROM public.ai_quota_usage
+        WHERE scope = 1 AND scope_id = $1
+        ON CONFLICT (day, scope, scope_id, feature) DO UPDATE SET
+            used = public.ai_quota_usage.used + EXCLUDED.used,
+            denied = public.ai_quota_usage.denied + EXCLUDED.denied
+        "#,
+    )
+    .bind(old_chat_id)
+    .bind(new_chat_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM public.ai_quota_usage WHERE scope = 1 AND scope_id = $1")
+        .bind(old_chat_id)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO analytics.llm_usage_chat_monthly (month, chat_id, feature, requests, denied, shadow_cost_musd)
+        SELECT month, $2, feature, requests, denied, shadow_cost_musd
+        FROM analytics.llm_usage_chat_monthly
+        WHERE chat_id = $1
+        ON CONFLICT (month, chat_id, feature) DO UPDATE SET
+            requests = analytics.llm_usage_chat_monthly.requests + EXCLUDED.requests,
+            denied = analytics.llm_usage_chat_monthly.denied + EXCLUDED.denied,
+            shadow_cost_musd = analytics.llm_usage_chat_monthly.shadow_cost_musd + EXCLUDED.shadow_cost_musd
+        "#,
+    )
+    .bind(old_chat_id)
+    .bind(new_chat_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM analytics.llm_usage_chat_monthly WHERE chat_id = $1")
+        .bind(old_chat_id)
+        .execute(&mut *tx)
+        .await?;
+
     // 5. Reputation
     sqlx::query("DELETE FROM rep_reaction_votes WHERE chat_id = $1")
         .bind(old_chat_id)
