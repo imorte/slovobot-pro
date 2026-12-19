@@ -5162,7 +5162,7 @@ async fn v1_5_wave5_daily_buttons_schedulers_and_metrics() {
         "bot_autodraw_sent_total",
         "bot_quote_pack_votes_total",
     ] {
-        assert!(prom.contains(metric), "missing metric {metric} in:\n{prom}");
+        assert!(prom.contains(metric), "missing metric {metric}");
     }
     assert!(
         !prom.contains("chat_id="),
