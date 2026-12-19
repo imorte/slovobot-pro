@@ -18,10 +18,11 @@ use teloxide::payloads::EditMessageTextSetters;
 use teloxide::prelude::*;
 #[cfg(any(feature = "quotes", feature = "fun"))]
 use teloxide::types::ChatAction;
+#[cfg(any(feature = "challenges", feature = "fun", feature = "stats"))]
+use teloxide::types::InlineKeyboardButton;
+use teloxide::types::InlineKeyboardMarkup;
 #[cfg(any(feature = "challenges", feature = "stats"))]
 use teloxide::types::ParseMode;
-#[cfg(any(feature = "challenges", feature = "fun", feature = "stats"))]
-use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup};
 #[cfg(feature = "fun")]
 use tg_raw::payloads::SendMessageDraftSetters as _;
 #[cfg(feature = "fun")]
