@@ -76,7 +76,7 @@ const QUOTE_EMOJIS: &[&str] = &["💜", "💬", "🔥", "😂", "⭐", "🗿"];
 
 const SELECT_CHAT_PANEL_SQL: &str = "SELECT archive_texts, delete_archive_on_leave, release_notifications, \
      home_thread_id, rating_enabled, nofuck_hardcore, weekly_digest_enabled, daily_summary_enabled, \
-     daily_autodraw_enabled, daily_autodraw_hour \
+     daily_autodraw_enabled, daily_autodraw_hour, mat_weekly_quiz_enabled \
      FROM chats WHERE chat_id = $1";
 
 const SELECT_USER_GROUP_CHATS_SQL: &str = "SELECT u.chat_id \
@@ -96,6 +96,9 @@ const SET_WEEKLY_DIGEST_SQL: &str =
     "UPDATE chats SET weekly_digest_enabled = $2, updated_at = NOW() WHERE chat_id = $1";
 const TOGGLE_DAILY_SUMMARY_SQL: &str = "UPDATE chats SET daily_summary_enabled = NOT daily_summary_enabled, updated_at = NOW() \
      WHERE chat_id = $1 RETURNING daily_summary_enabled";
+#[cfg(feature = "stats")]
+const TOGGLE_MAT_QUIZ_SQL: &str = "UPDATE chats SET mat_weekly_quiz_enabled = NOT mat_weekly_quiz_enabled, updated_at = NOW() \
+     WHERE chat_id = $1 RETURNING mat_weekly_quiz_enabled";
 #[cfg(feature = "daily")]
 const SET_AUTODRAW_SQL: &str =
     "UPDATE chats SET daily_autodraw_enabled = $2, updated_at = NOW() WHERE chat_id = $1";
@@ -172,6 +175,8 @@ struct ChatPanelFlags {
     daily_autodraw_enabled: bool,
     #[cfg_attr(not(feature = "daily"), allow(dead_code))]
     daily_autodraw_hour: i16,
+    #[cfg_attr(not(feature = "stats"), allow(dead_code))]
+    mat_weekly_quiz_enabled: bool,
 }
 
 impl Default for ChatPanelFlags {
@@ -187,6 +192,7 @@ impl Default for ChatPanelFlags {
             daily_summary_enabled: true,
             daily_autodraw_enabled: true,
             daily_autodraw_hour: 12,
+            mat_weekly_quiz_enabled: false,
         }
     }
 }
@@ -207,6 +213,8 @@ struct PanelView {
     nofuck_hardcore: bool,
     weekly_digest: bool,
     daily_summary: bool,
+    #[cfg_attr(not(feature = "stats"), allow(dead_code))]
+    mat_weekly_quiz: bool,
     #[cfg(feature = "daily")]
     autodraw_on: bool,
     #[cfg(feature = "daily")]
@@ -857,6 +865,25 @@ async fn handle_social_action(
             toast(bot, state, q, "Сохранено").await;
             Ok(true)
         }
+        #[cfg(feature = "stats")]
+        "mat_quiz" => {
+            let next: bool = sqlx::query_scalar(TOGGLE_MAT_QUIZ_SQL)
+                .bind(chat_id)
+                .fetch_optional(state.db.pool())
+                .await?
+                .unwrap_or(false);
+            record_audit_change(
+                bot,
+                state,
+                chat_id,
+                false,
+                format!("Квиз по мату (вс): {}", on_off(next)),
+            )
+            .await;
+            show_section(bot, state, msg, chat_id, Section::Social).await?;
+            toast(bot, state, q, "Сохранено").await;
+            Ok(true)
+        }
         #[cfg(feature = "daily")]
         "autodraw" => {
             let view = load_panel_view(bot, state, chat_id).await?;
@@ -1124,6 +1151,11 @@ pub async fn handle_dm_forget_me_callback(
                 .bind(uid)
                 .execute(state.db.pool())
                 .await;
+            let _ =
+                sqlx::query("DELETE FROM user_chat_daily_stats WHERE user_id = $1 AND chat_id < 0")
+                    .bind(uid)
+                    .execute(state.db.pool())
+                    .await;
             format!(
                 "✅ Ваши сохраненные тексты удалены во всех общих группах (обработано записей: <b>{cleared}</b>)."
             )
@@ -1287,6 +1319,7 @@ async fn load_panel_view(bot: &AppBot, state: &AppState, chat_id: i64) -> AppRes
         nofuck_hardcore: flags.nofuck_hardcore,
         weekly_digest: flags.weekly_digest_enabled,
         daily_summary: flags.daily_summary_enabled,
+        mat_weekly_quiz: flags.mat_weekly_quiz_enabled,
         #[cfg(feature = "daily")]
         autodraw_on: flags.daily_autodraw_enabled,
         #[cfg(feature = "daily")]
@@ -1517,6 +1550,12 @@ fn render_social(chat_id: i64, view: &PanelView) -> (String, InlineKeyboardMarku
         let label = format!("📰 Недельный дайджест: {}", on_off(view.weekly_digest));
         text.push_str(&format!("{label}\n"));
         rows.push(vec![button(chat_id, "social", "digest", &label)]);
+    }
+    #[cfg(feature = "stats")]
+    {
+        let label = format!("🤬 Квиз по мату (вс): {}", on_off(view.mat_weekly_quiz));
+        text.push_str(&format!("{label}\n"));
+        rows.push(vec![button(chat_id, "social", "mat_quiz", &label)]);
     }
     #[cfg(feature = "daily")]
     {
@@ -2050,6 +2089,7 @@ mod tests {
             nofuck_hardcore: false,
             weekly_digest: true,
             daily_summary: true,
+            mat_weekly_quiz: false,
             #[cfg(feature = "daily")]
             autodraw_on: true,
             #[cfg(feature = "daily")]
@@ -2113,6 +2153,7 @@ mod tests {
             "rating",
             "hardcore",
             "digest",
+            "mat_quiz",
             "autodraw",
             "hour",
             "pidor",

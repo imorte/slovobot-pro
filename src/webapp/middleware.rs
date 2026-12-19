@@ -177,14 +177,18 @@ pub async fn telemetry_middleware(
     let span = tracing::info_span!(
         "webapp.request",
         otel.kind = "server",
-        http.method = %method,
+        http.method = method.as_str(),
         http.route = route,
         http.status_code = tracing::field::Empty,
+        error.kind = tracing::field::Empty,
     );
     let started = Instant::now();
     let resp = next.run(req).instrument(span.clone()).await;
     let status = resp.status().as_u16();
     span.record("http.status_code", status as i64);
+    if status >= 500 {
+        span.record("error.kind", "http");
+    }
     if route != "healthz" {
         let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         rt.state.metrics.record_webapp_request(elapsed_ms, status);

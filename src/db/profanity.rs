@@ -2,14 +2,20 @@
 //! ranking math, daily summary highlights, weekly quiz candidate selection, and
 //! non-destructive resumable backfill from archived messages.
 
+use std::collections::HashMap;
+use std::time::Duration as StdDuration;
+
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use sqlx::{FromRow, PgPool};
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use crate::db::stats::StatsPeriod;
+use crate::bot::telegram::extract_profanity_skip_ranges;
+use crate::db::stats::{StatsPeriod, with_pg_retry};
 use crate::error::AppResult;
 use crate::features::profanity::count_profanity;
 use crate::features::text::extract_text_stats;
+use crate::render::QuoteEntity;
 
 /// Bayesian smoothing prior weight (in words) toward the chat average swear rate.
 /// Prevents newcomers with e.g. 2 swears out of 3 words from dominating `%` rankings.
@@ -74,6 +80,20 @@ pub const fn plural_mat(n: i64) -> &'static str {
         1 => "мат",
         2..=4 => "мата",
         _ => "матов",
+    }
+}
+
+/// Russian pluralization for «слово» («1 слово», «2 слова», «5 слов»).
+pub const fn plural_word(n: i64) -> &'static str {
+    let abs = n.unsigned_abs();
+    let mod100 = abs % 100;
+    if matches!(mod100, 11..=14) {
+        return "слов";
+    }
+    match abs % 10 {
+        1 => "слово",
+        2..=4 => "слова",
+        _ => "слов",
     }
 }
 
@@ -146,7 +166,7 @@ pub struct UserProfanityProfile {
     pub last_swear_at: Option<DateTime<Utc>>,
     pub swear_pct: f64,
     pub swear_msg_pct: f64,
-    pub rank_in_chat: Option<i64>,
+    pub rank_by_count: Option<i64>,
     pub clean_days: Option<i64>,
 }
 
@@ -160,9 +180,10 @@ pub struct DailyProfanityHighlight {
 
 #[derive(Debug, Clone)]
 pub struct WeeklyMatQuizData {
-    /// `(user_id, display_name, swear_count, swear_pct)`
-    pub candidates: Vec<(i64, String, i64, f64)>,
-    pub winner_index: usize,
+    /// Disambiguated option labels ready for Telegram `sendPoll`.
+    pub option_labels: Vec<String>,
+    /// All indices tied for #1 (Bot API 10.x `correct_option_ids`).
+    pub winner_indices: Vec<u8>,
     pub winner_explanation: String,
 }
 
@@ -225,6 +246,7 @@ pub async fn get_chat_profanity_leaderboard(
             WHERE d.chat_id = $1
               AND d.day >= $2
               AND d.day <= $3
+              AND d.user_id NOT IN (777000, 1087968824, 136817688)
               AND NOT COALESCE(u.is_bot, FALSE)
             GROUP BY d.user_id, u.first_name, u.last_name
             "#,
@@ -251,6 +273,7 @@ pub async fn get_chat_profanity_leaderboard(
             LEFT JOIN users u ON u.user_id = c.user_id
             WHERE c.chat_id = $1
               AND (c.swear_tracked_words > 0 OR c.swear_count > 0)
+              AND c.user_id NOT IN (777000, 1087968824, 136817688)
               AND NOT COALESCE(u.is_bot, FALSE)
             "#,
             )
@@ -271,7 +294,7 @@ pub async fn get_chat_profanity_leaderboard(
     };
     let chat_pct = chat_rate * 100.0;
 
-    // Optional previous-period delta for 7d / 30d.
+    // Optional previous-period delta for 7d / 30d (with identical bot & service-user filter).
     let prev_chat_pct = match period {
         StatsPeriod::Days7 | StatsPeriod::Days30 => {
             let span_days = if period == StatsPeriod::Days7 { 7 } else { 30 };
@@ -280,10 +303,15 @@ pub async fn get_chat_profanity_leaderboard(
             let (ps, pw): (i64, i64) = sqlx::query_as(
                 r#"
                 SELECT
-                    COALESCE(SUM(swear_count), 0)::BIGINT,
-                    COALESCE(SUM(word_count), 0)::BIGINT
-                FROM user_chat_daily_stats
-                WHERE chat_id = $1 AND day >= $2 AND day <= $3
+                    COALESCE(SUM(d.swear_count), 0)::BIGINT,
+                    COALESCE(SUM(d.word_count), 0)::BIGINT
+                FROM user_chat_daily_stats d
+                LEFT JOIN users u ON u.user_id = d.user_id
+                WHERE d.chat_id = $1
+                  AND d.day >= $2
+                  AND d.day <= $3
+                  AND d.user_id NOT IN (777000, 1087968824, 136817688)
+                  AND NOT COALESCE(u.is_bot, FALSE)
                 "#,
             )
             .bind(chat_id)
@@ -414,22 +442,24 @@ pub async fn get_user_profanity_profile(
         return Ok(None);
     }
 
-    let rank_in_chat: Option<i64> = if r.swear_count > 0 {
-        sqlx::query_scalar(
-            r#"
-            SELECT COUNT(*)::BIGINT + 1
-            FROM user_chat_counters c
-            LEFT JOIN users u ON u.user_id = c.user_id
-            WHERE c.chat_id = $1
-              AND c.swear_count > $2
-              AND NOT COALESCE(u.is_bot, FALSE)
-            "#,
+    let rank_by_count: Option<i64> = if r.swear_count > 0 {
+        Some(
+            sqlx::query_scalar(
+                r#"
+                SELECT COUNT(*)::BIGINT + 1
+                FROM user_chat_counters c
+                LEFT JOIN users u ON u.user_id = c.user_id
+                WHERE c.chat_id = $1
+                  AND c.swear_count > $2
+                  AND c.user_id NOT IN (777000, 1087968824, 136817688)
+                  AND NOT COALESCE(u.is_bot, FALSE)
+                "#,
+            )
+            .bind(chat_id)
+            .bind(r.swear_count)
+            .fetch_one(pool)
+            .await?,
         )
-        .bind(chat_id)
-        .bind(r.swear_count)
-        .fetch_one(pool)
-        .await
-        .ok()
     } else {
         None
     };
@@ -453,7 +483,7 @@ pub async fn get_user_profanity_profile(
         last_swear_at: r.last_swear_at,
         swear_pct,
         swear_msg_pct,
-        rank_in_chat,
+        rank_by_count,
         clean_days,
     }))
 }
@@ -461,7 +491,7 @@ pub async fn get_user_profanity_profile(
 pub async fn get_chat_daily_profanity_highlights(
     pool: &PgPool,
     chat_id: i64,
-    day: NaiveDate,
+    utc_day: NaiveDate,
 ) -> AppResult<Option<DailyProfanityHighlight>> {
     let rows: Vec<RawProfanityRow> = sqlx::query_as(
         r#"
@@ -477,11 +507,15 @@ pub async fn get_chat_daily_profanity_highlights(
             d.msg_count::BIGINT AS msg_count
         FROM user_chat_daily_stats d
         LEFT JOIN users u ON u.user_id = d.user_id
-        WHERE d.chat_id = $1 AND d.day = $2 AND NOT COALESCE(u.is_bot, FALSE)
+        WHERE d.chat_id = $1
+          AND d.day = $2
+          AND d.user_id NOT IN (777000, 1087968824, 136817688)
+          AND NOT COALESCE(u.is_bot, FALSE)
+        ORDER BY d.user_id ASC
         "#,
     )
     .bind(chat_id)
-    .bind(day)
+    .bind(utc_day)
     .fetch_all(pool)
     .await?;
 
@@ -504,7 +538,7 @@ pub async fn get_chat_daily_profanity_highlights(
         .max_by(|a, b| {
             a.swear_count
                 .cmp(&b.swear_count)
-                .then_with(|| a.user_id.cmp(&b.user_id))
+                .then_with(|| b.user_id.cmp(&a.user_id))
         })
         .map(|r| {
             (
@@ -517,7 +551,11 @@ pub async fn get_chat_daily_profanity_highlights(
     let cleanest = rows
         .iter()
         .filter(|r| r.tracked_words >= 20 && r.swear_count == 0)
-        .max_by(|a, b| a.tracked_words.cmp(&b.tracked_words))
+        .max_by(|a, b| {
+            a.tracked_words
+                .cmp(&b.tracked_words)
+                .then_with(|| b.user_id.cmp(&a.user_id))
+        })
         .map(|r| (r.display_name.clone(), r.tracked_words));
 
     Ok(Some(DailyProfanityHighlight {
@@ -528,8 +566,40 @@ pub async fn get_chat_daily_profanity_highlights(
     }))
 }
 
+fn disambiguate_option_labels(names: &[String]) -> Vec<String> {
+    let mut totals: HashMap<String, usize> = HashMap::new();
+    let trimmed: Vec<String> = names
+        .iter()
+        .map(|n| {
+            let s: String = n.replace('@', "＠").chars().take(60).collect();
+            let s = s.trim().to_owned();
+            if s.is_empty() {
+                "Участник".to_owned()
+            } else {
+                s
+            }
+        })
+        .collect();
+    for t in &trimmed {
+        *totals.entry(t.clone()).or_insert(0) += 1;
+    }
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    trimmed
+        .into_iter()
+        .map(|t| {
+            if totals.get(&t).copied().unwrap_or(0) <= 1 {
+                t
+            } else {
+                let idx = seen.entry(t.clone()).or_insert(0);
+                *idx += 1;
+                format!("{t} ({idx})")
+            }
+        })
+        .collect()
+}
+
 /// Builds a weekly «Кто главный сапожник недели?» quiz candidate set from the last 7 days.
-/// Returns `None` if fewer than 3 active participants or nobody swore this week.
+/// Handles ties cleanly via `winner_indices` and disambiguates duplicate display names.
 pub async fn get_weekly_mat_quiz_data(
     pool: &PgPool,
     chat_id: i64,
@@ -540,31 +610,80 @@ pub async fn get_weekly_mat_quiz_data(
     if board.rows.len() < 3 || board.rows[0].swear_count <= 0 {
         return Ok(None);
     }
-    let winner = &board.rows[0];
-    let candidates: Vec<(i64, String, i64, f64)> = board
+
+    let raw_names: Vec<String> = board.rows.iter().map(|r| r.display_name.clone()).collect();
+    let option_labels = disambiguate_option_labels(&raw_names);
+    let top_count = board.rows[0].swear_count;
+    let winner_indices: Vec<u8> = board
         .rows
         .iter()
-        .map(|r| {
-            (
-                r.user_id,
-                r.display_name.clone(),
-                r.swear_count,
-                r.swear_pct,
-            )
-        })
+        .enumerate()
+        .filter(|(_, r)| r.swear_count == top_count)
+        .map(|(idx, _)| idx as u8)
         .collect();
-    let explanation = format!(
-        "{}: {} {} ({:.1}% слов) за последние 7 дней.",
-        winner.display_name,
-        winner.swear_count,
-        plural_mat(winner.swear_count),
-        winner.swear_pct
-    );
+
+    let winner_name: String = option_labels[0].chars().take(40).collect();
+    let explanation = if winner_indices.len() == 1 {
+        format!(
+            "{winner_name}: {} {} ({:.1}% слов) за последние 7 дней.",
+            top_count,
+            plural_mat(top_count),
+            board.rows[0].swear_pct
+        )
+    } else {
+        format!(
+            "Ничья в топе ({} {} за 7 дней), засчитаны все лидеры!",
+            top_count,
+            plural_mat(top_count)
+        )
+    };
+    let winner_explanation: String = explanation.chars().take(195).collect();
+
     Ok(Some(WeeklyMatQuizData {
-        candidates,
-        winner_index: 0,
-        winner_explanation: explanation,
+        option_labels,
+        winner_indices,
+        winner_explanation,
     }))
+}
+
+/// Atomically claims the weekly mat quiz slot for `(chat_id, week_key)` before sending.
+/// Returns `Ok(true)` if this caller owns the slot and should send the poll.
+pub async fn claim_weekly_mat_quiz(pool: &PgPool, chat_id: i64, week_key: &str) -> AppResult<bool> {
+    let claimed: Option<i32> = sqlx::query_scalar(
+        r#"
+        UPDATE chats
+        SET mat_weekly_quiz_last_week = $2
+        WHERE chat_id = $1
+          AND mat_weekly_quiz_enabled = TRUE
+          AND module_stats = TRUE
+          AND bot_status NOT IN ('left', 'kicked')
+          AND mat_weekly_quiz_last_week IS DISTINCT FROM $2
+        RETURNING 1
+        "#,
+    )
+    .bind(chat_id)
+    .bind(week_key)
+    .fetch_optional(pool)
+    .await?;
+    Ok(claimed.is_some())
+}
+
+/// Releases a weekly mat quiz claim after a transient send failure so the next tick retries.
+pub async fn release_weekly_mat_quiz_claim(pool: &PgPool, chat_id: i64, week_key: &str) {
+    if let Err(err) = sqlx::query(
+        r#"
+        UPDATE chats
+        SET mat_weekly_quiz_last_week = NULL
+        WHERE chat_id = $1 AND mat_weekly_quiz_last_week = $2
+        "#,
+    )
+    .bind(chat_id)
+    .bind(week_key)
+    .execute(pool)
+    .await
+    {
+        warn!(chat_id, error = %err, "failed releasing mat_weekly_quiz_last_week claim");
+    }
 }
 
 #[derive(FromRow)]
@@ -573,99 +692,172 @@ struct BackfillMsgRow {
     message_id: i32,
     user_id: i64,
     text: String,
+    entities: Option<serde_json::Value>,
     created_at: DateTime<Utc>,
 }
 
 const BACKFILL_TASK_NAME: &str = "profanity_v1_11";
+const BACKFILL_FINGERPRINT: &str = "profanity_v1_11_swear_counted";
 const BACKFILL_LOCK_KEY: i64 = 0x534C_4F56_4D41_5431;
 const BACKFILL_PAGE_SIZE: i64 = 2000;
 
-/// Resumable, non-destructive background backfill of `user_chat_daily_stats` and
-/// `user_chat_counters.{swear_count, swear_msg_count, swear_tracked_words, max_swear_in_msg, last_swear_at}`
-/// from existing archived group messages. Skips redacted and migrated-history rows.
-pub async fn run_profanity_backfill_once(pool: &PgPool, min_word_len: usize) -> AppResult<u64> {
-    let mut lock_conn = pool.acquire().await?;
-    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
-        .bind(BACKFILL_LOCK_KEY)
-        .fetch_one(&mut *lock_conn)
-        .await?;
-    if !locked {
-        return Ok(0);
+/// Drop-safe session advisory lock guard (prevents leaking the lock back to the pool on cancel).
+struct ProfanityLockGuard {
+    conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
+}
+
+impl ProfanityLockGuard {
+    async fn try_acquire(pool: &PgPool) -> AppResult<Option<Self>> {
+        let mut conn = pool.acquire().await?;
+        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(BACKFILL_LOCK_KEY)
+            .fetch_one(&mut *conn)
+            .await?;
+        if locked {
+            Ok(Some(Self { conn: Some(conn) }))
+        } else {
+            Ok(None)
+        }
     }
 
-    let result = run_profanity_backfill_locked(pool, min_word_len).await;
-    let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
-        .bind(BACKFILL_LOCK_KEY)
-        .execute(&mut *lock_conn)
-        .await;
+    async fn unlock(mut self) {
+        if let Some(mut conn) = self.conn.take() {
+            let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
+                .bind(BACKFILL_LOCK_KEY)
+                .execute(&mut *conn)
+                .await;
+        }
+    }
+}
+
+impl Drop for ProfanityLockGuard {
+    fn drop(&mut self) {
+        if let Some(mut conn) = self.conn.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move {
+                let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
+                    .bind(BACKFILL_LOCK_KEY)
+                    .execute(&mut *conn)
+                    .await;
+            });
+        }
+    }
+}
+
+#[derive(Default)]
+struct DailyAgg {
+    msgs: i32,
+    words: i32,
+    swears: i32,
+    swear_msgs: i32,
+}
+
+#[derive(Default)]
+struct TotalAgg {
+    swears: i64,
+    swear_msgs: i64,
+    tracked_words: i64,
+    max_swear: i32,
+    last_swear_at: Option<DateTime<Utc>>,
+}
+
+struct PageAggregation {
+    daily: std::collections::BTreeMap<(i64, i64, NaiveDate), DailyAgg>,
+    totals: std::collections::BTreeMap<(i64, i64), TotalAgg>,
+    counted_cids: Vec<i64>,
+    counted_mids: Vec<i32>,
+    scanned: u64,
+}
+
+/// Resumable, non-destructive background backfill of `user_chat_daily_stats` and
+/// `user_chat_counters.{swear_count, swear_msg_count, swear_tracked_words, max_swear_in_msg, last_swear_at}`
+/// using the per-message `messages.swear_counted` marker (eliminating live-ingest double-counting).
+pub async fn run_profanity_backfill_once(
+    pool: &PgPool,
+    min_word_len: usize,
+    shutdown: Option<CancellationToken>,
+) -> AppResult<u64> {
+    let Some(lock) = ProfanityLockGuard::try_acquire(pool).await? else {
+        return Ok(0);
+    };
+    let result = run_profanity_backfill_locked(pool, min_word_len, shutdown).await;
+    lock.unlock().await;
     result
 }
 
-async fn run_profanity_backfill_locked(pool: &PgPool, min_word_len: usize) -> AppResult<u64> {
-    let existing: Option<(bool, i64, i32, Option<String>)> = sqlx::query_as(
-        "SELECT done, cursor_chat_id, cursor_message_id, fingerprint FROM backfill_progress WHERE task = $1",
+async fn run_profanity_backfill_locked(
+    pool: &PgPool,
+    min_word_len: usize,
+    shutdown: Option<CancellationToken>,
+) -> AppResult<u64> {
+    let existing: Option<(bool, i64, i32, i64)> = sqlx::query_as(
+        "SELECT completed, last_chat_id, last_message_id, processed_rows FROM backfill_progress WHERE task_name = $1",
     )
     .bind(BACKFILL_TASK_NAME)
     .fetch_optional(pool)
     .await?;
 
-    let (mut cursor_chat, mut cursor_msg, cutoff_ts) = match existing {
+    let (mut cursor_chat, mut cursor_msg, mut processed_total) = match existing {
         Some((true, _, _, _)) => return Ok(0),
-        Some((false, c_chat, c_msg, Some(fp))) => {
-            let ts = DateTime::parse_from_rfc3339(&fp)
-                .map(|d| d.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now());
-            (c_chat, c_msg, ts)
-        }
-        _ => {
-            let now = Utc::now();
+        Some((false, c_chat, c_msg, proc_rows)) => (c_chat, c_msg, proc_rows),
+        None => {
             sqlx::query(
                 r#"
-                INSERT INTO backfill_progress (task, cursor_chat_id, cursor_message_id, fingerprint, done, updated_at)
-                VALUES ($1, -9223372036854775808, -2147483648, $2, FALSE, NOW())
-                ON CONFLICT (task) DO UPDATE SET
-                    fingerprint = COALESCE(backfill_progress.fingerprint, EXCLUDED.fingerprint),
-                    updated_at = NOW()
+                INSERT INTO backfill_progress (
+                    task_name, last_chat_id, last_message_id, processed_rows, fingerprint, completed, updated_at
+                )
+                VALUES ($1, -9223372036854775808, -2147483648, 0, $2, FALSE, NOW())
+                ON CONFLICT (task_name) DO NOTHING
                 "#,
             )
             .bind(BACKFILL_TASK_NAME)
-            .bind(now.to_rfc3339())
+            .bind(BACKFILL_FINGERPRINT)
             .execute(pool)
             .await?;
-            (i64::MIN, i32::MIN, now)
+            (i64::MIN, i32::MIN, 0_i64)
         }
     };
 
     let mut total_scanned = 0_u64;
     loop {
+        if shutdown
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Ok(total_scanned);
+        }
+
         let rows: Vec<BackfillMsgRow> = sqlx::query_as(
             r#"
-            SELECT m.chat_id, m.message_id, m.user_id, m.text, m.created_at
+            SELECT m.chat_id, m.message_id, m.user_id, m.text, m.entities, m.created_at
             FROM messages m
             LEFT JOIN users u ON u.user_id = m.user_id
             WHERE (m.chat_id, m.message_id) > ($1, $2)
+              AND NOT m.swear_counted
+              AND m.analytics_counted
               AND m.chat_id < 0
               AND m.user_id IS NOT NULL
+              AND m.sender_chat_id IS NULL
+              AND m.user_id NOT IN (777000, 1087968824, 136817688)
               AND m.forward_origin IS NULL
               AND m.text IS NOT NULL
               AND NOT m.migrated_history
               AND NOT m.text_redacted
-              AND m.created_at < $3
               AND NOT COALESCE(u.is_bot, FALSE)
             ORDER BY m.chat_id ASC, m.message_id ASC
-            LIMIT $4
+            LIMIT $3
             "#,
         )
         .bind(cursor_chat)
         .bind(cursor_msg)
-        .bind(cutoff_ts)
         .bind(BACKFILL_PAGE_SIZE)
         .fetch_all(pool)
         .await?;
 
         if rows.is_empty() {
             sqlx::query(
-                "UPDATE backfill_progress SET done = TRUE, updated_at = NOW() WHERE task = $1",
+                "UPDATE backfill_progress SET completed = TRUE, updated_at = NOW() WHERE task_name = $1",
             )
             .bind(BACKFILL_TASK_NAME)
             .execute(pool)
@@ -676,157 +868,223 @@ async fn run_profanity_backfill_locked(pool: &PgPool, min_word_len: usize) -> Ap
             return Ok(total_scanned);
         }
 
+        let batch_len = rows.len();
         let last = rows.last().expect("non-empty batch");
         cursor_chat = last.chat_id;
         cursor_msg = last.message_id;
 
-        #[derive(Default)]
-        struct DailyAgg {
-            msgs: i32,
-            words: i32,
-            swears: i32,
-            swear_msgs: i32,
-        }
-        #[derive(Default)]
-        struct TotalAgg {
-            swears: i64,
-            swear_msgs: i64,
-            tracked_words: i64,
-            max_swear: i32,
-            last_swear_at: Option<DateTime<Utc>>,
-        }
+        // Offload CPU-bound profanity regex & entity parsing to blocking pool.
+        let agg = tokio::task::spawn_blocking(move || {
+            let mut out = PageAggregation {
+                daily: std::collections::BTreeMap::new(),
+                totals: std::collections::BTreeMap::new(),
+                counted_cids: Vec::with_capacity(rows.len()),
+                counted_mids: Vec::with_capacity(rows.len()),
+                scanned: 0,
+            };
+            for row in rows {
+                out.scanned += 1;
+                out.counted_cids.push(row.chat_id);
+                out.counted_mids.push(row.message_id);
+                if row.text.trim_start().starts_with('/') {
+                    continue;
+                }
+                let (_, word_count, _, _, is_cmd) =
+                    extract_text_stats(Some(&row.text), min_word_len);
+                if is_cmd {
+                    continue;
+                }
+                let ents: Vec<QuoteEntity> = row
+                    .entities
+                    .as_ref()
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                let skip = extract_profanity_skip_ranges(&row.text, &ents);
+                let swears = i64::from(count_profanity(&row.text, &skip));
+                let tracked = word_count.max(swears);
+                if tracked == 0 && swears == 0 {
+                    continue;
+                }
+                let swear_msg = i64::from(swears > 0);
+                let day = row.created_at.date_naive();
 
-        // Aggregate per (chat_id, user_id, day) and per (chat_id, user_id) in memory before upserting.
-        let mut daily: std::collections::BTreeMap<(i64, i64, NaiveDate), DailyAgg> =
-            std::collections::BTreeMap::new();
-        let mut totals: std::collections::BTreeMap<(i64, i64), TotalAgg> =
-            std::collections::BTreeMap::new();
+                let d_entry = out
+                    .daily
+                    .entry((row.chat_id, row.user_id, day))
+                    .or_default();
+                d_entry.msgs += 1;
+                d_entry.words += tracked as i32;
+                d_entry.swears += swears as i32;
+                d_entry.swear_msgs += swear_msg as i32;
 
-        for row in &rows {
-            total_scanned += 1;
-            let trimmed = row.text.trim_start();
-            if trimmed.starts_with('/') {
-                continue;
+                let t_entry = out.totals.entry((row.chat_id, row.user_id)).or_default();
+                t_entry.swears += swears;
+                t_entry.swear_msgs += swear_msg;
+                t_entry.tracked_words += tracked;
+                t_entry.max_swear = t_entry.max_swear.max(swears as i32);
+                if swears > 0 {
+                    t_entry.last_swear_at = Some(match t_entry.last_swear_at {
+                        Some(prev) => prev.max(row.created_at),
+                        None => row.created_at,
+                    });
+                }
             }
-            let (_, word_count, _, _, is_cmd) = extract_text_stats(Some(&row.text), min_word_len);
-            if is_cmd {
-                continue;
-            }
-            let swears = i64::from(count_profanity(&row.text, &[]));
-            let tracked = word_count.max(swears);
-            if tracked == 0 && swears == 0 {
-                continue;
-            }
-            let swear_msg = i64::from(swears > 0);
-            let day = row.created_at.date_naive();
+            out
+        })
+        .await
+        .map_err(|err| crate::error::AppError::Other(err.into()))?;
 
-            let d_entry = daily.entry((row.chat_id, row.user_id, day)).or_default();
-            d_entry.msgs += 1;
-            d_entry.words += tracked as i32;
-            d_entry.swears += swears as i32;
-            d_entry.swear_msgs += swear_msg as i32;
+        total_scanned += agg.scanned;
+        processed_total += agg.scanned as i64;
 
-            let t_entry = totals.entry((row.chat_id, row.user_id)).or_default();
-            t_entry.swears += swears;
-            t_entry.swear_msgs += swear_msg;
-            t_entry.tracked_words += tracked;
-            t_entry.max_swear = t_entry.max_swear.max(swears as i32);
-            if swears > 0 {
-                t_entry.last_swear_at = Some(match t_entry.last_swear_at {
-                    Some(prev) => prev.max(row.created_at),
-                    None => row.created_at,
-                });
-            }
-        }
+        // Pre-build sorted UNNEST slices; commit in strict lock order matching live ingest:
+        // messages (swear_counted) -> user_chat_counters -> user_chat_daily_stats -> backfill_progress.
+        let t_cids: Vec<i64> = agg.totals.keys().map(|(c, _)| *c).collect();
+        let t_uids: Vec<i64> = agg.totals.keys().map(|(_, u)| *u).collect();
+        let t_swears: Vec<i64> = agg.totals.values().map(|v| v.swears).collect();
+        let t_smsgs: Vec<i64> = agg.totals.values().map(|v| v.swear_msgs).collect();
+        let t_words: Vec<i64> = agg.totals.values().map(|v| v.tracked_words).collect();
+        let t_max: Vec<i32> = agg.totals.values().map(|v| v.max_swear).collect();
+        let t_last: Vec<Option<DateTime<Utc>>> =
+            agg.totals.values().map(|v| v.last_swear_at).collect();
 
-        let mut tx = pool.begin().await?;
-        for ((cid, uid, day), agg) in daily {
+        let d_cids: Vec<i64> = agg.daily.keys().map(|(c, _, _)| *c).collect();
+        let d_uids: Vec<i64> = agg.daily.keys().map(|(_, u, _)| *u).collect();
+        let d_days: Vec<NaiveDate> = agg.daily.keys().map(|(_, _, d)| *d).collect();
+        let d_msgs: Vec<i32> = agg.daily.values().map(|v| v.msgs).collect();
+        let d_words: Vec<i32> = agg.daily.values().map(|v| v.words).collect();
+        let d_swears: Vec<i32> = agg.daily.values().map(|v| v.swears).collect();
+        let d_smsgs: Vec<i32> = agg.daily.values().map(|v| v.swear_msgs).collect();
+
+        let is_last_page = (batch_len as i64) < BACKFILL_PAGE_SIZE;
+
+        with_pg_retry(|| async {
+            let mut tx = pool.begin().await?;
+            sqlx::query("SET LOCAL lock_timeout = '2s'")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("SET LOCAL synchronous_commit = off")
+                .execute(&mut *tx)
+                .await?;
+
+            // 1. Mark messages swear_counted atomically inside the same tx.
             sqlx::query(
                 r#"
-                INSERT INTO user_chat_daily_stats (chat_id, user_id, day, msg_count, word_count, swear_count, swear_msg_count)
-                VALUES ($1, $2, $3, $4, $5, $6, $7)
-                ON CONFLICT (chat_id, user_id, day) DO UPDATE SET
-                    msg_count = user_chat_daily_stats.msg_count + EXCLUDED.msg_count,
-                    word_count = user_chat_daily_stats.word_count + EXCLUDED.word_count,
-                    swear_count = user_chat_daily_stats.swear_count + EXCLUDED.swear_count,
-                    swear_msg_count = user_chat_daily_stats.swear_msg_count + EXCLUDED.swear_msg_count
+                UPDATE messages m
+                SET swear_counted = TRUE
+                FROM UNNEST($1::bigint[], $2::integer[]) AS v(cid, mid)
+                WHERE m.chat_id = v.cid AND m.message_id = v.mid AND NOT m.swear_counted
                 "#,
             )
-            .bind(cid)
-            .bind(uid)
-            .bind(day)
-            .bind(agg.msgs)
-            .bind(agg.words)
-            .bind(agg.swears)
-            .bind(agg.swear_msgs)
+            .bind(&agg.counted_cids)
+            .bind(&agg.counted_mids)
             .execute(&mut *tx)
             .await?;
-        }
-        for ((cid, uid), agg) in totals {
+
+            // 2. Counters (same lock order as ingest: messages -> user_chat_counters -> user_chat_daily_stats).
+            if !t_cids.is_empty() {
+                sqlx::query(
+                    r#"
+                    INSERT INTO user_chat_counters (
+                        chat_id, user_id, swear_count, swear_msg_count, swear_tracked_words,
+                        max_swear_in_msg, last_swear_at
+                    )
+                    SELECT c, u, sc, smc, tw, ms, ls
+                    FROM UNNEST(
+                        $1::bigint[], $2::bigint[], $3::bigint[], $4::bigint[], $5::bigint[],
+                        $6::integer[], $7::timestamptz[]
+                    ) AS t(c, u, sc, smc, tw, ms, ls)
+                    ORDER BY c, u
+                    ON CONFLICT (chat_id, user_id) DO UPDATE SET
+                        swear_count = user_chat_counters.swear_count + EXCLUDED.swear_count,
+                        swear_msg_count = user_chat_counters.swear_msg_count + EXCLUDED.swear_msg_count,
+                        swear_tracked_words = user_chat_counters.swear_tracked_words + EXCLUDED.swear_tracked_words,
+                        max_swear_in_msg = GREATEST(user_chat_counters.max_swear_in_msg, EXCLUDED.max_swear_in_msg),
+                        last_swear_at = CASE
+                            WHEN EXCLUDED.last_swear_at IS NULL THEN user_chat_counters.last_swear_at
+                            WHEN user_chat_counters.last_swear_at IS NULL THEN EXCLUDED.last_swear_at
+                            ELSE GREATEST(user_chat_counters.last_swear_at, EXCLUDED.last_swear_at)
+                        END
+                    "#,
+                )
+                .bind(&t_cids)
+                .bind(&t_uids)
+                .bind(&t_swears)
+                .bind(&t_smsgs)
+                .bind(&t_words)
+                .bind(&t_max)
+                .bind(&t_last)
+                .execute(&mut *tx)
+                .await?;
+            }
+
+            // 3. Daily stats.
+            if !d_cids.is_empty() {
+                sqlx::query(
+                    r#"
+                    INSERT INTO user_chat_daily_stats (
+                        chat_id, user_id, day, msg_count, word_count, swear_count, swear_msg_count
+                    )
+                    SELECT c, u, d, mc, wc, sc, smc
+                    FROM UNNEST(
+                        $1::bigint[], $2::bigint[], $3::date[], $4::integer[], $5::integer[],
+                        $6::integer[], $7::integer[]
+                    ) AS t(c, u, d, mc, wc, sc, smc)
+                    ORDER BY c, u, d
+                    ON CONFLICT (chat_id, user_id, day) DO UPDATE SET
+                        msg_count = user_chat_daily_stats.msg_count + EXCLUDED.msg_count,
+                        word_count = user_chat_daily_stats.word_count + EXCLUDED.word_count,
+                        swear_count = user_chat_daily_stats.swear_count + EXCLUDED.swear_count,
+                        swear_msg_count = user_chat_daily_stats.swear_msg_count + EXCLUDED.swear_msg_count
+                    "#,
+                )
+                .bind(&d_cids)
+                .bind(&d_uids)
+                .bind(&d_days)
+                .bind(&d_msgs)
+                .bind(&d_words)
+                .bind(&d_swears)
+                .bind(&d_smsgs)
+                .execute(&mut *tx)
+                .await?;
+            }
+
+            // 4. Advance cursor atomically.
             sqlx::query(
                 r#"
-                UPDATE user_chat_counters
-                SET swear_count = swear_count + $3,
-                    swear_msg_count = swear_msg_count + $4,
-                    swear_tracked_words = swear_tracked_words + $5,
-                    max_swear_in_msg = GREATEST(max_swear_in_msg, $6),
-                    last_swear_at = CASE
-                        WHEN $7::TIMESTAMPTZ IS NULL THEN last_swear_at
-                        WHEN last_swear_at IS NULL THEN $7
-                        ELSE GREATEST(last_swear_at, $7)
-                    END
-                WHERE chat_id = $1 AND user_id = $2
+                UPDATE backfill_progress
+                SET last_chat_id = $2,
+                    last_message_id = $3,
+                    processed_rows = $4,
+                    completed = $5,
+                    updated_at = NOW()
+                WHERE task_name = $1
                 "#,
-            )
-            .bind(cid)
-            .bind(uid)
-            .bind(agg.swears)
-            .bind(agg.swear_msgs)
-            .bind(agg.tracked_words)
-            .bind(agg.max_swear)
-            .bind(agg.last_swear_at)
-            .execute(&mut *tx)
-            .await?;
-        }
-        sqlx::query(
-            "UPDATE backfill_progress SET cursor_chat_id = $2, cursor_message_id = $3, updated_at = NOW() WHERE task = $1",
-        )
-        .bind(BACKFILL_TASK_NAME)
-        .bind(cursor_chat)
-        .bind(cursor_msg)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-
-        if rows.len() < BACKFILL_PAGE_SIZE as usize {
-            sqlx::query(
-                "UPDATE backfill_progress SET done = TRUE, updated_at = NOW() WHERE task = $1",
             )
             .bind(BACKFILL_TASK_NAME)
-            .execute(pool)
+            .bind(cursor_chat)
+            .bind(cursor_msg)
+            .bind(processed_total)
+            .bind(is_last_page)
+            .execute(&mut *tx)
             .await?;
+
+            tx.commit().await?;
+            Ok(())
+        })
+        .await?;
+
+        if is_last_page {
             info!(scanned = total_scanned, "profanity backfill completed");
             return Ok(total_scanned);
         }
-        tokio::task::yield_now().await;
+        tokio::time::sleep(StdDuration::from_millis(50)).await;
     }
 }
 
 /// Helper used by tests or callers that already have first/last name fields.
 pub fn display_name_or_id(first: Option<&str>, last: Option<&str>, user_id: i64) -> String {
     format_display_name(first, last, user_id)
-}
-
-pub async fn mark_weekly_mat_quiz_posted(pool: &PgPool, chat_id: i64, week_key: &str) {
-    if let Err(err) =
-        sqlx::query("UPDATE chats SET mat_weekly_quiz_last_week = $2 WHERE chat_id = $1")
-            .bind(chat_id)
-            .bind(week_key)
-            .execute(pool)
-            .await
-    {
-        warn!(chat_id, error = %err, "failed updating mat_weekly_quiz_last_week");
-    }
 }
 
 #[cfg(test)]
@@ -846,5 +1104,19 @@ mod tests {
         assert_eq!(profanity_tier_ru(4.0), "Бывалый");
         assert_eq!(profanity_tier_ru(7.5), "Грузчик");
         assert_eq!(profanity_tier_ru(12.0), "Сапожник");
+        assert_eq!(plural_mat(1), "мат");
+        assert_eq!(plural_mat(2), "мата");
+        assert_eq!(plural_mat(5), "матов");
+        assert_eq!(plural_mat(11), "матов");
+        assert_eq!(plural_word(1), "слово");
+        assert_eq!(plural_word(3), "слова");
+        assert_eq!(plural_word(12), "слов");
+    }
+
+    #[test]
+    fn disambiguates_duplicate_quiz_names() {
+        let labels =
+            disambiguate_option_labels(&["Саша".to_owned(), "Петя".to_owned(), "Саша".to_owned()]);
+        assert_eq!(labels, vec!["Саша (1)", "Петя", "Саша (2)"]);
     }
 }

@@ -243,9 +243,9 @@ async fn ingest_message_and_analytics_once(
                 chat_id, message_id, message_thread_id, user_id, sender_chat_id,
                 sender_name_cache, reply_to_message_id, forward_origin, text,
                 entities, media_type, file_id, file_unique_id, media_group_id,
-                special_payload, is_topic_message, created_at, analytics_counted, text_redacted
+                special_payload, is_topic_message, created_at, analytics_counted, text_redacted, swear_counted
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $32, $33, $14, $15, $16::BIGINT IS NOT NULL, $34)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $32, $33, $14, $15, $16::BIGINT IS NOT NULL, $34, $16::BIGINT IS NOT NULL)
             ON CONFLICT (chat_id, message_id) DO UPDATE SET
                 message_thread_id = EXCLUDED.message_thread_id, user_id = EXCLUDED.user_id,
                 sender_chat_id = EXCLUDED.sender_chat_id, sender_name_cache = EXCLUDED.sender_name_cache,
@@ -256,7 +256,8 @@ async fn ingest_message_and_analytics_once(
                 is_topic_message = EXCLUDED.is_topic_message, created_at = EXCLUDED.created_at,
                 edited_at = NULL, migrated_history = FALSE,
                 analytics_counted = EXCLUDED.analytics_counted,
-                text_redacted = EXCLUDED.text_redacted
+                text_redacted = EXCLUDED.text_redacted,
+                swear_counted = EXCLUDED.swear_counted
             WHERE messages.migrated_history
             RETURNING 1
         ),
@@ -392,6 +393,7 @@ struct PrevMessageForEdit {
     migrated_history: bool,
     analytics_counted: bool,
     text_redacted: bool,
+    swear_counted: bool,
 }
 
 /// Atomically updates an archived message on `edited_message` and reconciles
@@ -432,7 +434,7 @@ async fn apply_edited_message_and_analytics_once(
 
     let prev = sqlx::query_as::<_, PrevMessageForEdit>(
         r#"
-        SELECT user_id, forward_origin, text, entities, created_at, edited_at, migrated_history, analytics_counted, text_redacted
+        SELECT user_id, forward_origin, text, entities, created_at, edited_at, migrated_history, analytics_counted, text_redacted, swear_counted
         FROM messages
         WHERE chat_id = $1 AND message_id = $2
         FOR UPDATE
@@ -558,45 +560,53 @@ async fn apply_edited_message_and_analytics_once(
         let d_emojis = new_emojis - old_emojis;
         let d_cmd = i64::from(new_cmd) - i64::from(old_cmd);
 
-        let old_entities: Vec<crate::render::QuoteEntity> = prev
-            .entities
-            .as_ref()
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
-        let new_entities: Vec<crate::render::QuoteEntity> = msg
-            .entities
-            .as_ref()
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
+        let (d_swears, d_swear_msg, d_tracked, new_swears, new_tracked) = if prev.swear_counted {
+            let old_entities: Vec<crate::render::QuoteEntity> = prev
+                .entities
+                .as_ref()
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let new_entities: Vec<crate::render::QuoteEntity> = msg
+                .entities
+                .as_ref()
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
 
-        let old_swears = if old_cmd {
-            0_i64
+            let old_swears = if old_cmd {
+                0_i64
+            } else {
+                prev.text
+                    .as_deref()
+                    .map(|t| {
+                        let skip =
+                            crate::bot::telegram::extract_profanity_skip_ranges(t, &old_entities);
+                        i64::from(crate::features::profanity::count_profanity(t, &skip))
+                    })
+                    .unwrap_or(0)
+            };
+            let new_swears = if new_cmd {
+                0_i64
+            } else {
+                msg.text
+                    .map(|t| {
+                        let skip =
+                            crate::bot::telegram::extract_profanity_skip_ranges(t, &new_entities);
+                        i64::from(crate::features::profanity::count_profanity(t, &skip))
+                    })
+                    .unwrap_or(0)
+            };
+            let old_tracked = if old_cmd { 0 } else { old_wc.max(old_swears) };
+            let new_tracked = if new_cmd { 0 } else { new_wc.max(new_swears) };
+            (
+                new_swears - old_swears,
+                i64::from(new_swears > 0) - i64::from(old_swears > 0),
+                new_tracked - old_tracked,
+                new_swears,
+                new_tracked,
+            )
         } else {
-            prev.text
-                .as_deref()
-                .map(|t| {
-                    let skip =
-                        crate::bot::telegram::extract_profanity_skip_ranges(t, &old_entities);
-                    i64::from(crate::features::profanity::count_profanity(t, &skip))
-                })
-                .unwrap_or(0)
+            (0, 0, 0, 0, 0)
         };
-        let new_swears = if new_cmd {
-            0_i64
-        } else {
-            msg.text
-                .map(|t| {
-                    let skip =
-                        crate::bot::telegram::extract_profanity_skip_ranges(t, &new_entities);
-                    i64::from(crate::features::profanity::count_profanity(t, &skip))
-                })
-                .unwrap_or(0)
-        };
-        let old_tracked = if old_cmd { 0 } else { old_wc.max(old_swears) };
-        let new_tracked = if new_cmd { 0 } else { new_wc.max(new_swears) };
-        let d_swears = new_swears - old_swears;
-        let d_swear_msg = i64::from(new_swears > 0) - i64::from(old_swears > 0);
-        let d_tracked = new_tracked - old_tracked;
 
         if d_wc != 0
             || d_chars != 0
@@ -616,7 +626,11 @@ async fn apply_edited_message_and_analytics_once(
                     swear_count = GREATEST(0, swear_count + $7),
                     swear_msg_count = GREATEST(0, swear_msg_count + $8),
                     swear_tracked_words = GREATEST(0, swear_tracked_words + $9),
-                    max_swear_in_msg = GREATEST(max_swear_in_msg, $10)
+                    max_swear_in_msg = GREATEST(max_swear_in_msg, $10),
+                    last_swear_at = CASE
+                        WHEN $10 > 0 THEN GREATEST(COALESCE(last_swear_at, $11), $11)
+                        ELSE last_swear_at
+                    END
                 WHERE chat_id = $1 AND user_id = $2
                 "#,
             )
@@ -630,18 +644,19 @@ async fn apply_edited_message_and_analytics_once(
             .bind(d_swear_msg)
             .bind(d_tracked)
             .bind(new_swears as i32)
+            .bind(edit.edited_at)
             .execute(&mut *tx)
             .await?;
         }
 
-        if d_swears != 0 || d_swear_msg != 0 || d_tracked != 0 {
+        if prev.swear_counted && (d_swears != 0 || d_swear_msg != 0 || d_tracked != 0) {
             let orig_day = prev.created_at.date_naive();
             sqlx::query(
                 r#"
                 INSERT INTO user_chat_daily_stats (
                     chat_id, user_id, day, msg_count, word_count, swear_count, swear_msg_count
                 )
-                VALUES ($1, $2, $3, 1, GREATEST(0, $4), GREATEST(0, $5), GREATEST(0, $6))
+                VALUES ($1, $2, $3, 1, $7, $8, $9)
                 ON CONFLICT (chat_id, user_id, day) DO UPDATE SET
                     word_count = GREATEST(0, user_chat_daily_stats.word_count + $4),
                     swear_count = GREATEST(0, user_chat_daily_stats.swear_count + $5),
@@ -654,6 +669,9 @@ async fn apply_edited_message_and_analytics_once(
             .bind(d_tracked as i32)
             .bind(d_swears as i32)
             .bind(d_swear_msg as i32)
+            .bind(new_tracked as i32)
+            .bind(new_swears as i32)
+            .bind(i32::from(new_swears > 0))
             .execute(&mut *tx)
             .await?;
         }
@@ -754,11 +772,14 @@ struct ArchiveScanRow {
     message_id: i32,
     user_id: Option<i64>,
     text: Option<String>,
+    entities: Option<serde_json::Value>,
     media_type: String,
     reply_to_message_id: Option<i32>,
     created_at: DateTime<Utc>,
     should_count: bool,
     analytics_counted: bool,
+    swear_counted: bool,
+    sender_chat_id: Option<i64>,
 }
 
 #[derive(FromRow)]
@@ -786,6 +807,11 @@ struct CounterTotals {
     doc_count: i64,
     reply_count: i64,
     last_msg_at: Option<DateTime<Utc>>,
+    swear_count: i64,
+    swear_msg_count: i64,
+    swear_tracked_words: i64,
+    max_swear_in_msg: i32,
+    last_swear_at: Option<DateTime<Utc>>,
 }
 
 /// Runs a one-time idempotent startup rebuild of word tables and group counters from `messages`
@@ -958,6 +984,7 @@ async fn rebuild_word_stats_locked(
                     m.message_id,
                     m.user_id,
                     m.text,
+                    m.entities,
                     m.media_type,
                     m.reply_to_message_id,
                     m.created_at,
@@ -968,7 +995,9 @@ async fn rebuild_word_stats_locked(
                         AND NOT m.migrated_history
                         AND NOT COALESCE(u.is_bot, FALSE)
                     ) AS should_count,
-                    m.analytics_counted
+                    m.analytics_counted,
+                    m.swear_counted,
+                    m.sender_chat_id
                 FROM messages m
                 LEFT JOIN users u ON u.user_id = m.user_id
                 WHERE (m.chat_id, m.message_id) > ($1, $2)
@@ -989,6 +1018,7 @@ async fn rebuild_word_stats_locked(
                     m.message_id,
                     m.user_id,
                     m.text,
+                    m.entities,
                     m.media_type,
                     m.reply_to_message_id,
                     m.created_at,
@@ -999,7 +1029,9 @@ async fn rebuild_word_stats_locked(
                         AND NOT m.migrated_history
                         AND NOT COALESCE(u.is_bot, FALSE)
                     ) AS should_count,
-                    m.analytics_counted
+                    m.analytics_counted,
+                    m.swear_counted,
+                    m.sender_chat_id
                 FROM messages m
                 LEFT JOIN users u ON u.user_id = m.user_id
                 ORDER BY m.chat_id, m.message_id
@@ -1062,6 +1094,33 @@ async fn rebuild_word_stats_locked(
                     .last_msg_at
                     .map_or(row.created_at, |prev| prev.max(row.created_at)),
             );
+            if row.swear_counted
+                && row.sender_chat_id.is_none()
+                && !matches!(user_id, 777_000 | 1_087_968_824 | 136_817_688)
+                && !is_cmd
+                && let Some(raw_text) = row.text.as_deref()
+            {
+                let ents: Vec<crate::render::QuoteEntity> = row
+                    .entities
+                    .as_ref()
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                let skip = crate::bot::telegram::extract_profanity_skip_ranges(raw_text, &ents);
+                let swears =
+                    i64::from(crate::features::profanity::count_profanity(raw_text, &skip));
+                let tracked = wc.max(swears);
+                entry.swear_count += swears;
+                entry.swear_msg_count += i64::from(swears > 0);
+                entry.swear_tracked_words += tracked;
+                entry.max_swear_in_msg = entry.max_swear_in_msg.max(swears as i32);
+                if swears > 0 {
+                    entry.last_swear_at = Some(
+                        entry
+                            .last_swear_at
+                            .map_or(row.created_at, |prev| prev.max(row.created_at)),
+                    );
+                }
+            }
 
             for (word, cnt) in tokens {
                 let ws_entry = word_stats
@@ -1111,20 +1170,29 @@ async fn rebuild_word_stats_locked(
             let replies: Vec<i64> = counters.values().map(|t| t.reply_count).collect();
             let last_at: Vec<Option<DateTime<Utc>>> =
                 counters.values().map(|t| t.last_msg_at).collect();
+            let swear_counts: Vec<i64> = counters.values().map(|t| t.swear_count).collect();
+            let swear_msg_counts: Vec<i64> = counters.values().map(|t| t.swear_msg_count).collect();
+            let swear_tracked: Vec<i64> =
+                counters.values().map(|t| t.swear_tracked_words).collect();
+            let max_swears: Vec<i32> = counters.values().map(|t| t.max_swear_in_msg).collect();
+            let last_swear: Vec<Option<DateTime<Utc>>> =
+                counters.values().map(|t| t.last_swear_at).collect();
             sqlx::query(
                 r#"
                 INSERT INTO user_chat_counters_staging (
                     chat_id, user_id, msg_count, word_count, char_count, emoji_count, command_count,
                     photo_count, video_count, voice_count, video_note_count, sticker_count, gif_count,
-                    doc_count, reply_count, forward_count, last_msg_at
+                    doc_count, reply_count, forward_count, last_msg_at,
+                    swear_count, swear_msg_count, swear_tracked_words, max_swear_in_msg, last_swear_at
                 )
-                SELECT c, u, m, w, ch, e, cmd, ph, v, vo, vn, st, g, d, r, 0, la
+                SELECT c, u, m, w, ch, e, cmd, ph, v, vo, vn, st, g, d, r, 0, la, sc, smc, stw, msm, lsa
                 FROM UNNEST(
                     $1::bigint[], $2::bigint[], $3::bigint[], $4::bigint[], $5::bigint[],
                     $6::bigint[], $7::bigint[], $8::bigint[], $9::bigint[], $10::bigint[],
                     $11::bigint[], $12::bigint[], $13::bigint[], $14::bigint[], $15::bigint[],
-                    $16::timestamptz[]
-                ) AS t(c, u, m, w, ch, e, cmd, ph, v, vo, vn, st, g, d, r, la)
+                    $16::timestamptz[], $17::bigint[], $18::bigint[], $19::bigint[],
+                    $20::integer[], $21::timestamptz[]
+                ) AS t(c, u, m, w, ch, e, cmd, ph, v, vo, vn, st, g, d, r, la, sc, smc, stw, msm, lsa)
                 ON CONFLICT (chat_id, user_id) DO UPDATE SET
                     msg_count = user_chat_counters_staging.msg_count + EXCLUDED.msg_count,
                     word_count = user_chat_counters_staging.word_count + EXCLUDED.word_count,
@@ -1139,7 +1207,16 @@ async fn rebuild_word_stats_locked(
                     gif_count = user_chat_counters_staging.gif_count + EXCLUDED.gif_count,
                     doc_count = user_chat_counters_staging.doc_count + EXCLUDED.doc_count,
                     reply_count = user_chat_counters_staging.reply_count + EXCLUDED.reply_count,
-                    last_msg_at = GREATEST(user_chat_counters_staging.last_msg_at, EXCLUDED.last_msg_at)
+                    last_msg_at = GREATEST(user_chat_counters_staging.last_msg_at, EXCLUDED.last_msg_at),
+                    swear_count = user_chat_counters_staging.swear_count + EXCLUDED.swear_count,
+                    swear_msg_count = user_chat_counters_staging.swear_msg_count + EXCLUDED.swear_msg_count,
+                    swear_tracked_words = user_chat_counters_staging.swear_tracked_words + EXCLUDED.swear_tracked_words,
+                    max_swear_in_msg = GREATEST(user_chat_counters_staging.max_swear_in_msg, EXCLUDED.max_swear_in_msg),
+                    last_swear_at = CASE
+                        WHEN EXCLUDED.last_swear_at IS NULL THEN user_chat_counters_staging.last_swear_at
+                        WHEN user_chat_counters_staging.last_swear_at IS NULL THEN EXCLUDED.last_swear_at
+                        ELSE GREATEST(user_chat_counters_staging.last_swear_at, EXCLUDED.last_swear_at)
+                    END
                 "#,
             )
             .bind(&chat_ids)
@@ -1158,6 +1235,11 @@ async fn rebuild_word_stats_locked(
             .bind(&docs)
             .bind(&replies)
             .bind(&last_at)
+            .bind(&swear_counts)
+            .bind(&swear_msg_counts)
+            .bind(&swear_tracked)
+            .bind(&max_swears)
+            .bind(&last_swear)
             .execute(&mut *tx)
             .await?;
         }
@@ -1253,12 +1335,14 @@ async fn rebuild_word_stats_locked(
         INSERT INTO user_chat_counters (
             chat_id, user_id, msg_count, word_count, char_count, emoji_count, command_count,
             photo_count, video_count, voice_count, video_note_count, sticker_count, gif_count,
-            doc_count, reply_count, forward_count, last_msg_at
+            doc_count, reply_count, forward_count, last_msg_at,
+            swear_count, swear_msg_count, swear_tracked_words, max_swear_in_msg, last_swear_at
         )
         SELECT
             chat_id, user_id, msg_count, word_count, char_count, emoji_count, command_count,
             photo_count, video_count, voice_count, video_note_count, sticker_count, gif_count,
-            doc_count, reply_count, forward_count, last_msg_at
+            doc_count, reply_count, forward_count, last_msg_at,
+            swear_count, swear_msg_count, swear_tracked_words, max_swear_in_msg, last_swear_at
         FROM user_chat_counters_staging
         "#,
     )

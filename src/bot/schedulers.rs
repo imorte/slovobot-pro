@@ -196,14 +196,22 @@ pub fn spawn_background_schedulers(bot: AppBot, state: AppState, shutdown: Cance
                     }
                     tick_count = tick_count.wrapping_add(1);
                     #[cfg(feature = "daily")]
-                    if let Err(err) = run_daily_autodraw_tick(&bot, &state, now).await {
-                        warn!(error = %err, "daily autodraw scheduler tick failed");
+                    match run_daily_autodraw_tick(&bot, &state, now).await {
+                        Ok(_) => state.metrics.record_job_success(crate::observability::ScheduledJob::DailyGames),
+                        Err(err) => warn!(error = %err, "daily autodraw scheduler tick failed"),
                     }
-                    if let Err(err) = run_weekly_digest_tick(&bot, &state, now).await {
-                        warn!(error = %err, "weekly digest scheduler tick failed");
+                    match run_weekly_digest_tick(&bot, &state, now).await {
+                        Ok(_) => state.metrics.record_job_success(crate::observability::ScheduledJob::WeeklyDigest),
+                        Err(err) => warn!(error = %err, "weekly digest scheduler tick failed"),
                     }
-                    if let Err(err) = run_daily_summary_tick(&bot, &state, now).await {
-                        warn!(error = %err, "daily summary scheduler tick failed");
+                    #[cfg(feature = "stats")]
+                    match run_weekly_mat_quiz_tick(&bot, &state, now).await {
+                        Ok(_) => state.metrics.record_job_success(crate::observability::ScheduledJob::WeeklyMatQuiz),
+                        Err(err) => warn!(error = %err, "weekly mat quiz scheduler tick failed"),
+                    }
+                    match run_daily_summary_tick(&bot, &state, now).await {
+                        Ok(_) => state.metrics.record_job_success(crate::observability::ScheduledJob::DailySummary),
+                        Err(err) => warn!(error = %err, "daily summary scheduler tick failed"),
                     }
                     #[cfg(feature = "miniapp")]
                     if state.cfg.webapp.enabled
@@ -569,42 +577,8 @@ pub async fn run_weekly_digest_tick(
         )
         .await
         {
-            MigratingSendOutcome::Sent { effective_chat_id } => {
+            MigratingSendOutcome::Sent { .. } => {
                 sent += 1;
-                #[cfg(feature = "stats")]
-                {
-                    let should_quiz: bool = sqlx::query_scalar(
-                        r#"
-                        SELECT mat_weekly_quiz_enabled
-                           AND COALESCE(mat_weekly_quiz_last_week, '') <> $2
-                        FROM chats
-                        WHERE chat_id = $1
-                        "#,
-                    )
-                    .bind(effective_chat_id)
-                    .bind(&cand.iso_week)
-                    .fetch_optional(state.db.pool())
-                    .await
-                    .ok()
-                    .flatten()
-                    .unwrap_or(false);
-                    if should_quiz
-                        && let Ok(true) = crate::bot::mat::send_weekly_mat_quiz(
-                            bot,
-                            state,
-                            ChatId(effective_chat_id),
-                            tid,
-                        )
-                        .await
-                    {
-                        crate::db::profanity::mark_weekly_mat_quiz_posted(
-                            state.db.pool(),
-                            effective_chat_id,
-                            &cand.iso_week,
-                        )
-                        .await;
-                    }
-                }
                 state
                     .metrics
                     .bot_digest_sent_total
@@ -653,6 +627,95 @@ async fn release_digest_claim(pool: &sqlx::PgPool, chat_id: i64, iso_week: &str)
     .bind(iso_week)
     .execute(pool)
     .await;
+}
+
+#[cfg(feature = "stats")]
+#[derive(FromRow)]
+struct DueMatQuizCandidate {
+    chat_id: i64,
+    home_thread_id: Option<i64>,
+    iso_week: String,
+}
+
+/// Independent weekly Sunday (>= 20:00 local time) scheduler for the «Кто главный сапожник недели?»
+/// quiz poll. Decoupled from `weekly_digest_enabled`, uses atomic claim-first SQL.
+#[cfg(feature = "stats")]
+pub async fn run_weekly_mat_quiz_tick(
+    bot: &AppBot,
+    state: &AppState,
+    now: DateTime<Utc>,
+) -> AppResult<usize> {
+    let candidates: Vec<DueMatQuizCandidate> = sqlx::query_as(
+        r#"
+        WITH valid_tz AS MATERIALIZED (
+            SELECT name FROM pg_timezone_names
+        ),
+        localized AS (
+            SELECT
+                c.chat_id,
+                c.home_thread_id,
+                c.mat_weekly_quiz_last_week,
+                ($1::timestamptz AT TIME ZONE COALESCE(vt.name, 'Europe/Moscow')) AS local_ts
+            FROM chats c
+            LEFT JOIN daily_game_settings dgs ON dgs.chat_id = c.chat_id
+            LEFT JOIN valid_tz vt ON vt.name = dgs.timezone
+            WHERE c.chat_id < 0
+              AND c.mat_weekly_quiz_enabled = TRUE
+              AND c.module_stats = TRUE
+              AND c.bot_status NOT IN ('left', 'kicked')
+        )
+        SELECT
+            l.chat_id,
+            l.home_thread_id,
+            to_char(l.local_ts, 'IYYY-"W"IW') AS iso_week
+        FROM localized l
+        WHERE EXTRACT(ISODOW FROM l.local_ts)::INT = 7
+          AND EXTRACT(HOUR FROM l.local_ts)::INT >= 20
+          AND l.mat_weekly_quiz_last_week IS DISTINCT FROM to_char(l.local_ts, 'IYYY-"W"IW')
+        ORDER BY l.chat_id
+        LIMIT $2
+        "#,
+    )
+    .bind(now)
+    .bind(SCHEDULER_BATCH_LIMIT)
+    .fetch_all(state.db.pool())
+    .await?;
+
+    let mut sent = 0_usize;
+    for cand in candidates {
+        if state.shutdown.is_cancelled() {
+            break;
+        }
+        if !crate::db::profanity::claim_weekly_mat_quiz(
+            state.db.pool(),
+            cand.chat_id,
+            &cand.iso_week,
+        )
+        .await?
+        {
+            continue;
+        }
+        let tid = home_thread(cand.home_thread_id);
+        match crate::bot::mat::send_weekly_mat_quiz(bot, state, ChatId(cand.chat_id), tid).await {
+            Ok(true) => sent += 1,
+            Ok(false) => {}
+            Err(err) => {
+                warn!(chat_id = cand.chat_id, error = %err, "weekly mat quiz send failed");
+                if !matches!(
+                    err,
+                    crate::error::AppError::Telegram(teloxide::RequestError::Api(_))
+                ) {
+                    crate::db::profanity::release_weekly_mat_quiz_claim(
+                        state.db.pool(),
+                        cand.chat_id,
+                        &cand.iso_week,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+    Ok(sent)
 }
 
 #[derive(FromRow)]
@@ -867,6 +930,9 @@ pub async fn run_daily_summary_tick(
             };
             if ai_res.provider != "local" {
                 state.metrics.record_ai_request(provider, result_label);
+                state
+                    .metrics
+                    .record_ai_request_duration_ms(provider, ai_res.latency_ms.max(0) as u64);
                 state.metrics.record_ai_tokens(
                     provider,
                     ai_res.tokens_in.max(0) as u64,
@@ -916,13 +982,16 @@ pub async fn run_daily_summary_tick(
             }
         };
 
+        #[cfg_attr(not(feature = "stats"), allow(unused_mut))]
         let mut html = html;
-        if let Ok(Some(hl)) = crate::db::profanity::get_chat_daily_profanity_highlights(
-            state.db.pool(),
-            cand.chat_id,
-            cand.local_date,
-        )
-        .await
+        #[cfg(feature = "stats")]
+        if chat.module_stats
+            && let Ok(Some(hl)) = crate::db::profanity::get_chat_daily_profanity_highlights(
+                state.db.pool(),
+                cand.chat_id,
+                now.date_naive(),
+            )
+            .await
         {
             if let Some((top_name, swears, pct)) = hl.top_swearer {
                 let clean_part = hl

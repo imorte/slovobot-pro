@@ -22,11 +22,9 @@ use crate::bot::quote_handler::enqueue_dm_forwarded_quote;
 use crate::bot::telegram::EventNotice;
 #[cfg(feature = "reputation")]
 use crate::bot::telegram::append_rating_context;
-#[cfg(feature = "challenges")]
-use crate::bot::telegram::extract_profanity_skip_ranges;
 use crate::bot::telegram::{
-    chat_type_str, extract_forward_json, extract_media_info, extract_quote_entities,
-    extract_special_card, is_forum_chat, is_group_chat,
+    chat_type_str, extract_forward_json, extract_media_info, extract_profanity_skip_ranges,
+    extract_quote_entities, extract_special_card, is_forum_chat, is_group_chat,
 };
 use crate::bot::{AppBot, AppState, ChatMeta, UserMeta};
 use crate::db::archive::{self, EditedMessage, NewMessage};
@@ -42,8 +40,9 @@ use crate::db::stats::{self as db_stats, CounterIncrement};
 #[cfg(all(feature = "reputation", feature = "challenges"))]
 use crate::db::toxic;
 use crate::error::AppResult;
+use crate::features::profanity::analyze_profanity;
 #[cfg(feature = "challenges")]
-use crate::features::profanity::{analyze_profanity, detect_profanity};
+use crate::features::profanity::detect_profanity;
 #[cfg(feature = "reputation")]
 use crate::features::reputation::{format_rep_outcome, match_rep_emoji, match_rep_trigger};
 use crate::features::text::extract_text_stats;

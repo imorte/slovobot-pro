@@ -1,34 +1,38 @@
 //! Profanity leaderboard (`/mat`), personal ephemeral card (`/mat me`), and
-//! Bot API 10.x native quiz polls (`/mat quiz` and in-chat quote quiz via `sendPoll`).
+//! Bot API 10.x native quiz polls (`/mat quiz` via `sendPoll` with legacy fallback).
 
 use std::fmt::Write as _;
 
+use teloxide::payloads::SendPollSetters;
 use teloxide::prelude::*;
 use teloxide::types::{
-    CallbackQuery, ChatId, CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, Message,
-    PollType, ThreadId,
+    CallbackQuery, ChatId, CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup,
+    InputPollOption, Message, PollType, ThreadId,
 };
 use tg_raw::payloads::SendPollExtSetters as _;
 use tg_raw::{BotApi10Ext, InputPollOptionExt, TableColumn, TableSpec};
+use tracing::warn;
 
 use crate::bot::telegram::{
-    create_shareable_snapshot, edit_table_spec_public, send_content_html, send_table_spec_public,
-    send_user_only_html, set_share_snapshot_ephemeral_id, share_to_chat_button,
+    create_shareable_snapshot, edit_table_spec_public, is_chat_admin, send_content_html,
+    send_table_spec_public, send_user_only_html, set_share_snapshot_ephemeral_id,
+    share_to_chat_button,
 };
 use crate::bot::{AppBot, AppState};
 use crate::db::profanity::{
     BAYESIAN_PRIOR_WORDS, ChatProfanityLeaderboard, ProfanitySort, get_chat_profanity_leaderboard,
-    get_user_profanity_profile, get_weekly_mat_quiz_data, profanity_tier_ru,
+    get_user_profanity_profile, get_weekly_mat_quiz_data, plural_mat, plural_word,
+    profanity_tier_ru,
 };
 use crate::db::stats::StatsPeriod;
 use crate::error::AppResult;
-use crate::features::text::format_number;
+use crate::features::text::{escape_html, format_number};
 
 const MAT_TOP_LIMIT: usize = 12;
 
 fn period_label_ru(period: StatsPeriod) -> &'static str {
     match period {
-        StatsPeriod::Today => "сегодня",
+        StatsPeriod::Today => "сегодня (UTC)",
         StatsPeriod::Days7 => "7 дней",
         StatsPeriod::Days30 => "30 дней",
         StatsPeriod::All => "все время",
@@ -69,9 +73,11 @@ fn build_mat_table_spec(board: &ChatProfanityLeaderboard) -> TableSpec {
         })
         .unwrap_or_default();
     let subtitle = format!(
-        "Всего по чату: {} матов из {} слов ({:.1}%){}",
+        "Всего по чату: {} {} из {} {} ({:.1}%){}",
         format_number(board.total_swears),
+        plural_mat(board.total_swears),
         format_number(board.total_words),
+        plural_word(board.total_words),
         board.chat_pct,
         delta_suffix
     );
@@ -100,30 +106,40 @@ fn build_mat_table_spec(board: &ChatProfanityLeaderboard) -> TableSpec {
         .collect();
 
     let footer = if let Some(saint) = &board.cleanest {
+        let label = if saint.swear_pct <= 0.0 {
+            "😇 Святой чата"
+        } else {
+            "🧼 Самый чистый"
+        };
         format!(
-            "😇 Святой чата: {} ({:.2}%, {} слов)",
+            "{label}: {} ({:.2}%, {} {})",
             neutralize_name(&saint.display_name),
             saint.swear_pct,
-            format_number(saint.tracked_words)
+            format_number(saint.tracked_words),
+            plural_word(saint.tracked_words)
         )
     } else if board.rows.is_empty() {
         format!(
-            "Пока мало данных (нужно от {} слов за период).",
-            board.min_words
+            "Пока мало данных (нужно от {} {} за период).",
+            board.min_words,
+            plural_word(board.min_words)
         )
     } else {
         format!(
-            "Порог для % и «Святых»: от {} слов за период.",
-            board.min_words
+            "Порог для % и «Святых»: от {} {} за период.",
+            board.min_words,
+            plural_word(board.min_words)
         )
     };
 
     let details_body = format!(
-        "Для вкладок «По %» и «Святые» нужен минимум {} слов за период. \
+        "Для вкладок «По %» и «Святые» нужен минимум {} {} за период. \
          Рейтинг по % сглаживается к среднему по чату (вес k = {} слов), \
          чтобы новичок с 2 словами не обгонял активных участников. \
          В одном сообщении засчитывается не более 10 матов; код, ссылки, команды и пересылки не учитываются.",
-        board.min_words, BAYESIAN_PRIOR_WORDS as i64
+        board.min_words,
+        plural_word(board.min_words),
+        BAYESIAN_PRIOR_WORDS as i64
     );
 
     TableSpec {
@@ -194,6 +210,7 @@ fn build_mat_keyboard(board: &ChatProfanityLeaderboard) -> InlineKeyboardMarkup 
             sort_btn(ProfanitySort::Clean),
         ],
         vec![
+            period_btn(StatsPeriod::Today, "День"),
             period_btn(StatsPeriod::Days7, "7д"),
             period_btn(StatsPeriod::Days30, "30д"),
             period_btn(StatsPeriod::All, "Все"),
@@ -240,17 +257,47 @@ pub async fn handle_mat_command(
         .first()
         .is_some_and(|t| matches!(t.to_ascii_lowercase().as_str(), "quiz" | "квиз" | "опрос"))
     {
-        let sent = send_weekly_mat_quiz(bot, state, msg.chat.id, msg.thread_id).await?;
-        if !sent {
+        let caller_is_admin = match msg.from.as_ref() {
+            Some(u) => is_chat_admin(bot, &state.metrics, msg.chat.id, u.id).await,
+            None => false,
+        };
+        if !caller_is_admin {
             send_content_html(
                 bot,
                 state,
                 msg.chat.id,
                 msg.thread_id,
                 Some(msg.id),
-                "Для квиза «Кто главный сапожник недели?» нужно минимум 3 активных участника с матом за последние 7 дней.",
+                "Запускать <code>/mat quiz</code> могут только администраторы чата.",
             )
             .await?;
+            return Ok(());
+        }
+        match send_weekly_mat_quiz(bot, state, msg.chat.id, msg.thread_id).await {
+            Ok(true) => {}
+            Ok(false) => {
+                send_content_html(
+                    bot,
+                    state,
+                    msg.chat.id,
+                    msg.thread_id,
+                    Some(msg.id),
+                    "Для квиза «Кто главный сапожник недели?» нужно минимум 3 активных участника с матом за последние 7 дней.",
+                )
+                .await?;
+            }
+            Err(err) => {
+                warn!(chat_id = msg.chat.id.0, error = %err, "manual /mat quiz failed");
+                send_content_html(
+                    bot,
+                    state,
+                    msg.chat.id,
+                    msg.thread_id,
+                    Some(msg.id),
+                    "Не удалось отправить опрос: проверьте, что боту разрешено создавать опросы в этом чате.",
+                )
+                .await?;
+            }
         }
         return Ok(());
     }
@@ -306,48 +353,66 @@ async fn handle_mat_me(bot: &AppBot, state: &AppState, msg: &Message) -> AppResu
 
     let tier = profanity_tier_ru(p.swear_pct);
     let rank_str = p
-        .rank_in_chat
-        .map(|r| format!(" · #{r} в чате"))
+        .rank_by_count
+        .map(|r| format!(" · #{r} по количеству"))
         .unwrap_or_default();
     let clean_str = match p.clean_days {
-        Some(0) => "сегодня уже ругались".to_owned(),
+        Some(0) => "менее суток без мата".to_owned(),
         Some(d) => format!("чистый уже {d} дн."),
         None => "ни одного мата за все время".to_owned(),
     };
-    let html = format!(
-        "🤬 <b>Ваш мат-профиль</b>\n\
-         Слов с матом: <b>{}</b> из {} ({:.1}% слов, {:.1}% сообщений){rank_str}\n\
+    let safe_author = neutralize_name(&user.full_name());
+    let body = format!(
+        "Матерных вхождений: <b>{}</b> из {} {} ({:.1}% слов, {:.1}% сообщений){rank_str}\n\
          Титул: <b>{tier}</b> · Мат-комбо: <b>{}</b> за сообщение\n\
          Серия: <i>{clean_str}</i>",
         format_number(p.swear_count),
         format_number(p.tracked_words),
+        plural_word(p.tracked_words),
         p.swear_pct,
         p.swear_msg_pct,
         p.max_swear_in_msg
     );
+    let private_html = format!("🤬 <b>Ваш мат-профиль</b>\n{body}");
+    let public_html = format!(
+        "🤬 <b>Мат-профиль: {}</b>\n{body}",
+        escape_html(&safe_author)
+    );
+
     let share_id =
-        create_shareable_snapshot(state, msg.chat.id, user.id.0, &user.full_name(), &html);
+        create_shareable_snapshot(state, msg.chat.id, user.id.0, &safe_author, &public_html);
     let copy_line = format!(
-        "Мой мат-рейтинг: {:.1}% ({} матов, {tier})",
-        p.swear_pct, p.swear_count
+        "Мой мат-рейтинг: {:.1}% ({} {}, {tier})",
+        p.swear_pct,
+        p.swear_count,
+        plural_mat(p.swear_count)
     );
     let kb = InlineKeyboardMarkup::new(vec![vec![
         share_to_chat_button(&share_id),
         InlineKeyboardButton::copy_text_button("📋 Копировать", CopyTextButton { text: copy_line }),
     ]]);
 
-    if let Ok(Some(sent_id)) = send_user_only_html(
+    match send_user_only_html(
         bot,
         state,
         msg.chat.id,
         msg.thread_id,
         user.id.0,
-        &html,
+        &private_html,
         Some(kb),
     )
     .await
     {
-        set_share_snapshot_ephemeral_id(state, &share_id, tg_raw::EphemeralMessageId(sent_id.0));
+        Ok(Some(sent_id)) => {
+            set_share_snapshot_ephemeral_id(
+                state,
+                &share_id,
+                tg_raw::EphemeralMessageId(sent_id.0),
+            );
+        }
+        Ok(None) | Err(_) => {
+            state.share_snapshots.remove(&share_id);
+        }
     }
     Ok(())
 }
@@ -359,17 +424,22 @@ pub async fn handle_mat_callback(
     q: &CallbackQuery,
     data: &str,
 ) -> AppResult<()> {
+    let _ = bot.answer_callback_query(q.id.clone()).await;
     let parts: Vec<&str> = data.split(':').collect();
     if parts.len() != 3 {
-        let _ = bot.answer_callback_query(q.id.clone()).await;
         return Ok(());
     }
     let Some(msg) = q.regular_message() else {
-        let _ = bot.answer_callback_query(q.id.clone()).await;
         return Ok(());
     };
     if msg.chat.id.0 >= 0 {
-        let _ = bot.answer_callback_query(q.id.clone()).await;
+        return Ok(());
+    }
+    if msg
+        .from
+        .as_ref()
+        .is_some_and(|u| !u.is_bot || u.id.0 as i64 != state.bot_user_id)
+    {
         return Ok(());
     }
 
@@ -381,12 +451,12 @@ pub async fn handle_mat_callback(
     let spec = build_mat_table_spec(&board);
     let kb = build_mat_keyboard(&board);
     edit_table_spec_public(bot, state, msg.chat.id, msg.id, &spec, kb).await?;
-    let _ = bot.answer_callback_query(q.id.clone()).await;
     Ok(())
 }
 
-/// Sends a Bot API 10.x native quiz poll «Кто главный сапожник недели?» using `sendPoll`.
-/// Returns `Ok(true)` if posted, `Ok(false)` if not enough weekly candidates.
+/// Sends a Bot API 10.x native quiz poll «Кто главный сапожник недели?» using `sendPoll`,
+/// falling back cleanly to standard `teloxide` `send_poll` (single `correct_option_id`)
+/// if the Bot API rejects 10.x poll extensions.
 pub async fn send_weekly_mat_quiz(
     bot: &AppBot,
     state: &AppState,
@@ -396,27 +466,75 @@ pub async fn send_weekly_mat_quiz(
     let Some(data) = get_weekly_mat_quiz_data(state.db.pool(), chat_id.0).await? else {
         return Ok(false);
     };
-    let options: Vec<InputPollOptionExt> = data
-        .candidates
+    let ext_options: Vec<InputPollOptionExt> = data
+        .option_labels
         .iter()
-        .map(|(_, name, _, _)| {
-            let label: String = neutralize_name(name).chars().take(90).collect();
-            InputPollOptionExt::from(label)
-        })
+        .map(|l| InputPollOptionExt::from(l.as_str()))
         .collect();
+
     let mut req = bot
-        .send_poll_ext(chat_id, "🤬 Кто главный сапожник недели?", options)
+        .send_poll_ext(chat_id, "🤬 Кто главный сапожник недели?", ext_options)
         .type_(PollType::Quiz)
         .is_anonymous(false)
         .shuffle_options(true)
         .hide_results_until_closes(true)
-        .correct_option_ids([data.winner_index as u8])
+        .correct_option_ids(data.winner_indices.clone())
         .description("Итоги рейтинга /mat за последние 7 дней. Угадайте лидера!")
-        .explanation(data.winner_explanation)
+        .explanation(data.winner_explanation.clone())
         .open_period(300);
     if let Some(tid) = thread_id {
         req = req.message_thread_id(tid);
     }
-    req.await.map_err(|err| err.request_error)?;
-    Ok(true)
+
+    match req.await {
+        Ok(_) => Ok(true),
+        Err(err) if matches!(err.request_error, teloxide::RequestError::Api(_)) => {
+            warn!(
+                chat_id = chat_id.0,
+                error = %err.request_error,
+                "sendPoll 10.x rejected, falling back to legacy send_poll"
+            );
+            use rand::seq::SliceRandom as _;
+            let target_orig_idx = usize::from(data.winner_indices[0]);
+            let mut indexed: Vec<(usize, String)> =
+                data.option_labels.iter().cloned().enumerate().collect();
+            indexed.shuffle(&mut rand::rng());
+            let correct_id = indexed
+                .iter()
+                .position(|(orig_idx, _)| *orig_idx == target_orig_idx)
+                .unwrap_or(0) as u8;
+            let legacy_options: Vec<InputPollOption> = indexed
+                .iter()
+                .map(|(_, l)| InputPollOption::new(l.clone()))
+                .collect();
+            let mut fallback = bot
+                .send_poll(chat_id, "🤬 Кто главный сапожник недели?", legacy_options)
+                .type_(PollType::Quiz)
+                .is_anonymous(false)
+                .correct_option_id(correct_id)
+                .explanation(data.winner_explanation)
+                .open_period(300);
+            if let Some(tid) = thread_id {
+                fallback = fallback.message_thread_id(tid);
+            }
+            match fallback.await {
+                Ok(_) => Ok(true),
+                Err(teloxide::RequestError::Api(_)) if thread_id.is_some() => {
+                    let retry_options: Vec<InputPollOption> = indexed
+                        .iter()
+                        .map(|(_, l)| InputPollOption::new(l.clone()))
+                        .collect();
+                    bot.send_poll(chat_id, "🤬 Кто главный сапожник недели?", retry_options)
+                        .type_(PollType::Quiz)
+                        .is_anonymous(false)
+                        .correct_option_id(correct_id)
+                        .open_period(300)
+                        .await?;
+                    Ok(true)
+                }
+                Err(fallback_err) => Err(fallback_err.into()),
+            }
+        }
+        Err(err) => Err(err.request_error.into()),
+    }
 }

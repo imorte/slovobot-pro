@@ -14,7 +14,7 @@ import sys
 HOST = "127.0.0.1"
 PORT = 9095
 TIMEOUT_S = 3
-MAX_BYTES = 128 * 1024
+MAX_BYTES = 512 * 1024
 
 ALLOWLIST = re.compile(
     r"^(?:slovobot|bot)_[a-z0-9_]+"
@@ -39,11 +39,11 @@ def fetch(path):
 
 
 def scrape():
-    h_status, h_raw = fetch("/healthz")
+    h_status, h_raw = fetch("/readyz")
     healthz_ok = 0
     if h_status == 200:
         data = json.loads(h_raw.decode("utf-8"))
-        if isinstance(data, dict) and data.get("status") == "ok":
+        if isinstance(data, dict) and data.get("status") in ("ok", "ready"):
             healthz_ok = 1
 
     m_status, m_raw = fetch("/metrics")

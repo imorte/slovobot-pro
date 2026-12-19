@@ -18,6 +18,8 @@ const UPDATE_LAG_BOUNDS: [u64; 7] = [0, 1, 2, 5, 10, 30, 60];
 const OUTBOUND_WAIT_BOUNDS: [u64; 7] = [1, 5, 25, 100, 500, 2000, 10000];
 const TG_SEND_BOUNDS: [u64; 8] = [25, 100, 250, 500, 1000, 2500, 5000, 10000];
 const IMAGE_DECODE_WAIT_BOUNDS: [u64; 6] = [1, 5, 25, 100, 500, 2000];
+const AI_REQUEST_BOUNDS: [u64; 9] = [250, 500, 1000, 2000, 4000, 8000, 15000, 30000, 60000];
+const RUNTIME_TICK_LAG_BOUNDS: [u64; 8] = [1, 5, 10, 25, 50, 100, 250, 1000];
 const ERROR_KINDS: [&str; 6] = ["database", "telegram", "http", "render", "config", "other"];
 
 macro_rules! labels {
@@ -43,6 +45,7 @@ labels!(AiResult { Ok => "ok", Error => "error", Ratelimit => "ratelimit", Timeo
 labels!(AiFeature { Ia => "ia", Summary => "summary" });
 labels!(AiFeatureOutcome { Ok => "ok", Fallback => "fallback", Quota => "quota", Error => "error" });
 labels!(HandlerOp { Update => "update", Command => "command", Ia => "ia", Summary => "summary", Db => "db" });
+labels!(ScheduledJob { Cleanup => "cleanup", DailySummary => "daily_summary", WeeklyDigest => "weekly_digest", DailyGames => "daily_games", WeeklyMatQuiz => "weekly_mat_quiz" });
 
 #[derive(Default)]
 pub struct RuntimeSnapshot {
@@ -171,12 +174,16 @@ pub struct Metrics {
     otel_dropped: AtomicU64,
     otel_errors: AtomicU64,
     ai_requests: [[AtomicU64; AiResult::LABELS.len()]; AiProvider::LABELS.len()],
+    ai_request_duration_ms: [FixedHistogram<9>; AiProvider::LABELS.len()],
     ai_tokens: [[AtomicU64; 2]; AiProvider::LABELS.len()],
     ai_feature_runs: [[AtomicU64; 4]; 2],
     ai_oauth_ok: AtomicU64,
     ai_oauth_expires_in_secs: AtomicI64,
+    ai_oauth_expiry_unix: AtomicU64,
     summary_last_run_unix: AtomicU64,
     summary_last_status: AtomicU64,
+    job_last_success_unix: [AtomicU64; ScheduledJob::LABELS.len()],
+    runtime_tick_lag_ms: FixedHistogram<8>,
     handler_duration_ms_sum: [AtomicU64; 5],
     handler_duration_ms_count: [AtomicU64; 5],
     handler_slow_total: [AtomicU64; 5],
@@ -244,12 +251,16 @@ impl Default for Metrics {
             otel_dropped: AtomicU64::new(0),
             otel_errors: AtomicU64::new(0),
             ai_requests: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
+            ai_request_duration_ms: std::array::from_fn(|_| FixedHistogram::default()),
             ai_tokens: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
             ai_feature_runs: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
             ai_oauth_ok: AtomicU64::new(0),
             ai_oauth_expires_in_secs: AtomicI64::new(0),
+            ai_oauth_expiry_unix: AtomicU64::new(0),
             summary_last_run_unix: AtomicU64::new(0),
             summary_last_status: AtomicU64::new(0),
+            job_last_success_unix: std::array::from_fn(|_| AtomicU64::new(0)),
+            runtime_tick_lag_ms: FixedHistogram::default(),
             handler_duration_ms_sum: std::array::from_fn(|_| AtomicU64::new(0)),
             handler_duration_ms_count: std::array::from_fn(|_| AtomicU64::new(0)),
             handler_slow_total: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -292,7 +303,7 @@ impl Metrics {
         let kind = ERROR_KINDS
             .iter()
             .position(|&s| s == error.kind_str())
-            .expect("known error kind");
+            .unwrap_or(ERROR_KINDS.len() - 1);
         self.handler_errors[handler as usize][kind].fetch_add(1, Ordering::Relaxed);
         self.record_app_error(error);
     }
@@ -414,6 +425,19 @@ impl Metrics {
     pub fn record_ai_request(&self, provider: AiProvider, result: AiResult) {
         self.ai_requests[provider as usize][result as usize].fetch_add(1, Ordering::Relaxed);
     }
+    pub fn record_ai_request_duration_ms(&self, provider: AiProvider, ms: u64) {
+        self.ai_request_duration_ms[provider as usize].record(&AI_REQUEST_BOUNDS, ms);
+    }
+    pub fn record_job_success(&self, job: ScheduledJob) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.job_last_success_unix[job as usize].store(now, Ordering::Relaxed);
+    }
+    pub fn record_runtime_tick_lag_ms(&self, ms: u64) {
+        self.runtime_tick_lag_ms
+            .record(&RUNTIME_TICK_LAG_BOUNDS, ms);
+    }
     pub fn record_ai_tokens(&self, provider: AiProvider, tokens_in: u64, tokens_out: u64) {
         if tokens_in > 0 {
             self.ai_tokens[provider as usize][0].fetch_add(tokens_in, Ordering::Relaxed);
@@ -429,6 +453,15 @@ impl Metrics {
         self.ai_oauth_ok.store(u64::from(ok), Ordering::Relaxed);
         self.ai_oauth_expires_in_secs
             .store(expires_in_secs, Ordering::Relaxed);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let expiry = if ok && expires_in_secs > 0 {
+            now.saturating_add(expires_in_secs as u64)
+        } else {
+            0
+        };
+        self.ai_oauth_expiry_unix.store(expiry, Ordering::Relaxed);
     }
     pub fn record_summary_run_status(&self, status_code: u64) {
         let now = SystemTime::now()
@@ -664,8 +697,51 @@ impl Metrics {
                 "slovobot_db_pool_acquired",
                 (pool_size as usize).saturating_sub(pool_idle) as u64,
             ),
+            (
+                "slovobot_db_pool_max",
+                u64::from(pool.options().get_max_connections()),
+            ),
+            (
+                "slovobot_ai_oauth_expiry_timestamp_seconds",
+                self.ai_oauth_expiry_unix.load(Ordering::Relaxed),
+            ),
         ] {
             gauge(&mut output, name, value);
+        }
+        self.runtime_tick_lag_ms.render(
+            &mut output,
+            "slovobot_runtime_tick_lag_ms",
+            &RUNTIME_TICK_LAG_BOUNDS,
+        );
+        output.push_str("# TYPE slovobot_ai_request_duration_ms histogram\n");
+        for (provider, hist) in AiProvider::LABELS.iter().zip(&self.ai_request_duration_ms) {
+            let mut count = 0u64;
+            for (bound, bucket) in AI_REQUEST_BOUNDS.iter().zip(&hist.buckets) {
+                count += bucket.load(Ordering::Relaxed);
+                writeln!(
+                    output,
+                    "slovobot_ai_request_duration_ms_bucket{{provider=\"{provider}\",le=\"{bound}\"}} {count}"
+                )
+                .unwrap();
+            }
+            count += hist.overflow.load(Ordering::Relaxed);
+            writeln!(
+                output,
+                "slovobot_ai_request_duration_ms_bucket{{provider=\"{provider}\",le=\"+Inf\"}} {count}\n\
+                 slovobot_ai_request_duration_ms_sum{{provider=\"{provider}\"}} {}\n\
+                 slovobot_ai_request_duration_ms_count{{provider=\"{provider}\"}} {count}",
+                hist.sum.load(Ordering::Relaxed)
+            )
+            .unwrap();
+        }
+        output.push_str("# TYPE slovobot_job_last_success_timestamp_seconds gauge\n");
+        for (job, ts) in ScheduledJob::LABELS.iter().zip(&self.job_last_success_unix) {
+            writeln!(
+                output,
+                "slovobot_job_last_success_timestamp_seconds{{job=\"{job}\"}} {}",
+                ts.load(Ordering::Relaxed)
+            )
+            .unwrap();
         }
         if self.bot_capabilities_recorded.load(Ordering::Relaxed) {
             let read_all = u8::from(self.bot_can_read_all_group_messages.load(Ordering::Relaxed));

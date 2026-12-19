@@ -89,7 +89,10 @@ pub async fn handle_callback_query(
         if let Some(msg) = q.regular_message()
             && crate::bot::telegram::is_group_chat(&msg.chat)
         {
-            if matches!(prefix, "nm" | "st" | "tp" | "daystats" | "qtop" | "wt") {
+            if matches!(
+                prefix,
+                "nm" | "st" | "tp" | "daystats" | "qtop" | "wt" | "mat"
+            ) {
                 let _ = crate::bot::telegram::refresh_interactive_panel_cleanup(
                     &bot,
                     &state,

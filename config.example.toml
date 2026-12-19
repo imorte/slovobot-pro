@@ -20,6 +20,9 @@ auto_cleanup_secs = 45
 # Set either value to 0 to disable that threshold (both 0 disables collapsing).
 collapse_max_chars = 800
 collapse_max_lines = 15
+# Opt-in Bot API 10.x sendRichMessage structured tables/accordions (env: TELEGRAM_RICH_MESSAGES).
+# Automatically falls back to HTML with a 15-minute circuit breaker on API errors.
+rich_messages = false
 
 [telegram.buttons]
 # Bot API 10.5 inline button styling preset: "default" | "minimal" | "off"
@@ -48,8 +51,11 @@ log_format = "json"
 # Loopback-only HTTP healthz & Prometheus metrics endpoint (empty string disables)
 metrics_bind = "127.0.0.1:9095"
 # Optional tracing uses environment variables, not this file:
-# OTEL_EXPORTER_OTLP_ENDPOINT points to a trusted plaintext OTLP/HTTP JSON receiver.
-# Restrict receiver port 4318 with a fail-closed host firewall.
+# OTEL_EXPORTER_OTLP_ENDPOINT (base URL; appends /v1/traces) or
+# OTEL_EXPORTER_OTLP_TRACES_ENDPOINT (used as-is per OTLP spec).
+# Optional auth headers: OTEL_EXPORTER_OTLP_HEADERS / OTEL_EXPORTER_OTLP_TRACES_HEADERS
+# (comma-separated key=value pairs, marked sensitive).
+# Restrict local receiver port 4318 with a fail-closed host firewall.
 # OTEL_SERVICE_NAME defaults to slovobot-pro.
 
 [storage]

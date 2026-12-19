@@ -815,6 +815,9 @@ impl AppConfig {
         if let Some(v) = parse_env::<i64>("BOT_OWNER_USER_ID")? {
             self.telegram.owner_user_id = Some(v);
         }
+        if let Some(v) = parse_bool_env("TELEGRAM_RICH_MESSAGES")? {
+            self.telegram.rich_messages = v;
+        }
         if let Some(v) = non_empty_env("DATABASE_URL") {
             self.database.url = v;
         }

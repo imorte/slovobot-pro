@@ -12,7 +12,7 @@ use teloxide::update_listeners::{Polling, UpdateListener};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
-#[cfg(any(feature = "fun", feature = "quotes"))]
+#[cfg(any(feature = "fun", feature = "quotes", feature = "stats"))]
 use tracing::debug;
 use tracing::{info, warn};
 
@@ -146,18 +146,6 @@ async fn async_main(healthcheck: bool) -> Result<()> {
     #[cfg(feature = "stats")]
     if db_stats::backfill_word_stats_if_needed(db.pool(), cfg.analytics.min_word_len).await? {
         info!("rebuilt group word statistics from archived messages");
-    }
-    #[cfg(feature = "stats")]
-    {
-        let bf_pool = db.pool().clone();
-        let bf_min_len = cfg.analytics.min_word_len;
-        tokio::spawn(async move {
-            if let Err(err) =
-                slovobot_pro::db::profanity::run_profanity_backfill_once(&bf_pool, bf_min_len).await
-            {
-                warn!(error = %err, "background profanity backfill failed");
-            }
-        });
     }
 
     // Build HTTP/2-capable reqwest client for Telegram (with optional HTTP/HTTPS/SOCKS5 proxy).
@@ -299,12 +287,61 @@ async fn async_main(healthcheck: bool) -> Result<()> {
     #[cfg(feature = "challenges")]
     slovobot_pro::features::profanity::warmup();
 
+    #[cfg(feature = "stats")]
+    {
+        let bf_pool = db.pool().clone();
+        let bf_min_len = cfg.analytics.min_word_len;
+        let bf_cancel = shutdown.clone();
+        tasks.spawn(async move {
+            if let Err(err) = slovobot_pro::db::profanity::run_profanity_backfill_once(
+                &bf_pool,
+                bf_min_len,
+                Some(bf_cancel),
+            )
+            .await
+            {
+                warn!(error = %err, "background profanity backfill failed");
+            }
+        });
+    }
+
+    // Lightweight Tokio scheduler saturation probe (250ms tick lag histogram).
+    {
+        let lag_metrics = Arc::clone(&metrics);
+        let lag_cancel = shutdown.clone();
+        tasks.spawn(async move {
+            const TICK_PERIOD: Duration = Duration::from_millis(250);
+            let mut interval = tokio::time::interval(TICK_PERIOD);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Consume initial immediate tick.
+            interval.tick().await;
+            let mut last_tick = std::time::Instant::now();
+            loop {
+                tokio::select! {
+                    _ = lag_cancel.cancelled() => break,
+                    _ = interval.tick() => {
+                        let now = std::time::Instant::now();
+                        let elapsed = now.saturating_duration_since(last_tick);
+                        last_tick = now;
+                        let lag_ms = elapsed.saturating_sub(TICK_PERIOD).as_millis() as u64;
+                        lag_metrics.record_runtime_tick_lag_ms(lag_ms);
+                    }
+                }
+            }
+        });
+    }
+
     // Periodic maintenance GC (runs once at startup, then every 24h until shutdown)
     #[cfg(feature = "renderer")]
     let gc_assets = assets.clone();
-    #[cfg(any(feature = "fun", feature = "quotes"))]
+    #[cfg(any(feature = "fun", feature = "quotes", feature = "stats"))]
     let gc_pool = db.pool().clone();
-    #[cfg(any(feature = "renderer", feature = "fun", feature = "quotes"))]
+    #[cfg(any(
+        feature = "renderer",
+        feature = "fun",
+        feature = "quotes",
+        feature = "stats"
+    ))]
     let gc_cancel = shutdown.clone();
     let cleanup_bot = bot.clone();
     let cleanup_metrics = Arc::clone(&metrics);
@@ -316,14 +353,17 @@ async fn async_main(healthcheck: bool) -> Result<()> {
             tokio::select! {
                 _ = cleanup_cancel.cancelled() => break,
                 _ = interval.tick() => {
-                    if let Err(error) = slovobot_pro::bot::telegram::delete_event_notices(&cleanup_bot, &cleanup_metrics, &cleanup_pool, None).await {
-                        warn!(error_kind = error.kind_str(), "could not process pending bot notice deletions");
+                    match slovobot_pro::bot::telegram::delete_event_notices(&cleanup_bot, &cleanup_metrics, &cleanup_pool, None).await {
+                        Ok(_) => cleanup_metrics.record_job_success(slovobot_pro::observability::ScheduledJob::Cleanup),
+                        Err(error) => {
+                            warn!(error_kind = error.kind_str(), "could not process pending bot notice deletions");
+                        }
                     }
                 }
             }
         }
     });
-    #[cfg(any(feature = "renderer", feature = "fun", feature = "quotes"))]
+    #[cfg(any(feature = "renderer", feature = "fun", feature = "quotes", feature = "stats"))]
     tasks.spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(24 * 3600));
         loop {
@@ -343,6 +383,12 @@ async fn async_main(healthcheck: bool) -> Result<()> {
                         Ok(n) if n > 0 => debug!(pruned_rows = n, "pruned expired quote_sticker_contexts rows"),
                         Ok(_) => {}
                         Err(err) => warn!(error = %err, "failed pruning expired quote_sticker_contexts rows"),
+                    }
+                    #[cfg(feature = "stats")]
+                    match archive::prune_expired_daily_profanity_stats(&gc_pool).await {
+                        Ok(n) if n > 0 => debug!(pruned_rows = n, "pruned expired user_chat_daily_stats rows"),
+                        Ok(_) => {}
+                        Err(err) => warn!(error = %err, "failed pruning expired user_chat_daily_stats rows"),
                     }
                 }
             }

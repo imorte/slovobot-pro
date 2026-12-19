@@ -1272,6 +1272,10 @@ async fn run_command(
                     state_c
                         .metrics
                         .record_ai_request(provider_metric, result_metric);
+                    state_c.metrics.record_ai_request_duration_ms(
+                        provider_metric,
+                        meta.latency_ms.max(0) as u64,
+                    );
                     state_c.metrics.record_ai_tokens(
                         provider_metric,
                         meta.tokens_in.max(0) as u64,
@@ -2661,8 +2665,8 @@ async fn handle_me_command(bot: &AppBot, state: &AppState, msg: &Message) -> App
                 {
                     let tier = crate::db::profanity::profanity_tier_ru(prof.swear_pct);
                     let rank = prof
-                        .rank_in_chat
-                        .map(|r| format!(" · #{r}"))
+                        .rank_by_count
+                        .map(|r| format!(" · #{r} по количеству"))
                         .unwrap_or_default();
                     let clean = match prof.clean_days {
                         Some(0) => "сегодня уже ругались".to_owned(),
@@ -3785,7 +3789,7 @@ async fn handle_app_command(bot: &AppBot, state: &AppState, msg: &Message) -> Ap
                 )],
                 vec![crate::bot::telegram::share_to_chat_button(&share_id)],
             ]);
-            if let Ok(sent_id) = crate::bot::telegram::send_user_only_html(
+            if let Ok(Some(id)) = crate::bot::telegram::send_user_only_html(
                 bot,
                 state,
                 chat_id,
@@ -3796,13 +3800,11 @@ async fn handle_app_command(bot: &AppBot, state: &AppState, msg: &Message) -> Ap
             )
             .await
             {
-                if let Some(id) = sent_id {
-                    crate::bot::telegram::set_share_snapshot_ephemeral_id(
-                        state,
-                        &share_id,
-                        tg_raw::EphemeralMessageId(id.0),
-                    );
-                }
+                crate::bot::telegram::set_share_snapshot_ephemeral_id(
+                    state,
+                    &share_id,
+                    tg_raw::EphemeralMessageId(id.0),
+                );
                 let _ = crate::bot::telegram::schedule_trigger_cleanup(
                     bot,
                     state,
@@ -3816,6 +3818,7 @@ async fn handle_app_command(bot: &AppBot, state: &AppState, msg: &Message) -> Ap
                 .await;
                 return Ok(());
             }
+            state.share_snapshots.remove(&share_id);
         }
         state.outbound.enqueue_ephemeral_markup_html(
             bot,
@@ -3863,11 +3866,13 @@ async fn handle_summary_command(bot: &AppBot, state: &AppState, msg: &Message) -
             "Вечерние саммари выключены в /settings, а сохраненных выпусков пока нет."
         };
         if let Some(user) = msg.from.as_ref()
-            && crate::bot::telegram::send_user_only_html(
-                bot, state, chat_id, thread_id, user.id.0, reply, None,
+            && matches!(
+                crate::bot::telegram::send_user_only_html(
+                    bot, state, chat_id, thread_id, user.id.0, reply, None,
+                )
+                .await,
+                Ok(Some(_))
             )
-            .await
-            .is_ok()
         {
             let _ = crate::bot::telegram::schedule_trigger_cleanup(
                 bot,
@@ -3911,9 +3916,9 @@ async fn handle_summary_command(bot: &AppBot, state: &AppState, msg: &Message) -
             &user.first_name,
             &full_html,
         );
-        let kb = InlineKeyboardMarkup::new(vec![vec![crate::bot::telegram::share_to_chat_button(
-            &share_id,
-        )]]);
+        let kb = teloxide::types::InlineKeyboardMarkup::new(vec![vec![
+            crate::bot::telegram::share_to_chat_button(&share_id),
+        ]]);
         let total_chunks = chunks.len();
         let mut all_ok = total_chunks > 0;
         for (idx, chunk) in chunks.iter().enumerate() {
@@ -3927,10 +3932,8 @@ async fn handle_summary_command(bot: &AppBot, state: &AppState, msg: &Message) -
             )
             .await
             {
-                Ok(sent_id) => {
-                    if idx + 1 == total_chunks
-                        && let Some(id) = sent_id
-                    {
+                Ok(Some(id)) => {
+                    if idx + 1 == total_chunks {
                         crate::bot::telegram::set_share_snapshot_ephemeral_id(
                             state,
                             &share_id,
@@ -3938,7 +3941,8 @@ async fn handle_summary_command(bot: &AppBot, state: &AppState, msg: &Message) -
                         );
                     }
                 }
-                Err(_) => {
+                Ok(None) | Err(_) => {
+                    state.share_snapshots.remove(&share_id);
                     all_ok = false;
                     break;
                 }

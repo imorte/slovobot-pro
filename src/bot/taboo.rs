@@ -220,6 +220,48 @@ async fn render_words_top_html(
     period: RankingPeriod,
 ) -> AppResult<String> {
     let today = Utc::now().date_naive();
+    #[cfg(feature = "stats")]
+    if cat == WordCategory::Mat {
+        let stats_period = match period {
+            RankingPeriod::Days7 => crate::db::stats::StatsPeriod::Days7,
+            RankingPeriod::Days30 => crate::db::stats::StatsPeriod::Days30,
+            RankingPeriod::All => crate::db::stats::StatsPeriod::All,
+        };
+        let board = crate::db::profanity::get_chat_profanity_leaderboard(
+            state.db.pool(),
+            chat_id,
+            stats_period,
+            crate::db::profanity::ProfanitySort::Count,
+            10,
+        )
+        .await?;
+        let mut out = format!(
+            "📊 <b>Топ: {} ({})</b>\n\n",
+            cat.title_ru(),
+            period.label_ru()
+        );
+        if board.rows.is_empty() {
+            out.push_str("<i>За выбранный период совпадений пока нет.</i>");
+        } else {
+            for (idx, r) in board.rows.iter().enumerate() {
+                let medal = match idx {
+                    0 => "🥇",
+                    1 => "🥈",
+                    2 => "🥉",
+                    _ => "•",
+                };
+                let safe_name = r.display_name.replace('@', "＠");
+                let name = escape_html(&safe_name);
+                out.push_str(&format!(
+                    "{medal} <b>{name}</b>: <code>{}</code> ({:.1}%)\n",
+                    format_number(r.swear_count),
+                    r.swear_pct
+                ));
+            }
+            out.push_str("\n<i>Полная таблица по % и титулам: /mat</i>");
+        }
+        return Ok(out);
+    }
     let rows: Vec<RankedUserRow> = if let Some(db_cat) = cat.as_db() {
         if let Some(since) = period.since_date(today) {
             sqlx::query_as(
@@ -1163,7 +1205,9 @@ pub async fn record_word_categories_and_taboo(
     };
 
     let matched = if round.category == "mat" {
-        contains_profanity(text, &[]).then(|| "мат".to_owned())
+        let entities = extract_quote_entities(msg);
+        let skip = extract_profanity_skip_ranges(text, &entities);
+        contains_profanity(text, &skip).then(|| "мат".to_owned())
     } else {
         match_category_words(text, &round.words)
     };

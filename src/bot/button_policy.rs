@@ -158,12 +158,7 @@ impl SlovobotButtonPolicy {
 impl ButtonPolicy for SlovobotButtonPolicy {
     fn button_appearance(&self, button: &Value, is_group: bool) -> ButtonAppearance {
         let (role, icon_key) = Self::classify(button, is_group);
-        let appearance = self.theme.resolve(role, icon_key);
-        if role == ButtonRole::ActiveTab {
-            appearance.with_disabled(true)
-        } else {
-            appearance
-        }
+        self.theme.resolve(role, icon_key)
     }
 
     fn icons_enabled(&self) -> bool {

@@ -57,9 +57,11 @@ pub async fn handle_inline_query(
         otel.kind = "server",
         inline.mode = mode,
         inline.results = field::Empty,
+        error.kind = field::Empty,
     );
     async {
         if let Err(err) = process_inline_query(&bot, &q, &state).await {
+            crate::observability::record_span_error(&err);
             state
                 .metrics
                 .record_handler_error(HandlerKind::CallbackQuery, &err);
@@ -207,12 +209,17 @@ pub async fn handle_guest_or_unknown_update(
     } else if lower == "gif" || lower == "гиф" || lower.starts_with("gif ") {
         append_gif_results(&state, &mut results).await
     } else {
-        let term = raw
-            .strip_prefix("anek")
-            .or_else(|| raw.strip_prefix("анек"))
-            .map(str::trim)
-            .unwrap_or(raw);
-        append_anek_results(&state, term, &mut results).await
+        let term_raw = if lower == "anek" || lower == "анек" {
+            ""
+        } else if lower.starts_with("anek ") || lower.starts_with("анек ") {
+            raw.split_once(char::is_whitespace)
+                .map(|(_, rest)| rest.trim())
+                .unwrap_or("")
+        } else {
+            raw
+        };
+        let bounded_term: String = term_raw.chars().take(64).collect();
+        append_anek_results(&state, &bounded_term, &mut results).await
     };
 
     if let Err(err) = res {
@@ -220,9 +227,18 @@ pub async fn handle_guest_or_unknown_update(
         return Ok(());
     }
 
-    let Some(first) = results.into_iter().next() else {
-        return Ok(());
-    };
+    let first = results.into_iter().next().unwrap_or_else(|| {
+        InlineQueryResult::Article(InlineQueryResultArticle::new(
+            format!("gq_empty_{}", gm.guest_query_id),
+            "Ничего не нашлось",
+            InputMessageContent::Text(
+                InputMessageContentText::new(
+                    "Ничего не нашлось. Попробуйте <code>anek</code>, <code>gif</code> или <code>q текст</code>.",
+                )
+                .parse_mode(ParseMode::Html),
+            ),
+        ))
+    });
     if let Err(err) = bot
         .answer_guest_query(gm.guest_query_id, first)
         .timeout(std::time::Duration::from_secs(5))
@@ -237,6 +253,10 @@ async fn append_gif_results(
     state: &AppState,
     results: &mut Vec<InlineQueryResult>,
 ) -> AppResult<()> {
+    // Privacy invariant: never expose group-scoped GIFs in cross-chat inline / guest mode.
+    if !state.cfg.storage.is_global_gif_pool() {
+        return Ok(());
+    }
     let rows: Vec<(i64, String)> = sqlx::query_as(
         r#"
         SELECT id, file_id

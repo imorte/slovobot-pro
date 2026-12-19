@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::SecondsFormat;
 use rand::RngExt;
@@ -21,31 +21,71 @@ use super::Metrics;
 const MAX_SPAN_QUEUE: usize = 1024;
 const BATCH_SIZE: usize = 128;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct OtelConfig {
     endpoint: String,
+    append_traces_path: bool,
     service_name: String,
     environment: Option<String>,
+    headers: Vec<(String, String)>,
+}
+
+impl fmt::Debug for OtelConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OtelConfig")
+            .field("endpoint", &self.endpoint)
+            .field("service_name", &self.service_name)
+            .field("environment", &self.environment)
+            .field("headers_count", &self.headers.len())
+            .finish()
+    }
+}
+
+fn parse_otlp_headers(raw: &str) -> Vec<(String, String)> {
+    raw.split(',')
+        .filter_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            let k = k.trim();
+            let v = v.trim();
+            if k.is_empty() || v.is_empty() {
+                None
+            } else {
+                Some((k.to_owned(), v.to_owned()))
+            }
+        })
+        .collect()
 }
 
 impl OtelConfig {
     pub fn new(endpoint: String, service_name: String, environment: Option<String>) -> Self {
         Self {
             endpoint,
+            append_traces_path: true,
             service_name,
             environment,
+            headers: Vec::new(),
         }
     }
 
+    pub fn with_headers(mut self, headers: Vec<(String, String)>) -> Self {
+        self.headers = headers;
+        self
+    }
+
     pub fn from_env() -> Option<Self> {
-        let endpoint = std::env::var("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| {
-                std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-            })?;
+        let (endpoint, append_traces_path) = if let Some(ep) =
+            std::env::var("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        {
+            // Per OTLP spec, signal-specific endpoint is used as-is without appending /v1/traces.
+            (ep, false)
+        } else {
+            let ep = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT")
+                .ok()
+                .filter(|v| !v.trim().is_empty())?;
+            (ep, true)
+        };
         let service = std::env::var("OTEL_SERVICE_NAME")
             .ok()
             .filter(|v| !v.is_empty())
@@ -58,7 +98,23 @@ impl OtelConfig {
                     .ok()
                     .filter(|v| !v.is_empty())
             });
-        Some(Self::new(endpoint, service, environment))
+        let headers = std::env::var("OTEL_EXPORTER_OTLP_TRACES_HEADERS")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("OTEL_EXPORTER_OTLP_HEADERS")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            })
+            .map(|raw| parse_otlp_headers(&raw))
+            .unwrap_or_default();
+        Some(Self {
+            endpoint,
+            append_traces_path,
+            service_name: service,
+            environment,
+            headers,
+        })
     }
 }
 
@@ -73,6 +129,7 @@ struct SpanData {
     ids: SpanTraceIds,
     name: &'static str,
     start: u128,
+    start_instant: Instant,
     fields: BTreeMap<String, Value>,
 }
 
@@ -94,9 +151,20 @@ pub struct OtelHandle {
 
 impl OtelLayer {
     pub fn new(config: OtelConfig, metrics: Arc<Metrics>) -> anyhow::Result<(Self, OtelHandle)> {
-        let endpoint = parse_endpoint(&config.endpoint)?;
+        let endpoint = parse_endpoint_with_mode(&config.endpoint, config.append_traces_path)?;
+        let mut header_map = reqwest::header::HeaderMap::new();
+        for (k, v) in &config.headers {
+            if let (Ok(name), Ok(mut val)) = (
+                reqwest::header::HeaderName::from_bytes(k.as_bytes()),
+                reqwest::header::HeaderValue::from_str(v),
+            ) {
+                val.set_sensitive(true);
+                header_map.insert(name, val);
+            }
+        }
         let client = reqwest::Client::builder()
             .no_proxy()
+            .default_headers(header_map)
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(3))
@@ -144,7 +212,12 @@ impl OtelHandle {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn parse_endpoint(endpoint: &str) -> anyhow::Result<url::Url> {
+    parse_endpoint_with_mode(endpoint, true)
+}
+
+fn parse_endpoint_with_mode(endpoint: &str, append_traces_path: bool) -> anyhow::Result<url::Url> {
     let mut url =
         url::Url::parse(endpoint).map_err(|_| anyhow::anyhow!("invalid OTLP endpoint"))?;
     if !matches!(url.scheme(), "http" | "https")
@@ -156,9 +229,11 @@ fn parse_endpoint(endpoint: &str) -> anyhow::Result<url::Url> {
     {
         anyhow::bail!("invalid OTLP endpoint");
     }
-    let path = url.path();
-    if !path.ends_with("/v1/traces") && !path.ends_with("/v1/traces/") {
-        url.set_path(&format!("{}/v1/traces", path.trim_end_matches('/')));
+    if append_traces_path {
+        let path = url.path();
+        if !path.ends_with("/v1/traces") && !path.ends_with("/v1/traces/") {
+            url.set_path(&format!("{}/v1/traces", path.trim_end_matches('/')));
+        }
     }
     Ok(url)
 }
@@ -185,6 +260,8 @@ fn known_span(name: &str) -> bool {
             | "db.ingest"
             | "tg.command"
             | "quote.render"
+            | "daily_badge.render"
+            | "stat_card.render"
             | "dm.batch.render"
             | "http.anekdot_ru"
             | "llm.chat_completions"
@@ -221,6 +298,7 @@ fn allowed_key(span: &str, key: &str) -> bool {
                         | "quotly.style"
                         | "quotly.smart_crop"
                 )
+                | ("daily_badge.render", "daily_game.kind")
                 | ("dm.batch.render", "quotly.items" | "quotly.bubbles")
                 | (
                     "webapp.request",
@@ -304,6 +382,7 @@ fn allowed_string(key: &str, value: &str) -> bool {
         "db.operation" => matches!(value, "insert" | "update"),
         "quotly.output_format" => matches!(value, "webp" | "img"),
         "quotly.style" => matches!(value, "glass" | "classic"),
+        "daily_game.kind" => matches!(value, "pidor" | "human"),
         "slovobot.command" => crate::bot::commands::BotCommand::ALL
             .iter()
             .any(|command| command.metric_name() == value),
@@ -353,9 +432,7 @@ impl Visit for SpanVisitor<'_> {
         }
     }
     fn record_u64(&mut self, field: &Field, value: u64) {
-        if matches!(field.name(), "quotly.items" | "quotly.bubbles")
-            && allowed_key(self.name, field.name())
-        {
+        if is_allowed_numeric_key(field.name()) && allowed_key(self.name, field.name()) {
             self.fields.insert(
                 field.name().to_owned(),
                 json!({"intValue": value.to_string()}),
@@ -363,7 +440,8 @@ impl Visit for SpanVisitor<'_> {
         }
     }
     fn record_i64(&mut self, field: &Field, value: i64) {
-        if matches!(field.name(), "quotly.items" | "quotly.bubbles")
+        if value >= 0
+            && is_allowed_numeric_key(field.name())
             && allowed_key(self.name, field.name())
         {
             self.fields.insert(
@@ -372,6 +450,22 @@ impl Visit for SpanVisitor<'_> {
             );
         }
     }
+}
+
+fn is_allowed_numeric_key(key: &str) -> bool {
+    matches!(
+        key,
+        "quotly.items"
+            | "quotly.bubbles"
+            | "http.status_code"
+            | "inline.results"
+            | "cleanup.deleted"
+            | "cleanup.triggers_armed"
+            | "scheduler.sent"
+            | "ai.tokens_in"
+            | "ai.tokens_out"
+            | "ai.messages"
+    )
 }
 
 impl<S> Layer<S> for OtelLayer
@@ -399,6 +493,7 @@ where
             ids,
             name: meta.name(),
             start: now_nanos(),
+            start_instant: Instant::now(),
             fields: BTreeMap::new(),
         };
         attrs.record(&mut SpanVisitor {
@@ -446,7 +541,10 @@ where
             .into_iter()
             .map(|(key, value)| json!({"key": key, "value": value}))
             .collect();
-        let mut value = json!({"traceId":hex::encode(data.ids.trace_id),"spanId":hex::encode(data.ids.span_id),"name":data.name,"kind":kind,"startTimeUnixNano":data.start.to_string(),"endTimeUnixNano":now_nanos().max(data.start).to_string(),"attributes":attributes,"status":{"code":status}});
+        let end_nanos = data
+            .start
+            .saturating_add(data.start_instant.elapsed().as_nanos());
+        let mut value = json!({"traceId":hex::encode(data.ids.trace_id),"spanId":hex::encode(data.ids.span_id),"name":data.name,"kind":kind,"startTimeUnixNano":data.start.to_string(),"endTimeUnixNano":end_nanos.to_string(),"attributes":attributes,"status":{"code":status}});
         if let Some(parent) = data.ids.parent_span_id {
             value["parentSpanId"] = json!(hex::encode(parent));
         }
@@ -788,6 +886,100 @@ mod tests {
         assert!(allowed_string("telegram.media_type", "location"));
         assert!(!allowed_string("slovobot.command", "private"));
         assert!(!allowed_key("tg.command", "chat_id"));
+        assert_eq!(
+            parse_endpoint_with_mode("https://otlp.example.com/ingest/traces", false)
+                .unwrap()
+                .as_str(),
+            "https://otlp.example.com/ingest/traces"
+        );
+        assert_eq!(
+            parse_otlp_headers("Authorization=Bearer tok, x-api-key = 123, broken, =empty"),
+            vec![
+                ("Authorization".to_owned(), "Bearer tok".to_owned()),
+                ("x-api-key".to_owned(), "123".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn visitor_records_all_allowed_numeric_attributes() {
+        let shared = Arc::new(Shared {
+            queue: Mutex::new(VecDeque::new()),
+            notify: Notify::new(),
+            stopping: AtomicBool::new(false),
+            in_flight: AtomicU64::new(0),
+            metrics: Arc::new(Metrics::default()),
+        });
+        let subscriber = tracing_subscriber::registry().with(OtelLayer {
+            shared: Arc::clone(&shared),
+        });
+        tracing::subscriber::with_default(subscriber, || {
+            let s1 = tracing::info_span!(
+                target: "slovobot_pro::test",
+                "ai.daily_summary",
+                ai.provider = "gemini",
+                ai.status = "ok",
+                ai.tokens_in = 1234_i64,
+                ai.tokens_out = 456_u64,
+                ai.messages = 80_i64,
+                secret_num = 9999_u64
+            );
+            drop(s1);
+            let s2 = tracing::info_span!(
+                target: "slovobot_pro::test",
+                "webapp.request",
+                http.method = "GET",
+                http.route = "stats",
+                http.status_code = 500_u64,
+                error.kind = "http"
+            );
+            drop(s2);
+            let s3 = tracing::info_span!(
+                target: "slovobot_pro::test",
+                "scheduler.daily_summary",
+                scheduler.sent = 3_u64
+            );
+            drop(s3);
+            let s4 = tracing::info_span!(
+                target: "slovobot_pro::test",
+                "daily_badge.render",
+                daily_game.kind = "pidor",
+                error.kind = "render"
+            );
+            drop(s4);
+        });
+        let queue = shared.queue.lock().unwrap();
+        assert_eq!(queue.len(), 4);
+        let attrs = |idx: usize| -> BTreeMap<String, String> {
+            queue[idx]["attributes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| {
+                    let k = a["key"].as_str().unwrap().to_owned();
+                    let v = a["value"]["intValue"]
+                        .as_str()
+                        .or_else(|| a["value"]["stringValue"].as_str())
+                        .unwrap()
+                        .to_owned();
+                    (k, v)
+                })
+                .collect()
+        };
+        let a1 = attrs(0);
+        assert_eq!(a1.get("ai.tokens_in").map(String::as_str), Some("1234"));
+        assert_eq!(a1.get("ai.tokens_out").map(String::as_str), Some("456"));
+        assert_eq!(a1.get("ai.messages").map(String::as_str), Some("80"));
+        assert!(!a1.contains_key("secret_num"));
+        let a2 = attrs(1);
+        assert_eq!(a2.get("http.status_code").map(String::as_str), Some("500"));
+        assert_eq!(queue[1]["status"]["code"], 2);
+        let a3 = attrs(2);
+        assert_eq!(a3.get("scheduler.sent").map(String::as_str), Some("3"));
+        let a4 = attrs(3);
+        assert_eq!(queue[3]["name"], "daily_badge.render");
+        assert_eq!(a4.get("daily_game.kind").map(String::as_str), Some("pidor"));
+        assert_eq!(queue[3]["status"]["code"], 2);
     }
 
     #[tokio::test]

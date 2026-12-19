@@ -770,7 +770,8 @@ pub async fn migrate_chat_id(
             delete_trigger_commands, home_thread_id, weekly_digest_enabled, weekly_digest_last_sent_week,
             daily_autodraw_enabled, daily_autodraw_hour, daily_autodraw_last_attempt, welcome_message_id,
             tag_votes_enabled, tag_vote_quorum, tag_vote_duration_mins, taboo_admin_only,
-            daily_summary_enabled, daily_summary_last_sent_date, release_notification_command_id
+            daily_summary_enabled, daily_summary_last_sent_date, release_notification_command_id,
+            mat_weekly_quiz_enabled, mat_weekly_quiz_last_week
         )
         SELECT $2, 'supergroup', title, username, is_forum,
                rating_enabled, gif_enabled, nofuck_hardcore, custom_rep_triggers, command_cooldowns,
@@ -782,7 +783,8 @@ pub async fn migrate_chat_id(
                delete_trigger_commands, home_thread_id, weekly_digest_enabled, weekly_digest_last_sent_week,
                daily_autodraw_enabled, daily_autodraw_hour, daily_autodraw_last_attempt, welcome_message_id,
                tag_votes_enabled, tag_vote_quorum, tag_vote_duration_mins, taboo_admin_only,
-               daily_summary_enabled, daily_summary_last_sent_date, NULL
+               daily_summary_enabled, daily_summary_last_sent_date, NULL,
+               mat_weekly_quiz_enabled, mat_weekly_quiz_last_week
         FROM chats
         WHERE chat_id = $1
         ON CONFLICT (chat_id) DO UPDATE SET
@@ -828,6 +830,8 @@ pub async fn migrate_chat_id(
             taboo_admin_only = EXCLUDED.taboo_admin_only,
             daily_summary_enabled = EXCLUDED.daily_summary_enabled,
             daily_summary_last_sent_date = GREATEST(chats.daily_summary_last_sent_date, EXCLUDED.daily_summary_last_sent_date),
+            mat_weekly_quiz_enabled = EXCLUDED.mat_weekly_quiz_enabled,
+            mat_weekly_quiz_last_week = COALESCE(chats.mat_weekly_quiz_last_week, EXCLUDED.mat_weekly_quiz_last_week),
             created_at = LEAST(chats.created_at, EXCLUDED.created_at),
             updated_at = NOW()
         "#,
@@ -1890,6 +1894,12 @@ pub async fn redact_user_texts_in_chat(
     .bind(user_id)
     .execute(pool)
     .await;
+    // Also delete per-day activity timeline rows for this user in the chat (/forget_me privacy).
+    let _ = sqlx::query("DELETE FROM user_chat_daily_stats WHERE chat_id = $1 AND user_id = $2")
+        .bind(chat_id)
+        .bind(user_id)
+        .execute(pool)
+        .await;
     // Also scrub user's quiz sessions/scores and invalidate any daily round quoting their messages.
     let _ = sqlx::query("DELETE FROM quote_game_sessions WHERE chat_id = $1 AND user_id = $2")
         .bind(chat_id)
@@ -2017,12 +2027,24 @@ pub async fn redact_expired_message_texts_until(
         }
         tokio::task::yield_now().await;
     }
-    // Also prune saved daily summaries older than retention_days.
+    // Also prune saved daily summaries older than retention_days and daily profanity buckets > 90 days.
     let _ = sqlx::query(
         "DELETE FROM public.chat_daily_summaries WHERE created_at < NOW() - make_interval(days => $1)",
     )
     .bind(days)
     .execute(pool)
     .await;
+    let _ = prune_expired_daily_profanity_stats(pool).await;
     Ok(total)
+}
+
+/// Prunes daily profanity buckets older than 90 UTC days so `user_chat_daily_stats` stays bounded
+/// even when `message_text_retention_days == 0`.
+pub async fn prune_expired_daily_profanity_stats(pool: &PgPool) -> AppResult<u64> {
+    let res = sqlx::query(
+        "DELETE FROM user_chat_daily_stats WHERE day < (NOW() AT TIME ZONE 'UTC')::DATE - 90",
+    )
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
 }

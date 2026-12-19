@@ -2225,9 +2225,43 @@ pub async fn send_user_only_html(
     }
 }
 
+/// Circuit breaker for Bot API 10.x `sendRichMessage`: after 3 consecutive API rejections,
+/// skip rich attempts for 15 minutes so clicks never pay a repeated round-trip penalty.
+static RICH_CONSECUTIVE_ERRORS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static RICH_DISABLED_UNTIL_UNIX: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn rich_circuit_open() -> bool {
+    let until = RICH_DISABLED_UNTIL_UNIX.load(std::sync::atomic::Ordering::Relaxed);
+    if until == 0 {
+        return false;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    now < until
+}
+
+fn note_rich_success() {
+    RICH_CONSECUTIVE_ERRORS.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn note_rich_api_failure() {
+    let prev = RICH_CONSECUTIVE_ERRORS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if prev + 1 >= 3 {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        RICH_DISABLED_UNTIL_UNIX.store(now + 15 * 60, std::sync::atomic::Ordering::Relaxed);
+        RICH_CONSECUTIVE_ERRORS.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Sends a public [`tg_raw::TableSpec`] message using Bot API 10.x `sendRichMessage` when
-/// `cfg.telegram.rich_messages` is enabled, automatically falling back to HTML on error,
-/// and scheduling standard interactive panel auto-cleanup in group chats.
+/// `cfg.telegram.rich_messages` is enabled, falling back to standard HTML ONLY on definite
+/// `400` API rejections (never on timeout/network/429 so duplicate panels cannot be posted).
 #[allow(clippy::too_many_arguments)]
 pub async fn send_table_spec_public(
     bot: &AppBot,
@@ -2238,7 +2272,13 @@ pub async fn send_table_spec_public(
     spec: &tg_raw::TableSpec,
     markup: InlineKeyboardMarkup,
 ) -> AppResult<MessageId> {
-    if state.cfg.telegram.rich_messages {
+    let owner_uid = lookup_command_owner(state, chat_id, reply_to);
+    let markup = if chat_id.0 < 0 && reply_to.is_some() {
+        append_delete_button(markup, owner_uid.unwrap_or(0), None)
+    } else {
+        markup
+    };
+    if state.cfg.telegram.rich_messages && !rich_circuit_open() {
         let mut req = bot
             .send_rich_message(spec.to_rich_message())
             .chat_id(chat_id)
@@ -2252,40 +2292,66 @@ pub async fn send_table_spec_public(
         }
         match req.await {
             Ok(sent) => {
+                note_rich_success();
                 let id = sent.message_id;
-                let _ =
-                    schedule_content_message_cleanup(bot, state, chat_id, id, reply_to, Some(id))
-                        .await;
+                if chat_id.0 < 0 {
+                    record_bot_message_owner(state, chat_id, id, owner_uid);
+                    let _ = schedule_content_message_cleanup(
+                        bot,
+                        state,
+                        chat_id,
+                        id,
+                        reply_to,
+                        reply_to.or(Some(id)),
+                    )
+                    .await;
+                }
                 return Ok(id);
             }
-            Err(err) => {
+            Err(err) if matches!(err.request_error, teloxide::RequestError::Api(_)) => {
+                note_rich_api_failure();
                 state.metrics.record_rich_message_fallback();
                 warn!(
                     chat_id = chat_id.0,
                     error = %err.request_error,
-                    "sendRichMessage failed, falling back to HTML"
+                    "sendRichMessage rejected by API, falling back to HTML"
                 );
+            }
+            Err(err) => {
+                return Err(err.request_error.into());
             }
         }
     }
 
     let html = spec.to_html_fallback();
-    let sent = send_plain_html_with_optional_markup(
+    let sent = send_html_single_with_markup(
         bot,
         &state.metrics,
         chat_id,
         thread_id,
+        reply_to,
         &html,
         Some(markup),
+        true,
     )
     .await?;
-    let _ = schedule_content_message_cleanup(bot, state, chat_id, sent.id, reply_to, Some(sent.id))
+    if sent.chat.is_group() || sent.chat.is_supergroup() {
+        record_bot_message_owner(state, chat_id, sent.id, owner_uid);
+        let _ = schedule_content_message_cleanup(
+            bot,
+            state,
+            chat_id,
+            sent.id,
+            reply_to,
+            reply_to.or(Some(sent.id)),
+        )
         .await;
+    }
     Ok(sent.id)
 }
 
-/// Edits an existing public [`tg_raw::TableSpec`] message in place (rich when enabled,
-/// with automatic HTML fallback on error).
+/// Edits an existing public [`tg_raw::TableSpec`] message in place (rich when enabled and circuit
+/// closed, with automatic HTML fallback on API rejection; `MessageNotModified` is treated as `Ok`).
 pub async fn edit_table_spec_public(
     bot: &AppBot,
     state: &AppState,
@@ -2294,7 +2360,16 @@ pub async fn edit_table_spec_public(
     spec: &tg_raw::TableSpec,
     markup: InlineKeyboardMarkup,
 ) -> AppResult<()> {
-    if state.cfg.telegram.rich_messages {
+    let markup = if chat_id.0 < 0 {
+        let owner_uid = state
+            .bot_message_owners
+            .get(&(chat_id.0, message_id.0))
+            .unwrap_or(0);
+        append_delete_button(markup, owner_uid, None)
+    } else {
+        markup
+    };
+    if state.cfg.telegram.rich_messages && !rich_circuit_open() {
         match bot
             .edit_rich_message_text(spec.to_rich_message())
             .chat_id(chat_id)
@@ -2303,14 +2378,29 @@ pub async fn edit_table_spec_public(
             .timeout(EPHEMERAL_REQUEST_TIMEOUT)
             .await
         {
-            Ok(_) => return Ok(()),
-            Err(err) => {
+            Ok(_) => {
+                note_rich_success();
+                return Ok(());
+            }
+            Err(err)
+                if matches!(
+                    err.request_error,
+                    teloxide::RequestError::Api(teloxide::ApiError::MessageNotModified)
+                ) =>
+            {
+                return Ok(());
+            }
+            Err(err) if matches!(err.request_error, teloxide::RequestError::Api(_)) => {
+                note_rich_api_failure();
                 state.metrics.record_rich_message_fallback();
                 warn!(
                     chat_id = chat_id.0,
                     error = %err.request_error,
-                    "editMessageText(rich_message) failed, falling back to HTML"
+                    "editMessageText(rich_message) rejected by API, falling back to HTML"
                 );
+            }
+            Err(err) => {
+                return Err(err.request_error.into());
             }
         }
     }
@@ -2323,12 +2413,20 @@ pub async fn edit_table_spec_public(
         prefer_large_media: false,
         show_above_text: false,
     };
-    let _ = bot
+    if let Err(err) = bot
         .edit_message_text(chat_id, message_id, html)
         .parse_mode(ParseMode::Html)
         .link_preview_options(no_preview)
         .reply_markup(markup)
-        .await;
+        .await
+        && !matches!(
+            err,
+            teloxide::RequestError::Api(teloxide::ApiError::MessageNotModified)
+        )
+    {
+        state.metrics.record_telegram_error(&err);
+        warn!(chat_id = chat_id.0, error = %err, "edit_table_spec_public HTML edit failed");
+    }
     Ok(())
 }
 

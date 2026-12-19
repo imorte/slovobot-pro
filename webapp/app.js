@@ -926,18 +926,18 @@ async function renderStatsTab() {
           `/api/v1/stats/categories?chat_id=${state.chatId}&category=${encodeURIComponent(cat)}&period=${encodeURIComponent(state.statsPeriod === 'today' ? '7d' : state.statsPeriod)}`
         );
         clear(catList);
+        if (typeof res.chat_pct === 'number' && (res.total_words ?? 0) > 0) {
+          catList.appendChild(
+            el('div', {
+              class: 'muted',
+              text: `По чату: ${res.chat_pct}% (${res.total_swears ?? 0} из ${res.total_words ?? 0} слов)`,
+              style: 'margin-bottom:6px;font-size:12px;',
+            })
+          );
+        }
         if (!res.leaders?.length) {
           catList.appendChild(el('div', { class: 'muted', text: 'Пока нет совпадений за период.' }));
         } else {
-          if (typeof res.chat_pct === 'number') {
-            catList.appendChild(
-              el('div', {
-                class: 'muted',
-                text: `По чату: ${res.chat_pct}% (${res.total_swears ?? 0} из ${res.total_words ?? 0} слов)`,
-                style: 'margin-bottom:6px;font-size:12px;',
-              })
-            );
-          }
           for (const row of res.leaders) {
             const metricText =
               typeof row.pct === 'number'
