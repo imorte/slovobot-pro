@@ -122,6 +122,8 @@ pub struct TelegramConfig {
     pub collapse_max_chars: usize,
     #[serde(default = "default_collapse_max_lines")]
     pub collapse_max_lines: usize,
+    #[serde(default)]
+    pub buttons: tg_raw::ButtonTheme,
 }
 
 const fn default_auto_cleanup_secs() -> u64 {
@@ -141,6 +143,7 @@ impl Default for TelegramConfig {
             auto_cleanup_secs: default_auto_cleanup_secs(),
             collapse_max_chars: default_collapse_max_chars(),
             collapse_max_lines: default_collapse_max_lines(),
+            buttons: tg_raw::ButtonTheme::default(),
         }
     }
 }

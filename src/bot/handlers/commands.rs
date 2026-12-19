@@ -3171,8 +3171,8 @@ pub(super) async fn handle_media_callback(
 #[cfg(feature = "challenges")]
 fn nomat_keyboard() -> InlineKeyboardMarkup {
     InlineKeyboardMarkup::new(vec![vec![
-        InlineKeyboardButton::callback("🟢 Начать серию", "nm:start"),
-        InlineKeyboardButton::callback("🛑 Выйти", "nm:stop"),
+        InlineKeyboardButton::callback("Начать серию", "nm:start"),
+        InlineKeyboardButton::callback("Выйти", "nm:stop"),
     ]])
 }
 

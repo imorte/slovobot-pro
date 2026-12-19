@@ -3,6 +3,7 @@
     any(feature = "quotes", feature = "daily", feature = "miniapp")
 ))]
 pub(crate) mod avatar;
+pub mod button_policy;
 pub mod commands;
 pub mod cooldowns;
 pub mod dm_settings;
@@ -32,7 +33,6 @@ use std::time::Instant;
 use chrono::NaiveDate;
 use dashmap::{DashMap, DashSet};
 use moka::sync::Cache as SyncCache;
-use teloxide::Bot;
 use teloxide::adaptors::Throttle;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -53,8 +53,9 @@ pub use outbound::{
     DEFAULT_BACKGROUND_TTL, DEFAULT_INTERACTIVE_TTL, OutboundJob, OutboundPriority, OutboundSender,
 };
 
-/// Globally rate-limited Telegram Bot API handle (protects against HTTP 429 flood-wait).
-pub type AppBot = Throttle<Bot>;
+/// Globally rate-limited Telegram Bot API handle (protects against HTTP 429 flood-wait)
+/// wrapping [`tg_raw::StyledBot`] for transparent Bot API 10.5 button styling.
+pub type AppBot = Throttle<tg_raw::StyledBot>;
 
 struct MetricsRawObserver(Arc<Metrics>);
 

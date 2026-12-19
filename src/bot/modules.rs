@@ -246,7 +246,7 @@ const MODULES: &[Module] = &[
         title_en: "Quotes & Stickers",
         short_ru: "Цитаты из сообщений, стикеры и паки чата.",
         short_en: "Quote cards, stickers and chat sticker packs.",
-        help: "/q сделает цитату из сообщения.\n/qtop покажет частые стикеры.\n/qsettings и /qpack откроют настройки (для админов).\n\nОтветьте /q на сообщение. Попробуйте /q 3 для трех сообщений или /q s для Stories.",
+        help: "/q сделает цитату из сообщения.\n/qtop покажет частые стикеры.\n/qsettings и /qpack откроют настройки (для админов).\n\nОтветьте /q на сообщение. Попробуйте /q 3 для трех сообщений или /q i для фото на фоне.",
     },
     Module {
         feature: FeatureModule::Daily,

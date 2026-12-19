@@ -1734,10 +1734,20 @@ fn test_bot_state(db: &Database) -> (AppBot, AppState) {
     let cfg = Arc::new(AppConfig::default());
     let command_cooldowns = slovobot_pro::bot::cooldowns::CommandCooldowns::new(&cfg.cooldowns);
     let http = reqwest::Client::builder().no_proxy().build().unwrap();
-    let bot = Bot::with_client("test-token", http.clone())
-        .set_api_url("http://localhost:0".parse().unwrap())
-        .throttle(Default::default());
+    let raw_bot = Bot::with_client("test-token", http.clone())
+        .set_api_url("http://localhost:0".parse().unwrap());
     let metrics = Arc::new(slovobot_pro::observability::Metrics::default());
+    let tg_raw = tg_raw::TgRaw::new(
+        http.clone(),
+        raw_bot.api_url().as_str(),
+        "test-token",
+        slovobot_pro::bot::metrics_raw_observer(Arc::clone(&metrics)),
+    );
+    let button_policy = Arc::new(slovobot_pro::bot::button_policy::SlovobotButtonPolicy::new(
+        cfg.telegram.buttons.clone(),
+    ));
+    let bot =
+        tg_raw::StyledBot::new(raw_bot, tg_raw.clone(), button_policy).throttle(Default::default());
     let shutdown = tokio_util::sync::CancellationToken::new();
     let outbound =
         slovobot_pro::bot::outbound::OutboundSender::new(Arc::clone(&metrics), shutdown.clone());
@@ -1750,12 +1760,7 @@ fn test_bot_state(db: &Database) -> (AppBot, AppState) {
         cfg,
         db: db.clone(),
         llm_http: http.clone(),
-        tg_raw: tg_raw::TgRaw::new(
-            http.clone(),
-            bot.inner().api_url().as_str(),
-            "test-token",
-            slovobot_pro::bot::metrics_raw_observer(Arc::clone(&metrics)),
-        ),
+        tg_raw,
         http,
         renderer: QuoteRenderer::new(1),
         metrics,

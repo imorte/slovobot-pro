@@ -39,28 +39,25 @@ RUN apt-get update \
 
 # Cache dependency compilation separately from application source
 COPY Cargo.toml Cargo.lock ./
-COPY crates/tg-raw/Cargo.toml crates/tg-raw/Cargo.toml
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=slovobot-musl-target-${TARGETARCH},target=/build/target,sharing=locked \
     TARGET_TRIPLE="$(uname -m)-unknown-linux-musl" \
-    && mkdir -p src migrations tests crates/tg-raw/src \
+    && mkdir -p src migrations tests \
     && printf 'fn main() {}\n' > src/main.rs \
     && printf '' > src/lib.rs \
-    && printf '' > crates/tg-raw/src/lib.rs \
     && touch tests/postgres_integration.rs tests/quote_renderer.rs tests/telegram_e2e.rs \
     && CC=musl-gcc \
        CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
        CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
        RUSTFLAGS="-C target-feature=+crt-static" \
        cargo auditable build --release --locked --target "${TARGET_TRIPLE}" \
-    && rm -rf src crates/tg-raw/src
+    && rm -rf src
 
 COPY CHANGELOG.md ./
 COPY assets ./assets
 COPY migrations ./migrations
 COPY webapp ./webapp
-COPY crates ./crates
 COPY src ./src
 
 # Touch source files so cargo rebuilds the crate after dependency prebuild, then copy binary out of cache mount
@@ -68,7 +65,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=slovobot-musl-target-${TARGETARCH},target=/build/target,sharing=locked \
     TARGET_TRIPLE="$(uname -m)-unknown-linux-musl" \
-    && touch src/lib.rs src/main.rs crates/tg-raw/src/lib.rs \
+    && touch src/lib.rs src/main.rs \
     && CC=musl-gcc \
        CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
        CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \

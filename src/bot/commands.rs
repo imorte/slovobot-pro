@@ -412,9 +412,7 @@ pub fn deprecated_alias_redirect(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuoteFlagOutput {
     Sticker,
-    PngDocument,
     BackdropPhoto,
-    StoryPhoto,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -436,17 +434,13 @@ pub struct QuoteFlags {
 /// - `m` / `media`
 /// - `t` / `text` (text only, force disable media)
 /// - `c` / `crop`
-/// - `p` / `png` (transparent PNG document)
 /// - `i` / `img` (photo card on decorative backdrop)
-/// - `s` / `stories` (9:16 vertical Telegram Stories photo)
 /// - `webp` / `sticker` (force WebP sticker)
 /// - `glass` / `classic` (bubble style override)
 /// - `aurora` / `mesh` / `doodle` (backdrop override)
-/// - Compact combinations like `rp`, `rmc`, `is`, `nrt`
+/// - Compact combinations like `rmc`, `nri`, `nrt`
 pub fn parse_quote_flags(args: &str, defaults: &QuoteSettings, max_messages: usize) -> QuoteFlags {
-    let default_output = if defaults.output_format.eq_ignore_ascii_case("png") {
-        QuoteFlagOutput::PngDocument
-    } else if defaults.output_format.eq_ignore_ascii_case("img")
+    let default_output = if defaults.output_format.eq_ignore_ascii_case("img")
         || defaults.output_format.eq_ignore_ascii_case("image")
     {
         QuoteFlagOutput::BackdropPhoto
@@ -495,9 +489,7 @@ pub fn parse_quote_flags(args: &str, defaults: &QuoteSettings, max_messages: usi
                 flags.text_only = false;
                 flags.smart_crop = true;
             }
-            "p" | "png" => flags.output_mode = QuoteFlagOutput::PngDocument,
             "i" | "img" | "image" => flags.output_mode = QuoteFlagOutput::BackdropPhoto,
-            "s" | "story" | "stories" => flags.output_mode = QuoteFlagOutput::StoryPhoto,
             "webp" | "sticker" => flags.output_mode = QuoteFlagOutput::Sticker,
             "glass" => flags.style = QuoteBubbleStyle::Glass,
             "classic" => flags.style = QuoteBubbleStyle::Classic,
@@ -510,7 +502,7 @@ pub fn parse_quote_flags(args: &str, defaults: &QuoteSettings, max_messages: usi
                     && other.len() <= 6
                     && compact
                         .chars()
-                        .all(|c| matches!(c, 'r' | 'm' | 'c' | 'p' | 'i' | 't' | 's'))
+                        .all(|c| matches!(c, 'r' | 'm' | 'c' | 'i' | 't'))
                 {
                     if compact.len() != other.len() {
                         flags.include_reply = false;
@@ -532,9 +524,7 @@ pub fn parse_quote_flags(args: &str, defaults: &QuoteSettings, max_messages: usi
                                 flags.text_only = false;
                                 flags.smart_crop = true;
                             }
-                            'p' => flags.output_mode = QuoteFlagOutput::PngDocument,
                             'i' => flags.output_mode = QuoteFlagOutput::BackdropPhoto,
-                            's' => flags.output_mode = QuoteFlagOutput::StoryPhoto,
                             _ => {}
                         }
                     }
@@ -632,18 +622,18 @@ mod tests {
     #[test]
     fn parses_quote_flags_and_combos() {
         let defaults = QuoteSettings::default_for(1, 2.0);
-        let f = parse_quote_flags("-3 rmc p", &defaults, 10);
+        let f = parse_quote_flags("-3 rmc i", &defaults, 10);
         assert_eq!(f.count, -3);
         assert!(f.include_reply);
         assert!(f.include_media);
         assert!(f.smart_crop);
-        assert_eq!(f.output_mode, QuoteFlagOutput::PngDocument);
+        assert_eq!(f.output_mode, QuoteFlagOutput::BackdropPhoto);
 
-        let text_story = parse_quote_flags("t s mesh", &defaults, 10);
-        assert!(text_story.text_only);
-        assert!(!text_story.include_media);
-        assert_eq!(text_story.output_mode, QuoteFlagOutput::StoryPhoto);
-        assert_eq!(text_story.backdrop, QuoteBackdrop::Mesh);
+        let text_mesh = parse_quote_flags("t i mesh", &defaults, 10);
+        assert!(text_mesh.text_only);
+        assert!(!text_mesh.include_media);
+        assert_eq!(text_mesh.output_mode, QuoteFlagOutput::BackdropPhoto);
+        assert_eq!(text_mesh.backdrop, QuoteBackdrop::Mesh);
 
         let img_classic = parse_quote_flags("i classic", &defaults, 10);
         assert_eq!(img_classic.output_mode, QuoteFlagOutput::BackdropPhoto);
@@ -661,14 +651,8 @@ mod tests {
         let no_reply_text = parse_quote_flags("nrt", &defaults, 10);
         assert!(!no_reply_text.include_reply);
         assert!(no_reply_text.text_only);
-        for (arg, output) in [
-            ("nrp", QuoteFlagOutput::PngDocument),
-            ("nri", QuoteFlagOutput::BackdropPhoto),
-            ("nrs", QuoteFlagOutput::StoryPhoto),
-        ] {
-            let flags = parse_quote_flags(arg, &defaults, 10);
-            assert!(!flags.include_reply);
-            assert_eq!(flags.output_mode, output);
-        }
+        let nri = parse_quote_flags("nri", &defaults, 10);
+        assert!(!nri.include_reply);
+        assert_eq!(nri.output_mode, QuoteFlagOutput::BackdropPhoto);
     }
 }

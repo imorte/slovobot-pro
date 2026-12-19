@@ -1640,7 +1640,6 @@ async fn send_quote_preview(
 ) -> AppResult<()> {
     let backdrop = QuoteBackdrop::from_db(&settings.backdrop_style);
     let output_format = match settings.output_format.as_str() {
-        "png" => QuoteOutputFormat::PngImage,
         "img" | "image" => QuoteOutputFormat::BackdropPhoto { backdrop },
         _ => QuoteOutputFormat::WebpSticker {
             exact_512_edge: true,
@@ -1680,15 +1679,7 @@ async fn send_quote_preview(
             .await
             .inspect_err(|err| state.metrics.record_telegram_error(err))?;
         }
-        QuoteOutputFormat::PngImage => {
-            bot.send_document(
-                msg.chat.id,
-                InputFile::memory(rendered.bytes).file_name("preview.png"),
-            )
-            .await
-            .inspect_err(|err| state.metrics.record_telegram_error(err))?;
-        }
-        QuoteOutputFormat::BackdropPhoto { .. } | QuoteOutputFormat::StoryPhoto { .. } => {
+        QuoteOutputFormat::BackdropPhoto { .. } => {
             bot.send_photo(
                 msg.chat.id,
                 InputFile::memory(rendered.bytes).file_name("preview.png"),
@@ -1967,7 +1958,6 @@ fn quote_bg_label(settings: &quotes::QuoteSettings) -> &'static str {
 #[cfg(feature = "quotes")]
 fn quote_fmt_label(settings: &quotes::QuoteSettings) -> &'static str {
     match settings.output_format.as_str() {
-        "png" => "PNG без фона",
         "img" | "image" => "Фото на фоне",
         _ => "Стикер",
     }
@@ -2004,7 +1994,6 @@ fn cycle_backdrop_style(current: &str) -> String {
 fn cycle_output_format(current: &str) -> String {
     match current {
         "webp" => String::from("img"),
-        "img" | "image" => String::from("png"),
         _ => String::from("webp"),
     }
 }

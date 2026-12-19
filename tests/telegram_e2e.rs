@@ -61,14 +61,23 @@ impl TestContext {
             .timeout(Duration::from_secs(5))
             .build()
             .unwrap();
-        let bot = Bot::with_client("test-token", http.clone())
-            .set_api_url(mock.url())
-            .throttle(Limits {
-                messages_per_sec_chat: 100,
-                messages_per_min_chat: 100,
-                messages_per_min_channel_or_supergroup: 100,
-                messages_per_sec_overall: 100,
-            });
+        let raw_bot = Bot::with_client("test-token", http.clone()).set_api_url(mock.url());
+        let metrics = Arc::new(Metrics::default());
+        let tg_raw = tg_raw::TgRaw::new(
+            http.clone(),
+            raw_bot.api_url().as_str(),
+            "test-token",
+            slovobot_pro::bot::metrics_raw_observer(Arc::clone(&metrics)),
+        );
+        let button_policy = Arc::new(slovobot_pro::bot::button_policy::SlovobotButtonPolicy::new(
+            tg_raw::ButtonTheme::default(),
+        ));
+        let bot = tg_raw::StyledBot::new(raw_bot, tg_raw.clone(), button_policy).throttle(Limits {
+            messages_per_sec_chat: 100,
+            messages_per_min_chat: 100,
+            messages_per_min_channel_or_supergroup: 100,
+            messages_per_sec_overall: 100,
+        });
 
         let mut cfg = AppConfig::default();
         cfg.quotes.dm_forward_debounce_ms = 60_000;
@@ -81,7 +90,6 @@ impl TestContext {
         ));
         cfg.storage.twemoji_base_url = mock.url().join("twemoji").unwrap().to_string();
 
-        let metrics = Arc::new(Metrics::default());
         let shutdown = tokio_util::sync::CancellationToken::new();
         let outbound = slovobot_pro::bot::outbound::OutboundSender::new(
             Arc::clone(&metrics),
@@ -98,12 +106,7 @@ impl TestContext {
             cfg: Arc::new(cfg),
             db,
             llm_http: http.clone(),
-            tg_raw: tg_raw::TgRaw::new(
-                http.clone(),
-                bot.inner().api_url().as_str(),
-                "test-token",
-                slovobot_pro::bot::metrics_raw_observer(Arc::clone(&metrics)),
-            ),
+            tg_raw,
             http,
             renderer: QuoteRenderer::new(1),
             metrics,
@@ -1708,23 +1711,18 @@ async fn quote_rendering_and_forward_batch() {
     );
     ctx.mock.take_requests();
 
-    ctx.send(reply(message(GROUP, 4, USER, "/q s"), original))
+    ctx.send(reply(message(GROUP, 4, USER, "/q i"), original))
         .await;
     ctx.drain().await;
-    let mut images = ctx.mock.requests("sendPhoto");
-    images.extend(ctx.mock.requests("sendDocument"));
+    let images = ctx.mock.requests("sendPhoto");
     assert_eq!(images.len(), 1);
     assert_eq!(images[0].fields["chat_id"], GROUP);
     assert!(
         images[0].files.iter().any(|file| {
             let bytes = &file.bytes;
-            bytes.len() >= 24
-                && &bytes[..8] == b"\x89PNG\r\n\x1a\n"
-                && &bytes[12..16] == b"IHDR"
-                && u32::from_be_bytes(bytes[16..20].try_into().unwrap()) == 1080
-                && u32::from_be_bytes(bytes[20..24].try_into().unwrap()) == 1920
+            bytes.len() >= 24 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" && &bytes[12..16] == b"IHDR"
         }),
-        "story must be a 1080x1920 PNG"
+        "backdrop quote must be a valid PNG photo"
     );
     ctx.mock.take_requests();
 
@@ -4814,8 +4812,8 @@ async fn v1_5_wave4_quote_actions_voting_and_stats_tabs() {
     let controls_req = only_request(&ctx.mock, "sendMessage");
     assert_eq!(controls_req.fields["reply_parameters"]["message_id"], 500);
     let controls_kb = controls_req.fields["reply_markup"].to_string();
-    assert!(controls_kb.contains("qt:500:s"), "{controls_kb}");
-    assert!(controls_kb.contains("qt:500:p"), "{controls_kb}");
+    assert!(!controls_kb.contains("qt:500:s"), "{controls_kb}");
+    assert!(!controls_kb.contains("qt:500:p"), "{controls_kb}");
     assert!(controls_kb.contains("qt:500:v"), "{controls_kb}");
     assert!(
         ctx.mock

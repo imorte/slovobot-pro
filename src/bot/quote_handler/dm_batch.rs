@@ -241,9 +241,7 @@ async fn render_dm_items(
     Span::current().record("quotly.bubbles", bubbles.len());
     let style = QuoteBubbleStyle::from_db(&settings.bubble_style);
     let backdrop = QuoteBackdrop::from_db(&settings.backdrop_style);
-    let output_format = if settings.output_format.eq_ignore_ascii_case("png") {
-        QuoteOutputFormat::PngImage
-    } else if settings.output_format.eq_ignore_ascii_case("img")
+    let output_format = if settings.output_format.eq_ignore_ascii_case("img")
         || settings.output_format.eq_ignore_ascii_case("image")
     {
         QuoteOutputFormat::BackdropPhoto { backdrop }

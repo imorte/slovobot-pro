@@ -21,6 +21,21 @@ auto_cleanup_secs = 45
 collapse_max_chars = 800
 collapse_max_lines = 15
 
+[telegram.buttons]
+# Bot API 10.5 inline button styling preset: "default" | "minimal" | "off"
+style_preset = "default"
+# Optional semantic role color overrides ("primary" | "success" | "danger" | "none"):
+# [telegram.buttons.roles]
+# primary = "primary"
+# confirm = "success"
+# destructive = "danger"
+# active_tab = "primary"
+# neutral = "none"
+# Optional custom emoji IDs for Premium bot owners / Fragment usernames (empty = standard Unicode):
+# [telegram.buttons.icons]
+# share = "5368324170671202286"
+# delete = "5368324170671202287"
+
 [database]
 # Required: PostgreSQL 19 connection URL (override via DATABASE_URL)
 url = "postgres://slovobot:<postgres-password>@postgres:5432/slovobot"

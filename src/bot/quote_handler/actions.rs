@@ -1,9 +1,9 @@
-//! Контекстные inline-кнопки для стикеров `/q` (`qt:s`, `qt:p`, `qt:v`, `qt:t`).
+//! Контекстные inline-кнопки для стикеров `/q` (`qt:v`, `qt:t`).
 //! На нативном macOS Telegram кнопки под самим стикером сразу не видны, поэтому
 //! бот отправляет стикер и отдельное текстовое сообщение с кнопками в ответ на него.
 //! Callbackdata кнопок панели несут id исходного стикера
-//! (`qt:<sticker_msg_id>:s|p|v|t|done`), а legacy-кнопки прямо на стикере
-//! (`qt:s`, `qt:p`, `qt:v`, `qt:t`) продолжают работать. Голосование участников за
+//! (`qt:<sticker_msg_id>:v|t|done`), а legacy-кнопки прямо на стикере
+//! (`qt:v`, `qt:t`) продолжают работать. Голосование участников за
 //! сохранение цитаты в стикерпак группы (`5` голосов или `1` клик админа).
 
 use std::sync::{Arc, OnceLock};
@@ -23,8 +23,7 @@ use tracing::warn;
 use crate::bot::telegram::{
     CONTENT_AUTO_CLEANUP_SECS, append_delete_button, extract_delete_owner, is_chat_admin,
     is_group_chat, lookup_command_owner, record_bot_message_owner, record_bot_reply_group,
-    schedule_content_message_cleanup, schedule_linked_message_cleanup,
-    send_ephemeral_html_keep_parent, send_png_document, send_png_photo, send_webp_sticker,
+    schedule_linked_message_cleanup, send_ephemeral_html_keep_parent, send_webp_sticker,
 };
 use crate::bot::{AppBot, AppState};
 use crate::db::archive::{self, ArchivedMessage};
@@ -32,7 +31,7 @@ use crate::db::quotes;
 use crate::error::AppResult;
 use crate::features::text::escape_html;
 use crate::observability::{StickerPackOp, StickerPackOutcome};
-use crate::render::{QuoteBackdrop, QuoteBubbleStyle, QuoteOutputFormat, QuoteRenderJob};
+use crate::render::{QuoteBubbleStyle, QuoteOutputFormat, QuoteRenderJob};
 
 use super::render::{HydrateOptions, collect_twemoji_texts, hydrate_bubbles};
 
@@ -82,19 +81,14 @@ pub(super) fn group_quote_keyboard(votes: i64, saved: bool) -> InlineKeyboardMar
     } else {
         InlineKeyboardButton::callback(format!("📌 В пак ({votes}/{PACK_VOTE_THRESHOLD})"), "qt:v")
     };
-    InlineKeyboardMarkup::new(vec![vec![
-        InlineKeyboardButton::callback("📱 Story", "qt:s"),
-        InlineKeyboardButton::callback("🖼 PNG", "qt:p"),
-        pack_btn,
-    ]])
+    InlineKeyboardMarkup::new(vec![vec![pack_btn]])
 }
 
 pub(super) fn dm_quote_keyboard() -> InlineKeyboardMarkup {
-    InlineKeyboardMarkup::new(vec![vec![
-        InlineKeyboardButton::callback("📱 Story", "qt:s"),
-        InlineKeyboardButton::callback("🖼 PNG", "qt:p"),
-        InlineKeyboardButton::callback("✨ Стиль", "qt:t"),
-    ]])
+    InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback(
+        "✨ Стиль",
+        "qt:t",
+    )]])
 }
 
 /// Клавиатура панели-сообщения, отправляемого в ответ на стикер. Callbackdata
@@ -116,17 +110,12 @@ pub(super) fn quote_controls_keyboard(
         )
     };
     let buttons = if is_group {
-        vec![
-            InlineKeyboardButton::callback("📱 Story", format!("{prefix}s")),
-            InlineKeyboardButton::callback("🖼 PNG", format!("{prefix}p")),
-            pack_btn,
-        ]
+        vec![pack_btn]
     } else {
-        vec![
-            InlineKeyboardButton::callback("📱 Story", format!("{prefix}s")),
-            InlineKeyboardButton::callback("🖼 PNG", format!("{prefix}p")),
-            InlineKeyboardButton::callback("✨ Стиль", format!("{prefix}t")),
-        ]
+        vec![InlineKeyboardButton::callback(
+            "✨ Стиль",
+            format!("{prefix}t"),
+        )]
     };
     InlineKeyboardMarkup::new(vec![buttons])
 }
@@ -338,7 +327,7 @@ pub async fn handle_quote_action_callback(
         };
         msg.sticker().is_none() && reply_ok && ctx_row.is_some()
     };
-    if !valid_target || !matches!(action, "s" | "p" | "t" | "v" | "done") {
+    if !valid_target || !matches!(action, "t" | "v" | "done") {
         let _ = bot
             .answer_callback_query(q.id.clone())
             .text("Кнопка цитаты устарела.")
@@ -382,17 +371,12 @@ pub async fn handle_quote_action_callback(
     };
 
     match action {
-        "s" | "p" | "t" => {
-            if action == "t" && is_group_chat(&msg.chat) {
+        "t" => {
+            if is_group_chat(&msg.chat) {
                 let _ = bot.answer_callback_query(q.id.clone()).await;
                 return Ok(());
             }
-            let action_code = match action {
-                "s" => 1u8,
-                "p" => 2u8,
-                _ => 3u8,
-            };
-            let cd_key = (chat_id.0, sticker_msg_id, action_code);
+            let cd_key = (chat_id.0, sticker_msg_id, 3u8);
             let cd_cache = quote_action_cooldown_cache();
             if cd_cache.get(&cd_key).is_some() {
                 let _ = bot
@@ -411,13 +395,11 @@ pub async fn handle_quote_action_callback(
             cd_cache.insert(cd_key, ());
             let _ = bot.answer_callback_query(q.id.clone()).await;
 
-            if action == "t" {
-                stored.style = if stored.style.eq_ignore_ascii_case("classic") {
-                    "glass".to_owned()
-                } else {
-                    "classic".to_owned()
-                };
-            }
+            stored.style = if stored.style.eq_ignore_ascii_case("classic") {
+                "glass".to_owned()
+            } else {
+                "classic".to_owned()
+            };
 
             let bubbles = rebuild_bubbles(bot, state, chat_id.0, &stored).await?;
             if bubbles.is_empty() {
@@ -438,81 +420,31 @@ pub async fn handle_quote_action_callback(
                 .assets
                 .prefetch_twemojis_for_texts(twemoji_texts)
                 .await;
-            let backdrop = QuoteBackdrop::from_db(&stored.backdrop);
-            let output_format = match action {
-                "s" => QuoteOutputFormat::StoryPhoto { backdrop },
-                "p" => QuoteOutputFormat::PngImage,
-                _ => QuoteOutputFormat::WebpSticker {
-                    exact_512_edge: false,
-                },
-            };
             let job = QuoteRenderJob {
                 messages: bubbles,
                 scale: state.cfg.quotes.default_scale.clamp(1.0, 4.0),
                 style: QuoteBubbleStyle::from_db(&stored.style),
-                output_format,
+                output_format: QuoteOutputFormat::WebpSticker {
+                    exact_512_edge: false,
+                },
                 show_role_badge: stored.show_role_badge,
                 show_topic_badge: stored.show_topic_badge,
                 smart_crop: stored.smart_crop,
                 twemoji_map,
             };
             let rendered = state.renderer.render(job).await?;
-            match rendered.format {
-                QuoteOutputFormat::StoryPhoto { .. } | QuoteOutputFormat::BackdropPhoto { .. } => {
-                    let sent = send_png_photo(
-                        bot,
-                        &state.metrics,
-                        chat_id,
-                        thread_id,
-                        Some(MessageId(sticker_msg_id)),
-                        rendered.bytes,
-                    )
-                    .await?;
-                    let _ = schedule_content_message_cleanup(
-                        bot,
-                        state,
-                        chat_id,
-                        sent.id,
-                        None,
-                        Some(sent.id),
-                    )
-                    .await;
-                }
-                QuoteOutputFormat::PngImage => {
-                    let sent = send_png_document(
-                        bot,
-                        &state.metrics,
-                        chat_id,
-                        thread_id,
-                        Some(MessageId(sticker_msg_id)),
-                        rendered.bytes,
-                    )
-                    .await?;
-                    let _ = schedule_content_message_cleanup(
-                        bot,
-                        state,
-                        chat_id,
-                        sent.id,
-                        None,
-                        Some(sent.id),
-                    )
-                    .await;
-                }
-                QuoteOutputFormat::WebpSticker { .. } => {
-                    send_quote_sticker_with_controls(
-                        bot,
-                        state,
-                        chat_id,
-                        thread_id,
-                        Some(MessageId(sticker_msg_id)),
-                        rendered.bytes,
-                        &stored,
-                        row.source_message_id,
-                        None,
-                    )
-                    .await?;
-                }
-            }
+            send_quote_sticker_with_controls(
+                bot,
+                state,
+                chat_id,
+                thread_id,
+                Some(MessageId(sticker_msg_id)),
+                rendered.bytes,
+                &stored,
+                row.source_message_id,
+                None,
+            )
+            .await?;
         }
         "v" => {
             if !is_group_chat(&msg.chat) {

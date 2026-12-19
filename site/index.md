@@ -46,14 +46,14 @@ Try it · Reply to any message with `+`, `-`, `+3`, or `5/10`, react with 👍 o
 
 ### Quotes & Stickers (`#quotes`)
 
-Turn chat moments into crisp quote stickers rendered directly on CPU. Every group sticker replies to the original message, removes the `/q` trigger when cleanup is on, and adds a cross-client controls panel (including native macOS Telegram) with Story, PNG, and Save-to-Pack buttons.
+Turn chat moments into crisp quote stickers rendered directly on CPU. Every group sticker replies to the original message, removes the `/q` trigger when cleanup is on, and adds a cross-client controls panel (including native macOS Telegram) with a Save-to-Pack voting button.
 
 Try it · Reply `/q` to any memorable message (or `/q 3` to chain three messages) to turn it into a tight WebP sticker.
 
 - Five unique member votes (or one admin tap) save any `/q` quote straight into the group's sticker pack.
 - Supports glass and classic bubbles, Telegram partial quotes in an accent frame, admin badges, and Forum topic pills.
 - Renders polls, voice waveforms, video notes, documents, audio tracks, albums, custom emoji, and Twemoji.
-- Switch output with `/q p` (transparent PNG), `/q i` (backdrop image), `/q s` (9:16 Stories), `/q t` (text only), or `/q nr` (no reply header), and check `/qtop` for most-used stickers.
+- Switch output with `/q i` (backdrop image), `/q t` (text only), or `/q nr` (no reply header), and check `/qtop` for most-used stickers.
 - Admins preview and switch styles in private `/settings` (or `/qsettings`) and manage group packs with `/qs`, `/qd`, `/qpos`, and `/qpack`.
 
 ### Daily Games (`#daily`)
@@ -128,7 +128,7 @@ Try it · Open `/help` for the module menu with quick-launch buttons, `/app` for
 | `/rating_switch` | Reputation | Admin | Toggle reputation reply notifications in the chat. |
 | `/tag` | Reputation | Everyone | Start a chat vote to set a member tag (up to 16 chars, no emoji). |
 | `/untag` | Reputation | Everyone | Remove a member tag (instant for admins, or vote for members). |
-| `/q` | Quotes & Stickers | Everyone | Render a quote WebP sticker with Story, PNG, and Save-to-Pack voting buttons. |
+| `/q` | Quotes & Stickers | Everyone | Render a quote WebP sticker with a Save-to-Pack voting button. |
 | `/qs` | Quotes & Stickers | Admin | Save a sticker, photo, or quote into the group sticker pack. |
 | `/qd` | Quotes & Stickers | Admin | Remove a sticker from the group sticker pack. |
 | `/qpack` | Quotes & Stickers | Admin | List, create, rename, switch, link, or import group sticker packs. |

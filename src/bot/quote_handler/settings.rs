@@ -117,7 +117,6 @@ pub async fn handle_qsettings_callback(
         "fmt" => {
             settings.output_format = match settings.output_format.as_str() {
                 "webp" => "img".to_owned(),
-                "img" | "image" => "png".to_owned(),
                 _ => "webp".to_owned(),
             };
         }
@@ -192,7 +191,6 @@ fn render_qsettings_ui(
 ) -> (String, InlineKeyboardMarkup) {
     let on_off = |b: bool| if b { "Вкл." } else { "Выкл." };
     let fmt_label = match s.output_format.as_str() {
-        "png" => "PNG без фона",
         "img" | "image" => "Фото на фоне",
         _ => "Стикер",
     };
@@ -220,7 +218,7 @@ fn render_qsettings_ui(
          <i>{scope_note}</i>\n\n\
          <b>Формат:</b> {fmt_label}\n\
          <b>Стиль:</b> {style_label}\n\
-         <b>Фон</b> (<code>/q i</code>, <code>/q s</code>): {bg_label}"
+         <b>Фон</b> (<code>/q i</code>): {bg_label}"
     );
 
     let sc = s.scope_id;

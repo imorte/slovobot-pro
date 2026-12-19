@@ -2,6 +2,19 @@
 
 Изменения разложены по версиям. Формат опирается на [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), номера версий следуют [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.10.0] - 2026-12-19
+
+### Для пользователей
+
+- Все кнопки бота переведены на новый стиль Telegram: главные действия и активные вкладки выделены цветом, опасные кнопки подсвечены красным, подтверждения зеленым.
+- Убраны неиспользуемые форматы цитат для Stories (/q s) и прозрачный PNG (/q p), а под стикерами цитат осталась только кнопка «В пак» (и «Стиль» в ЛС).
+
+### Технические изменения
+
+- Вынесен общий переиспользуемый крейт `tg-raw` (`websanya/tg-raw@v0.1.0`) с модулями `buttons` (`ButtonStyle`, `ButtonRole`, `ButtonStylePreset`, `DisabledButton`, `ButtonTheme`, `strip_leading_emoji`) и адаптером `StyledBot` (`Throttle<StyledBot>`, перехват 8 методов с кнопками, 1-запросная отправка JSON для `file_id`-медиа, типизированная десериализация `teloxide::ApiError` и circuit-breaker с откатом при 400 по `icon_custom_emoji_id`).
+- В `slovobot-pro` добавлены `src/bot/button_policy.rs` и параметризованная секция `[telegram.buttons]` в `config.toml` (`style_preset = "default" | "minimal" | "off"`, переопределение ролей и опциональная карта `icons`), убран двойной запрос `edit_message_reply_markup` в `src/bot/tag_votes.rs`.
+- Добавлена миграция `migrations/0029_drop_png_quote_format.sql` (перевод `png`/`image` в `webp`/`img` и сужение `CHECK`), удалены `QuoteOutputFormat::{StoryPhoto, PngImage}`, `send_png_document` и лишние значения из allowlist `quotly.output_format` в `src/observability/otel.rs`.
+
 ## [1.9.11] - 2026-12-19
 <!-- shadow -->
 

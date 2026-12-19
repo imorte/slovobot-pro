@@ -14,8 +14,8 @@ use crate::bot::commands::{QuoteFlagOutput, parse_quote_flags};
 use crate::bot::telegram::{
     convert_message_entities, download_file_bytes, download_file_bytes_limited,
     extract_forward_json, extract_media_info, extract_quote_entities, extract_special_card,
-    is_forum_chat, is_group_chat, resolve_role_badge, send_ephemeral_html, send_png_document,
-    send_png_photo, send_webp_sticker,
+    is_forum_chat, is_group_chat, resolve_role_badge, send_ephemeral_html, send_png_photo,
+    send_webp_sticker,
 };
 use crate::bot::{AppBot, AppState};
 use crate::db::archive::{self, ArchivedMessage, UserRow};
@@ -285,11 +285,7 @@ pub async fn handle_quote_command(
         QuoteFlagOutput::Sticker => QuoteOutputFormat::WebpSticker {
             exact_512_edge: false,
         },
-        QuoteFlagOutput::PngDocument => QuoteOutputFormat::PngImage,
         QuoteFlagOutput::BackdropPhoto => QuoteOutputFormat::BackdropPhoto {
-            backdrop: flags.backdrop,
-        },
-        QuoteFlagOutput::StoryPhoto => QuoteOutputFormat::StoryPhoto {
             backdrop: flags.backdrop,
         },
     };
@@ -426,27 +422,7 @@ pub(super) async fn render_and_send_quote(
     };
 
     match rendered.format {
-        QuoteOutputFormat::PngImage => {
-            let sent = send_png_document(
-                bot,
-                &state.metrics,
-                chat_id,
-                thread_id,
-                reply_to,
-                rendered.bytes,
-            )
-            .await?;
-            let _ = crate::bot::telegram::schedule_content_message_cleanup(
-                bot,
-                state,
-                chat_id,
-                sent.id,
-                command_msg_id,
-                command_msg_id.or(Some(sent.id)),
-            )
-            .await;
-        }
-        QuoteOutputFormat::BackdropPhoto { .. } | QuoteOutputFormat::StoryPhoto { .. } => {
+        QuoteOutputFormat::BackdropPhoto { .. } => {
             let sent = send_png_photo(
                 bot,
                 &state.metrics,

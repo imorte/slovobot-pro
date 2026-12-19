@@ -642,7 +642,7 @@ fn taboo_keyboard(round_id: i64, participants: i64) -> InlineKeyboardMarkup {
             InlineKeyboardButton::callback("📊 Статус", format!("taboo:{round_id}:status")),
         ],
         vec![InlineKeyboardButton::callback(
-            "🛑 Завершить досрочно",
+            "Завершить досрочно",
             format!("taboo:{round_id}:cancel"),
         )],
     ])

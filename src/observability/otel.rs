@@ -302,7 +302,7 @@ fn allowed_string(key: &str, value: &str) -> bool {
         ),
         "db.system" => value == "postgresql",
         "db.operation" => matches!(value, "insert" | "update"),
-        "quotly.output_format" => matches!(value, "webp" | "png" | "img" | "stories"),
+        "quotly.output_format" => matches!(value, "webp" | "img"),
         "quotly.style" => matches!(value, "glass" | "classic"),
         "slovobot.command" => crate::bot::commands::BotCommand::ALL
             .iter()

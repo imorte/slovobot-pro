@@ -23,9 +23,7 @@ use teloxide::types::{
 };
 use tracing::warn;
 
-use crate::bot::telegram::{
-    is_chat_admin, send_content_html, send_user_only_html, style_slovobot_keyboard,
-};
+use crate::bot::telegram::{is_chat_admin, send_content_html, send_user_only_html};
 use crate::bot::{AppBot, AppState};
 use crate::error::{AppError, AppResult};
 use crate::features::text::escape_html;
@@ -269,7 +267,7 @@ fn poll_keyboard(vote_id: i64, yes: i64, no: i64) -> InlineKeyboardMarkup {
         ],
         vec![
             InlineKeyboardButton::callback("❌ Отказаться", format!("tagv:{vote_id}:veto")),
-            InlineKeyboardButton::callback("🛑 Отменить", format!("tagv:{vote_id}:cancel")),
+            InlineKeyboardButton::callback("Отменить", format!("tagv:{vote_id}:cancel")),
         ],
     ])
 }
@@ -484,13 +482,6 @@ async fn open_tag_vote(
         .bind(sent.id.0)
         .bind(vote_id)
         .execute(state.db.pool())
-        .await;
-
-    // Best-effort Bot API 10.x button styling without bypassing `Throttle` for message creation.
-    let styled_kb = style_slovobot_keyboard(&initial_kb);
-    let _ = state
-        .tg_raw
-        .edit_message_reply_markup(msg.chat.id.0, sent.id.0, styled_kb, Duration::from_secs(5))
         .await;
 
     Ok(())
@@ -933,15 +924,9 @@ pub async fn handle_tag_vote_callback(
             .await?;
             tx.commit().await?;
 
-            let styled_kb = style_slovobot_keyboard(&poll_keyboard(vote.id, yes, no));
-            let _ = state
-                .tg_raw
-                .edit_message_reply_markup(
-                    msg.chat.id.0,
-                    msg.id.0,
-                    styled_kb,
-                    Duration::from_secs(5),
-                )
+            let _ = bot
+                .edit_message_reply_markup(msg.chat.id, msg.id)
+                .reply_markup(poll_keyboard(vote.id, yes, no))
                 .await;
             let toast = if val == 1 {
                 "Голос «За» учтен."

@@ -115,14 +115,8 @@ pub enum QuoteOutputFormat {
     WebpSticker {
         exact_512_edge: bool,
     },
-    /// Transparent PNG document (`/q p` / `/q png`)
-    PngImage,
     /// Decorated backdrop image sent as photo (`/q i` / `/q img`)
     BackdropPhoto {
-        backdrop: QuoteBackdrop,
-    },
-    /// Vertical 9:16 story image (`1080x1920`) on decorative backdrop (`/q s` / `/q stories`)
-    StoryPhoto {
         backdrop: QuoteBackdrop,
     },
 }
@@ -330,9 +324,7 @@ impl QuoteRenderer {
     pub async fn render(&self, job: QuoteRenderJob) -> AppResult<RenderedQuote> {
         let format = match job.output_format {
             QuoteOutputFormat::WebpSticker { .. } => "webp",
-            QuoteOutputFormat::PngImage => "png",
             QuoteOutputFormat::BackdropPhoto { .. } => "img",
-            QuoteOutputFormat::StoryPhoto { .. } => "stories",
         };
         let span = info_span!(
             "quote.render",
@@ -440,9 +432,7 @@ pub fn render_sync(job: &QuoteRenderJob) -> AppResult<RenderedQuote> {
     }
     let rgba = painter::paint_quote(job)?;
     match job.output_format {
-        QuoteOutputFormat::PngImage
-        | QuoteOutputFormat::BackdropPhoto { .. }
-        | QuoteOutputFormat::StoryPhoto { .. } => {
+        QuoteOutputFormat::BackdropPhoto { .. } => {
             let (w, h) = (rgba.width(), rgba.height());
             let bytes = encode::encode_png(&rgba)?;
             Ok(RenderedQuote {

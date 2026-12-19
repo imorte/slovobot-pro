@@ -1104,7 +1104,7 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
 
     drop(lease);
 
-    // Optional decorative backdrop composition for `/q i` (BackdropPhoto) and `/q s` (9:16 StoryPhoto)
+    // Optional decorative backdrop composition for `/q i` (BackdropPhoto)
     match job.output_format {
         QuoteOutputFormat::BackdropPhoto { backdrop } => {
             let pad_x = (42.0 * s).round() as u32;
@@ -1126,45 +1126,6 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
             );
             Ok(pixmap_to_straight_rgba(&composed))
         }
-        QuoteOutputFormat::StoryPhoto { backdrop } => {
-            const STORY_W: u32 = 1080;
-            const STORY_H: u32 = 1920;
-            let mut composed = Pixmap::new(STORY_W, STORY_H)
-                .ok_or_else(|| AppError::Render("invalid story pixmap".to_owned()))?;
-            paint_backdrop(&mut composed, backdrop);
-
-            let straight_quote = pixmap_to_straight_rgba(&pixmap);
-            let max_qw = 960.0f32;
-            let max_qh = 1580.0f32;
-            let scale_fit = (max_qw / straight_quote.width().max(1) as f32)
-                .min(max_qh / straight_quote.height().max(1) as f32)
-                .min(2.2);
-            let dw = ((straight_quote.width() as f32 * scale_fit).round() as u32).clamp(1, STORY_W);
-            let dh =
-                ((straight_quote.height() as f32 * scale_fit).round() as u32).clamp(1, STORY_H);
-            let resized = resize_rgba(
-                &straight_quote,
-                None,
-                dw,
-                dh,
-                ResizeAlg::Convolution(FirFilterType::Lanczos3),
-            )?;
-            if let Some(qpm) = straight_rgba_to_pixmap(&resized) {
-                let ox = ((STORY_W - dw) / 2) as i32;
-                let oy = ((STORY_H - dh) / 2) as i32;
-                composed.draw_pixmap(
-                    ox,
-                    oy,
-                    qpm.as_ref(),
-                    &PixmapPaint::default(),
-                    Transform::identity(),
-                    None,
-                );
-            }
-            Ok(pixmap_to_straight_rgba(&composed))
-        }
-        QuoteOutputFormat::PngImage | QuoteOutputFormat::WebpSticker { .. } => {
-            Ok(pixmap_to_straight_rgba(&pixmap))
-        }
+        QuoteOutputFormat::WebpSticker { .. } => Ok(pixmap_to_straight_rgba(&pixmap)),
     }
 }

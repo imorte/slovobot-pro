@@ -148,7 +148,9 @@ fn renders_rich_multi_message_quote_png_and_webp() {
         ],
         scale: 2.0,
         style: QuoteBubbleStyle::Glass,
-        output_format: QuoteOutputFormat::PngImage,
+        output_format: QuoteOutputFormat::BackdropPhoto {
+            backdrop: QuoteBackdrop::Aurora,
+        },
         show_role_badge: true,
         show_topic_badge: true,
         smart_crop: true,
@@ -270,17 +272,6 @@ fn renders_glass_partial_quote_backdrops_and_9x16_story() {
         assert!(out.bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "{name} PNG");
     }
 
-    // 3. Exact 1080x1920 Telegram Stories vertical card (/q s)
-    let story_job = QuoteRenderJob {
-        output_format: QuoteOutputFormat::StoryPhoto {
-            backdrop: QuoteBackdrop::Aurora,
-        },
-        ..aurora_job.clone()
-    };
-    let story = render_sync(&story_job).expect("story 9:16 renders");
-    assert_eq!(story.width, 1080);
-    assert_eq!(story.height, 1920);
-
     if let Ok(dir) = std::env::var("QUOTE_SAMPLE_DIR") {
         let out_dir = PathBuf::from(dir);
         let _ = std::fs::create_dir_all(&out_dir);
@@ -288,7 +279,6 @@ fn renders_glass_partial_quote_backdrops_and_9x16_story() {
             out_dir.join("sample_glass_partial_aurora.png"),
             &aurora_png.bytes,
         );
-        let _ = std::fs::write(out_dir.join("sample_story_9x16.png"), &story.bytes);
     }
 }
 
@@ -511,7 +501,9 @@ fn golden_snapshot_determinism_and_unicode_math_symbols() {
         }],
         scale: 2.0,
         style: QuoteBubbleStyle::Glass,
-        output_format: QuoteOutputFormat::PngImage,
+        output_format: QuoteOutputFormat::WebpSticker {
+            exact_512_edge: false,
+        },
         show_role_badge: true,
         show_topic_badge: true,
         smart_crop: false,

@@ -18,7 +18,7 @@ CARGO_PATH = ROOT / "Cargo.toml"
 CHANGELOG_PATH = ROOT / "CHANGELOG.md"
 MODULES_PATH = SITE_DIR / "modules.json"
 
-VERSION = "1.9.11"
+VERSION = "1.10.0"
 RELEASE_DATE = "2026-12-19"
 PRIVACY_UPDATED = "2026-12-17"
 FIRST_PUBLISHED = "2026-12-06"
@@ -96,13 +96,13 @@ MODULE_DETAILS = {
             "try_now": "Reply `/q` to any memorable message (or `/q 3` to chain three messages) to turn it into a tight WebP sticker.",
             "body": (
                 "Turn chat moments into crisp quote stickers rendered directly on CPU. "
-                "Every group sticker replies to the original message, removes the `/q` trigger when cleanup is on, and adds a cross-client controls panel (including native macOS Telegram) with Story, PNG, and Save-to-Pack buttons."
+                "Every group sticker replies to the original message, removes the `/q` trigger when cleanup is on, and adds a cross-client controls panel (including native macOS Telegram) with a Save-to-Pack voting button."
             ),
             "items": [
                 "Five unique member votes (or one admin tap) save any `/q` quote straight into the group's sticker pack.",
                 "Supports glass and classic bubbles, Telegram partial quotes in an accent frame, admin badges, and Forum topic pills.",
                 "Renders polls, voice waveforms, video notes, documents, audio tracks, albums, custom emoji, and Twemoji.",
-                "Switch output with `/q p` (transparent PNG), `/q i` (backdrop image), `/q s` (9:16 Stories), `/q t` (text only), or `/q nr` (no reply header), and check `/qtop` for most-used stickers.",
+                "Switch output with `/q i` (backdrop image), `/q t` (text only), or `/q nr` (no reply header), and check `/qtop` for most-used stickers.",
             ],
             "admin_note": "Admins preview and switch styles in private `/settings` (or `/qsettings`) and manage group packs with `/qs`, `/qd`, `/qpos`, and `/qpack`.",
         },
@@ -208,13 +208,13 @@ MODULE_DETAILS = {
             "try_now": "Ответьте `/q` на легендарное сообщение (или `/q 3` на цепочку из трех постов), чтобы получить компактный WebP-стикер.",
             "body": (
                 "Превращает лучшие реплики чата в стикеры прямо на CPU без браузера и сторонних сервисов. "
-                "Стикер отвечает прямо на исходное сообщение, убирает лишнюю команду `/q` и выводит панель кнопок Story, PNG и «В пак» (работает одинаково и на нативном Telegram для macOS)."
+                "Стикер отвечает прямо на исходное сообщение, убирает лишнюю команду `/q` и выводит панель с кнопкой «В пак» (работает одинаково и на нативном Telegram для macOS)."
             ),
             "items": [
                 "Пять голосов участников (или один клик админа) добавляют цитату прямо в стикерпак группы.",
                 "Поддерживает стили glass и classic, частичное цитирование Telegram в акцентной рамке, роли админов и темы форумов.",
                 "Рисует опросы, голосовые с волной, видеокружки, документы, аудио, альбомы, кастомные эмодзи и Twemoji.",
-                "Флаги `/q p` (прозрачный PNG), `/q i` (фон), `/q s` (9:16 Stories), `/q t` (только текст) и `/q nr` (без ответа), а `/qtop` показывает топ стикеров и паков по названиям.",
+                "Флаги `/q i` (фон), `/q t` (только текст) и `/q nr` (без ответа), а `/qtop` показывает топ стикеров и паков по названиям.",
             ],
             "admin_note": "Админы меняют стиль с живым превью в `/settings` (или `/qsettings`) и ведут паки через `/qs`, `/qd`, `/qpos` и `/qpack`.",
         },
@@ -300,7 +300,7 @@ COMMAND_DESCRIPTIONS = {
         "rating_switch": "Toggle reputation reply notifications in the chat.",
         "tag": "Start a chat vote to set a member tag (up to 16 chars, no emoji).",
         "untag": "Remove a member tag (instant for admins, or vote for members).",
-        "q": "Render a quote WebP sticker with Story, PNG, and Save-to-Pack voting buttons.",
+        "q": "Render a quote WebP sticker with a Save-to-Pack voting button.",
         "qtop": "Most-sent stickers and packs in the chat over 7 days, 30 days, or all time.",
         "qsettings": "Configure quote bubble style, backdrop, partial quote, reply, and media options.",
         "qs": "Save a sticker, photo, or quote into the group sticker pack.",
@@ -349,7 +349,7 @@ COMMAND_DESCRIPTIONS = {
         "rating_switch": "Включить или выключить уведомления о репутации в чате.",
         "tag": "Запустить голосование за тег участника (до 16 символов, без эмодзи).",
         "untag": "Снять тег участника (сразу для админа или голосованием для участников).",
-        "q": "Стикер из цитаты с кнопками Story, PNG и голосованием «В пак».",
+        "q": "Стикер из цитаты с кнопкой голосования «В пак».",
         "qtop": "Самые частые стикеры и паки группы за 7 дней, 30 дней или все время.",
         "qsettings": "Настройки стиля цитат, фона, частичной цитаты, ответа и медиа.",
         "qs": "Сохранить стикер, фото или цитату в стикерпак группы.",

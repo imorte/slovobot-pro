@@ -1903,7 +1903,7 @@ fn build_stats_keyboard(
         .into_iter()
         .map(|g| {
             let label = if g == kind {
-                format!("• {} {} •", g.emoji(), g.title())
+                format!("• {} {}", g.emoji(), g.title())
             } else {
                 format!("{} {}", g.emoji(), g.title())
             };
@@ -1922,7 +1922,7 @@ fn build_stats_keyboard(
     .into_iter()
     .map(|p| {
         let label = if p == active {
-            format!("• {} •", p.button_label())
+            format!("• {}", p.button_label())
         } else {
             p.button_label().to_owned()
         };

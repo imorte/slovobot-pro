@@ -169,9 +169,14 @@ async fn async_main(healthcheck: bool) -> Result<()> {
         cfg.telegram.token.clone(),
         slovobot_pro::bot::metrics_raw_observer(Arc::clone(&metrics)),
     );
+    cfg.telegram.buttons.validate_and_warn();
+    let button_policy = Arc::new(slovobot_pro::bot::button_policy::SlovobotButtonPolicy::new(
+        cfg.telegram.buttons.clone(),
+    ));
+    let styled_bot = tg_raw::StyledBot::new(raw_bot, tg_raw.clone(), button_policy);
     // teloxide's default `messages_per_min_channel_or_supergroup` is 10, half of Telegram's
     // actual 20/min supergroup limit; 18 leaves safety margin without throttling active chats early.
-    let bot: AppBot = raw_bot.throttle(ThrottleLimits {
+    let bot: AppBot = styled_bot.throttle(ThrottleLimits {
         messages_per_min_channel_or_supergroup: 18,
         ..ThrottleLimits::default()
     });

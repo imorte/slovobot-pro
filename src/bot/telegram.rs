@@ -4,8 +4,8 @@ use chrono::{Duration, Utc};
 use sqlx::PgPool;
 use teloxide::net::Download;
 use teloxide::payloads::{
-    AnswerCallbackQuerySetters, EditMessageTextSetters, SendChatActionSetters, SendDocumentSetters,
-    SendMessageSetters, SendPhotoSetters, SendStickerSetters,
+    AnswerCallbackQuerySetters, EditMessageTextSetters, SendChatActionSetters, SendMessageSetters,
+    SendPhotoSetters, SendStickerSetters,
 };
 use teloxide::prelude::*;
 #[cfg(any(test, feature = "reputation"))]
@@ -2102,29 +2102,14 @@ async fn send_plain_html_with_optional_markup(
     }
 }
 
-/// Applies Bot API 10.x inline button styles (`primary` / `success` / `danger`) by
-/// `callback_data` prefix for Slovobot interactive panels.
+/// Applies Bot API 10.5 inline button styles (`primary` / `success` / `danger`) using
+/// the default Slovobot button theme (kept for unit tests and compatibility).
 pub fn style_slovobot_keyboard(kb: &InlineKeyboardMarkup) -> serde_json::Value {
-    tg_raw::style_keyboard(kb, |btn| {
-        let data = match &btn.kind {
-            InlineKeyboardButtonKind::CallbackData(d) => d.as_str(),
-            _ => return None,
-        };
-        if data.starts_with("del:") {
-            Some(tg_raw::ButtonStyle::Danger)
-        } else if data.starts_with("tagv:") {
-            if data.ends_with(":yes") {
-                Some(tg_raw::ButtonStyle::Success)
-            } else if data.ends_with(":no") || data.ends_with(":cancel") {
-                Some(tg_raw::ButtonStyle::Danger)
-            } else {
-                None
-            }
-        } else if data.starts_with("sh:") {
-            Some(tg_raw::ButtonStyle::Primary)
-        } else {
-            None
-        }
+    let policy =
+        crate::bot::button_policy::SlovobotButtonPolicy::new(tg_raw::ButtonTheme::default());
+    tg_raw::decorate_inline_keyboard(kb, tg_raw::DecorateOptions::default(), |btn| {
+        let val = serde_json::to_value(btn).unwrap_or(serde_json::Value::Null);
+        tg_raw::ButtonPolicy::button_appearance(&policy, &val, true)
     })
 }
 
@@ -2157,7 +2142,9 @@ pub async fn send_user_only_html(
         return Ok(Some(sent.id));
     }
 
-    let styled_markup = markup.as_ref().map(style_slovobot_keyboard);
+    let styled_markup = markup
+        .as_ref()
+        .map(|kb| bot.inner().decorate_inline_markup(kb, true, false));
     let ephemeral = tg_raw::EphemeralMessageParameters {
         receiver_user_id: Some(receiver_user_id),
         ..Default::default()
@@ -2505,35 +2492,6 @@ pub async fn send_webp_sticker_with_markup(
         }
         if let Some(ref kb) = markup {
             req = req.reply_markup(kb.clone());
-        }
-        req
-    };
-
-    match build(thread_id, bytes.clone()).await {
-        Ok(m) => Ok(m),
-        Err(err) if thread_id.is_some() && is_thread_not_found(&err) => {
-            metrics.record_telegram_error(&err);
-            Ok(build(None, bytes).await?)
-        }
-        Err(err) => Err(err.into()),
-    }
-}
-
-pub async fn send_png_document(
-    bot: &AppBot,
-    metrics: &Metrics,
-    chat_id: ChatId,
-    thread_id: Option<ThreadId>,
-    reply_to: Option<teloxide::types::MessageId>,
-    bytes: Vec<u8>,
-) -> AppResult<Message> {
-    let build = |tid: Option<ThreadId>, data: Vec<u8>| {
-        let mut req = bot.send_document(chat_id, InputFile::memory(data).file_name("quote.png"));
-        if let Some(t) = tid {
-            req = req.message_thread_id(t);
-        }
-        if let Some(r) = reply_to {
-            req = req.reply_parameters(ReplyParameters::new(r).allow_sending_without_reply());
         }
         req
     };
