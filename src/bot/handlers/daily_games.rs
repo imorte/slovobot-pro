@@ -22,7 +22,7 @@ use crate::bot::{AppBot, AppState};
 use crate::db::archive::UserRow;
 use crate::db::daily_games::{
     self as db_daily, CommitRollOutcome, DailyGameSettings, DailyRollRecord, PrepareRollOutcome,
-    RegisterOutcome, UnregisterOutcome,
+    RegisterOutcome, RevealedRollBadge, UnregisterOutcome,
 };
 use crate::error::{AppError, AppResult};
 use crate::features::daily_games::{
@@ -1553,7 +1553,7 @@ pub(crate) async fn handle_daily_reg_callback(
     )
     .await;
 
-    let mut resend_badge_file_ids: Vec<String> = Vec::new();
+    let mut revealed_badges: Vec<RevealedRollBadge> = Vec::new();
     let toast = match q.data.as_deref() {
         Some("dg:reg") => {
             let outcome = db_daily::register_participant(state.db.pool(), chat_id, uid).await?;
@@ -1581,15 +1581,15 @@ pub(crate) async fn handle_daily_reg_callback(
                 if !claim_badge_resend_cooldown(chat_id, target_date) {
                     "Бейджи дня уже отправлялись недавно, прокрутите чуть выше.".to_owned()
                 } else {
-                    match db_daily::list_date_badge_file_ids(state.db.pool(), chat_id, target_date)
+                    match db_daily::list_date_revealed_badges(state.db.pool(), chat_id, target_date)
                         .await
                     {
-                        Ok(ids) if ids.is_empty() => {
+                        Ok(badges) if badges.is_empty() => {
                             release_badge_resend_cooldown(chat_id, target_date);
                             "Сегодня бейджей еще не было.".to_owned()
                         }
-                        Ok(ids) => {
-                            resend_badge_file_ids = ids;
+                        Ok(badges) => {
+                            revealed_badges = badges;
                             "Отправляю бейджи дня...".to_owned()
                         }
                         Err(err) => {
@@ -1616,19 +1616,19 @@ pub(crate) async fn handle_daily_reg_callback(
                     if !claim_badge_resend_cooldown(chat_id, target_date) {
                         "Бейджи дня уже отправлялись недавно, прокрутите чуть выше.".to_owned()
                     } else {
-                        match db_daily::list_date_badge_file_ids(
+                        match db_daily::list_date_revealed_badges(
                             state.db.pool(),
                             chat_id,
                             target_date,
                         )
                         .await
                         {
-                            Ok(ids) if ids.is_empty() => {
+                            Ok(badges) if badges.is_empty() => {
                                 release_badge_resend_cooldown(chat_id, target_date);
                                 "Бейджей за эту дату еще не было.".to_owned()
                             }
-                            Ok(ids) => {
-                                resend_badge_file_ids = ids;
+                            Ok(badges) => {
+                                revealed_badges = badges;
                                 "Отправляю бейджи дня...".to_owned()
                             }
                             Err(err) => {
@@ -1651,15 +1651,9 @@ pub(crate) async fn handle_daily_reg_callback(
         }
     };
     let _ = bot.answer_callback_query(q.id.clone()).text(toast).await;
-    if !resend_badge_file_ids.is_empty() {
-        resend_daily_badges(
-            bot,
-            state,
-            ChatId(chat_id),
-            thread_id,
-            resend_badge_file_ids,
-        )
-        .await;
+    if !revealed_badges.is_empty() {
+        resend_daily_badges_with_fallback(bot, state, ChatId(chat_id), thread_id, revealed_badges)
+            .await;
     }
     Ok(())
 }
@@ -1704,54 +1698,199 @@ async fn daily_badges_today(pool: &sqlx::PgPool, chat_id: i64) -> AppResult<Naiv
         .map_err(Into::into)
 }
 
-/// Re-sends stored badge stickers on demand; these copies ARE scheduled for 7-minute cleanup.
-async fn resend_daily_badges(
+/// Re-sends revealed badge stickers on demand with an on-the-fly re-render fallback for
+/// expired/invalid stored file ids. Every re-sent copy is scheduled for 7-minute cleanup;
+/// stored `badge_message_id` / `combo_badge_message_id` are never overwritten.
+async fn resend_daily_badges_with_fallback(
     bot: &AppBot,
     state: &AppState,
     chat_id: ChatId,
     thread_id: Option<ThreadId>,
-    file_ids: Vec<String>,
+    revealed_badges: Vec<RevealedRollBadge>,
 ) {
-    for fid in file_ids {
-        let build = |tid: Option<ThreadId>| {
-            let mut req = bot.send_sticker(
-                chat_id,
-                InputFile::file_id(teloxide::types::FileId(fid.clone())),
-            );
-            if let Some(t) = tid {
-                req = req.message_thread_id(t);
+    let shared_combo_fid = revealed_badges
+        .iter()
+        .find_map(|x| x.combo_badge_file_id.clone());
+    let mut sent_combo = false;
+    for b in revealed_badges {
+        // (is_combo, stored file_id); on a dual-title day both rolls may carry
+        // `is_combo = true`, but the combo badge is delivered at most ONCE per day.
+        let badges_to_send: Vec<(bool, Option<String>)> = {
+            let mut v = vec![(false, b.badge_file_id.clone())];
+            if b.record.is_combo && !sent_combo {
+                v.push((
+                    true,
+                    b.combo_badge_file_id
+                        .clone()
+                        .or_else(|| shared_combo_fid.clone()),
+                ));
             }
-            req
+            v
         };
-        let sent = match build(thread_id).await {
-            Ok(m) => m,
-            Err(err) if thread_id.is_some() && is_thread_not_found(&err) => {
-                state.metrics.record_telegram_error(&err);
-                match build(None).await {
-                    Ok(m) => m,
-                    Err(retry_err) => {
-                        state.metrics.record_telegram_error(&retry_err);
+
+        for (is_combo, stored_fid) in badges_to_send {
+            // 1. Prefer the stored Telegram file_id (with forum-thread fallback).
+            let mut sent: Option<Message> = None;
+            let mut rendered_fresh = false;
+            if let Some(fid) = stored_fid.as_deref() {
+                let build = |tid: Option<ThreadId>| {
+                    let mut req = bot.send_sticker(
+                        chat_id,
+                        InputFile::file_id(teloxide::types::FileId(fid.to_owned())),
+                    );
+                    if let Some(t) = tid {
+                        req = req.message_thread_id(t);
+                    }
+                    req
+                };
+                match build(thread_id).await {
+                    Ok(m) => sent = Some(m),
+                    Err(err) if thread_id.is_some() && is_thread_not_found(&err) => {
+                        state.metrics.record_telegram_error(&err);
+                        match build(None).await {
+                            Ok(m) => sent = Some(m),
+                            Err(retry_err) => {
+                                state.metrics.record_telegram_error(&retry_err);
+                                if !is_rerenderable_badge_api_error(&retry_err) {
+                                    warn!(
+                                        chat_id = chat_id.0,
+                                        error = %retry_err,
+                                        "failed re-sending daily badge sticker"
+                                    );
+                                    continue;
+                                }
+                                // API error (expired/invalid file_id) -> re-render below.
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        state.metrics.record_telegram_error(&err);
+                        if !is_rerenderable_badge_api_error(&err) {
+                            warn!(
+                                chat_id = chat_id.0,
+                                error = %err,
+                                "failed re-sending daily badge sticker"
+                            );
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // 2. No stored file_id, or it failed with an API error: re-render on the fly.
+            if sent.is_none() {
+                let render = spawn_daily_badge_task(bot, state, b.kind, &b.record, is_combo);
+                let webp_bytes = match render
+                    .join_with_timeout(BADGE_WAIT_TIMEOUT, &state.shutdown)
+                    .await
+                {
+                    Some(Ok(bytes)) => bytes,
+                    Some(Err(err)) => {
                         warn!(
                             chat_id = chat_id.0,
-                            error = %retry_err,
-                            "failed re-sending daily badge sticker"
+                            error = %err,
+                            "failed to render daily badge sticker on the fly"
+                        );
+                        continue;
+                    }
+                    None => continue,
+                };
+
+                let build = |tid: Option<ThreadId>| {
+                    let mut req = bot.send_sticker(
+                        chat_id,
+                        InputFile::memory(webp_bytes.clone()).file_name("daily_badge.webp"),
+                    );
+                    if let Some(t) = tid {
+                        req = req.message_thread_id(t);
+                    }
+                    req
+                };
+                match build(thread_id).await {
+                    Ok(m) => {
+                        sent = Some(m);
+                        rendered_fresh = true;
+                    }
+                    Err(err) if thread_id.is_some() && is_thread_not_found(&err) => {
+                        state.metrics.record_telegram_error(&err);
+                        match build(None).await {
+                            Ok(m) => {
+                                sent = Some(m);
+                                rendered_fresh = true;
+                            }
+                            Err(retry_err) => {
+                                state.metrics.record_telegram_error(&retry_err);
+                                warn!(
+                                    chat_id = chat_id.0,
+                                    error = %retry_err,
+                                    "failed to send re-rendered daily badge sticker"
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        state.metrics.record_telegram_error(&err);
+                        warn!(
+                            chat_id = chat_id.0,
+                            error = %err,
+                            "failed to send re-rendered daily badge sticker"
                         );
                         continue;
                     }
                 }
             }
-            Err(err) => {
-                state.metrics.record_telegram_error(&err);
+
+            let Some(sent) = sent else {
+                continue;
+            };
+
+            // 3. Persist the fresh file_id from the re-render path (message ids untouched)
+            //    and schedule 7-minute cleanup for this copy.
+            if rendered_fresh
+                && let Some(new_fid) = sent.sticker().map(|s| s.file.id.0.clone())
+                && let Err(err) = db_daily::update_roll_badge_file_id(
+                    state.db.pool(),
+                    chat_id.0,
+                    b.kind,
+                    b.record.roll_date,
+                    is_combo,
+                    &new_fid,
+                )
+                .await
+            {
                 warn!(
                     chat_id = chat_id.0,
                     error = %err,
-                    "failed re-sending daily badge sticker"
+                    "failed to persist re-rendered daily badge file id"
                 );
-                continue;
             }
-        };
-        let _ = schedule_content_message_cleanup(bot, state, chat_id, sent.id, None, Some(sent.id))
-            .await;
+            if is_combo {
+                sent_combo = true;
+            }
+            let _ =
+                schedule_content_message_cleanup(bot, state, chat_id, sent.id, None, Some(sent.id))
+                    .await;
+        }
+    }
+}
+
+fn is_rerenderable_badge_api_error(err: &teloxide::RequestError) -> bool {
+    match err {
+        teloxide::RequestError::Api(
+            ApiError::BotKicked
+            | ApiError::BotKickedFromSupergroup
+            | ApiError::BotKickedFromChannel
+            | ApiError::BotBlocked
+            | ApiError::ChatNotFound
+            | ApiError::GroupDeactivated
+            | ApiError::UserDeactivated,
+        ) => false,
+        teloxide::RequestError::Api(ApiError::Unknown(msg)) => {
+            !msg.to_ascii_lowercase().contains("not enough rights")
+        }
+        teloxide::RequestError::Api(_) => true,
+        _ => false,
     }
 }
 

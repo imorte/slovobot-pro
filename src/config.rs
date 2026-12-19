@@ -1110,6 +1110,7 @@ pub fn canonical_cooldown_command(raw: &str) -> Option<&'static str> {
         "words_top" => Some("words_top"),
         "words_dict" => Some("words_dict"),
         "taboo" => Some("taboo"),
+        "summary" => Some("summary"),
         _ => None,
     }
 }

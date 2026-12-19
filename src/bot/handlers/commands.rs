@@ -426,6 +426,9 @@ async fn run_command(
         BotCommand::App => {
             handle_app_command(bot, state, msg).await?;
         }
+        BotCommand::Summary => {
+            handle_summary_command(bot, state, msg).await?;
+        }
         BotCommand::QuizOff => {
             handle_quiz_off_command(bot, state, msg).await?;
         }
@@ -3793,6 +3796,128 @@ async fn handle_app_command(bot: &AppBot, state: &AppState, msg: &Message) -> Ap
         );
         Ok(())
     }
+}
+
+async fn handle_summary_command(bot: &AppBot, state: &AppState, msg: &Message) -> AppResult<()> {
+    let chat_id = msg.chat.id;
+    let thread_id = msg.thread_id;
+    if !is_group_chat(&msg.chat) {
+        state.outbound.enqueue_ephemeral_html(
+            bot,
+            state,
+            chat_id,
+            thread_id,
+            Some(msg.id),
+            "Команда /summary работает в групповых чатах и показывает последнее вечернее саммари."
+                .to_owned(),
+        );
+        return Ok(());
+    }
+
+    let enabled: bool = sqlx::query_scalar(
+        "SELECT COALESCE(daily_summary_enabled, TRUE) FROM chats WHERE chat_id = $1",
+    )
+    .bind(chat_id.0)
+    .fetch_optional(state.db.pool())
+    .await?
+    .unwrap_or(true);
+
+    let saved =
+        crate::features::ai_summary::load_latest_daily_summary(state.db.pool(), chat_id.0).await?;
+    let Some(saved) = saved else {
+        let reply = if enabled {
+            "Сохраненных саммари для этого чата пока нет. Первое выйдет в 21:55, если за день наберется от 5 сообщений."
+        } else {
+            "Вечерние саммари выключены в /settings, а сохраненных выпусков пока нет."
+        };
+        if let Some(user) = msg.from.as_ref()
+            && crate::bot::telegram::send_user_only_html(
+                bot, state, chat_id, thread_id, user.id.0, reply, None,
+            )
+            .await
+            .is_ok()
+        {
+            let _ = crate::bot::telegram::schedule_trigger_cleanup(
+                bot,
+                state,
+                chat_id,
+                None,
+                Some(msg.id),
+                Duration::from_secs(crate::bot::telegram::TRIGGER_CLEANUP_DELAY_SECS as u64),
+            )
+            .await;
+            return Ok(());
+        }
+        state.outbound.enqueue_ephemeral_html(
+            bot,
+            state,
+            chat_id,
+            thread_id,
+            Some(msg.id),
+            reply.to_owned(),
+        );
+        return Ok(());
+    };
+
+    let date_label = saved.summary_date.format("%d.%m.%Y");
+    let header = if enabled {
+        format!("<i>Сохраненная сводка за {date_label}</i>\n\n")
+    } else {
+        format!("<i>Автосаммари выключено в /settings. Последняя сводка за {date_label}</i>\n\n")
+    };
+    let full_html = format!("{header}{}", saved.html);
+    let chunks = crate::bot::telegram::split_telegram_html(
+        &full_html,
+        crate::bot::telegram::MAX_TELEGRAM_HTML_UTF16,
+    );
+
+    if let Some(user) = msg.from.as_ref() {
+        let share_id = crate::bot::telegram::create_shareable_snapshot(
+            state,
+            chat_id,
+            user.id.0,
+            &user.first_name,
+            &full_html,
+        );
+        let kb = InlineKeyboardMarkup::new(vec![vec![crate::bot::telegram::share_to_chat_button(
+            &share_id,
+        )]]);
+        let total_chunks = chunks.len();
+        let mut all_ok = total_chunks > 0;
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let chunk_kb = if idx + 1 == total_chunks {
+                Some(kb.clone())
+            } else {
+                None
+            };
+            if crate::bot::telegram::send_user_only_html(
+                bot, state, chat_id, thread_id, user.id.0, chunk, chunk_kb,
+            )
+            .await
+            .is_err()
+            {
+                all_ok = false;
+                break;
+            }
+        }
+        if all_ok {
+            let _ = crate::bot::telegram::schedule_trigger_cleanup(
+                bot,
+                state,
+                chat_id,
+                None,
+                Some(msg.id),
+                Duration::from_secs(crate::bot::telegram::TRIGGER_CLEANUP_DELAY_SECS as u64),
+            )
+            .await;
+            return Ok(());
+        }
+    }
+
+    state
+        .outbound
+        .enqueue_ephemeral_html(bot, state, chat_id, thread_id, Some(msg.id), full_html);
+    Ok(())
 }
 
 async fn handle_quiz_off_command(bot: &AppBot, state: &AppState, msg: &Message) -> AppResult<()> {

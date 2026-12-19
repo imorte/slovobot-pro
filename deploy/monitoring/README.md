@@ -10,13 +10,13 @@
 
 ## Новые метрики для Zabbix dependent items (без бакетов гистограмм)
 
-- `slovobot_ai_requests_total{provider="openai|zai|custom",result="ok|error|ratelimit|timeout"}` (counter, Change per second)
-- `slovobot_ai_tokens_total{provider="openai|zai|custom",dir="in|out"}` (counter, Change per second)
+- `slovobot_ai_requests_total{provider="openai|zai|gemini|custom",result="ok|error|ratelimit|timeout"}` (counter, Change per second)
+- `slovobot_ai_tokens_total{provider="openai|zai|gemini|custom",dir="in|out"}` (counter, Change per second)
 - `slovobot_ai_feature_runs_total{feature="ia|summary",outcome="ok|fallback|quota|error"}` (counter, раздельно по `/ia` и ИИ-саммари: успех, фолбэк, попадание в квоту, ошибка)
 - `slovobot_ai_oauth_ok` (gauge: `1` OK / `0` требуется перелогин или ошибка)
 - `slovobot_ai_oauth_expires_in_seconds` (gauge)
 - `slovobot_summary_last_run_timestamp_seconds` (gauge, триггер при `now() - last > 93600`)
-- `slovobot_summary_last_status` (gauge: `0` OpenAI OK, `1` Z.AI fallback, `2` local fallback/quota, `3` fail)
+- `slovobot_summary_last_status` (gauge: `0` primary OK, `1` Z.AI fallback, `2` local fallback/quota, `3` fail)
 - `slovobot_handler_duration_ms_sum{op="update|command|ia|summary|db"}` / `_count` (calculated avg: `change(sum)/change(count)`)
 - `slovobot_handler_slow_total{op="update|command|ia|summary|db"}` (counter, операции >2 с)
 

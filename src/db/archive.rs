@@ -1682,7 +1682,24 @@ pub async fn migrate_chat_id(
         .execute(&mut *tx)
         .await?;
 
-    // 7g. Retire stale pending auto-cleanup rows referencing old group message IDs.
+    // 7g. Migrate saved daily summaries (v1.9.9) and retire stale cleanup rows.
+    sqlx::query(
+        r#"
+        INSERT INTO public.chat_daily_summaries (chat_id, summary_date, html, created_at)
+        SELECT $2, summary_date, html, created_at
+        FROM public.chat_daily_summaries
+        WHERE chat_id = $1
+        ON CONFLICT (chat_id, summary_date) DO NOTHING
+        "#,
+    )
+    .bind(old_chat_id)
+    .bind(new_chat_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM public.chat_daily_summaries WHERE chat_id = $1")
+        .bind(old_chat_id)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM bot_event_notice_deletions WHERE chat_id = $1")
         .bind(old_chat_id)
         .execute(&mut *tx)
@@ -1803,6 +1820,11 @@ pub async fn redact_user_texts_in_chat(
         }
         tokio::task::yield_now().await;
     }
+    // Also wipe saved daily summaries for this chat so redacted user text never lingers in /summary.
+    sqlx::query("DELETE FROM public.chat_daily_summaries WHERE chat_id = $1")
+        .bind(chat_id)
+        .execute(pool)
+        .await?;
     // Also scrub any quote sticker contexts containing this user's messages or fallback text.
     let _ = sqlx::query(
         r#"
@@ -1905,6 +1927,11 @@ pub async fn redact_chat_texts(pool: &PgPool, chat_id: i64) -> AppResult<u64> {
         }
         tokio::task::yield_now().await;
     }
+    // Also wipe saved daily summaries for this chat so redacted texts never linger in /summary.
+    let _ = sqlx::query("DELETE FROM public.chat_daily_summaries WHERE chat_id = $1")
+        .bind(chat_id)
+        .execute(pool)
+        .await;
     Ok(total)
 }
 
@@ -1955,5 +1982,12 @@ pub async fn redact_expired_message_texts_until(
         }
         tokio::task::yield_now().await;
     }
+    // Also prune saved daily summaries older than retention_days.
+    let _ = sqlx::query(
+        "DELETE FROM public.chat_daily_summaries WHERE created_at < NOW() - make_interval(days => $1)",
+    )
+    .bind(days)
+    .execute(pool)
+    .await;
     Ok(total)
 }

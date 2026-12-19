@@ -1184,38 +1184,153 @@ pub async fn take_previous_badge_message_ids(
     Ok(ids)
 }
 
-/// Stored badge file ids (regular + combo) of revealed rolls for one chat-local date.
-pub async fn list_date_badge_file_ids(
+/// Revealed roll + stored badge file ids, ready for on-demand re-send or re-render fallback.
+#[derive(Debug, Clone)]
+pub struct RevealedRollBadge {
+    pub kind: DailyGameKind,
+    pub record: DailyRollRecord,
+    pub badge_file_id: Option<String>,
+    pub combo_badge_file_id: Option<String>,
+}
+
+/// All revealed rolls for one chat-local date, ordered by `game_kind` (`human`, `pidor`).
+pub async fn list_date_revealed_badges(
     pool: &PgPool,
     chat_id: i64,
     roll_date: NaiveDate,
-) -> AppResult<Vec<String>> {
-    let rows = sqlx::query_scalar::<_, String>(
+) -> AppResult<Vec<RevealedRollBadge>> {
+    #[derive(FromRow)]
+    struct Row {
+        game_kind: String,
+        roll_date: NaiveDate,
+        winner_user_id: i64,
+        streak_len: i32,
+        is_combo: bool,
+        revealed: bool,
+        username: Option<String>,
+        first_name: String,
+        last_name: Option<String>,
+        is_bot: bool,
+        total_wins: i64,
+        badge_file_id: Option<String>,
+        combo_badge_file_id: Option<String>,
+    }
+
+    let rows = sqlx::query_as::<_, Row>(
         r#"
-        SELECT b.fid
-        FROM (
-            SELECT game_kind, 0 AS combo_ord, badge_file_id AS fid
-            FROM daily_game_rolls
-            WHERE chat_id = $1
-              AND roll_date = $2
-              AND revealed = TRUE
-              AND badge_file_id IS NOT NULL
-            UNION ALL
-            SELECT game_kind, 1 AS combo_ord, combo_badge_file_id AS fid
-            FROM daily_game_rolls
-            WHERE chat_id = $1
-              AND roll_date = $2
-              AND revealed = TRUE
-              AND combo_badge_file_id IS NOT NULL
-        ) b
-        ORDER BY b.game_kind, b.combo_ord, b.fid
+        SELECT
+            r.game_kind,
+            r.roll_date,
+            r.winner_user_id,
+            r.streak_len,
+            (
+                r.is_combo
+                AND EXISTS (
+                    SELECT 1
+                    FROM daily_game_rolls ro
+                    WHERE ro.chat_id = r.chat_id
+                      AND ro.roll_date = r.roll_date
+                      AND ro.game_kind <> r.game_kind
+                      AND ro.winner_user_id = r.winner_user_id
+                      AND ro.revealed = TRUE
+                )
+            ) AS is_combo,
+            r.revealed,
+            u.username,
+            u.first_name,
+            u.last_name,
+            u.is_bot,
+            (
+                SELECT COUNT(*)::bigint
+                FROM daily_game_rolls r2
+                WHERE r2.chat_id = r.chat_id
+                  AND r2.game_kind = r.game_kind
+                  AND r2.winner_user_id = r.winner_user_id
+                  AND r2.roll_date <= r.roll_date
+                  AND (r2.revealed = TRUE OR r2.roll_date = r.roll_date)
+            ) AS total_wins,
+            r.badge_file_id,
+            r.combo_badge_file_id
+        FROM daily_game_rolls r
+        JOIN users u ON u.user_id = r.winner_user_id
+        WHERE r.chat_id = $1
+          AND r.roll_date = $2
+          AND r.revealed = TRUE
+        ORDER BY r.game_kind
         "#,
     )
     .bind(chat_id)
     .bind(roll_date)
     .fetch_all(pool)
     .await?;
-    Ok(rows)
+
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let Some(kind) = DailyGameKind::from_db(&r.game_kind) else {
+            continue;
+        };
+        out.push(RevealedRollBadge {
+            kind,
+            record: DailyRollRecord {
+                roll_date: r.roll_date,
+                winner: UserRow {
+                    user_id: r.winner_user_id,
+                    username: r.username,
+                    first_name: r.first_name,
+                    last_name: r.last_name,
+                    is_bot: r.is_bot,
+                },
+                total_wins: r.total_wins,
+                streak_len: r.streak_len,
+                is_combo: r.is_combo,
+                revealed: r.revealed,
+            },
+            badge_file_id: r.badge_file_id,
+            combo_badge_file_id: r.combo_badge_file_id,
+        });
+    }
+    Ok(out)
+}
+
+/// Persists a freshly re-rendered badge file id without modifying `badge_message_id`.
+pub async fn update_roll_badge_file_id(
+    pool: &PgPool,
+    chat_id: i64,
+    kind: DailyGameKind,
+    roll_date: NaiveDate,
+    is_combo: bool,
+    file_id: &str,
+) -> AppResult<()> {
+    if is_combo {
+        sqlx::query(
+            r#"
+            UPDATE daily_game_rolls
+            SET combo_badge_file_id = $4
+            WHERE chat_id = $1 AND game_kind = $2 AND roll_date = $3
+            "#,
+        )
+        .bind(chat_id)
+        .bind(kind.as_db())
+        .bind(roll_date)
+        .bind(file_id)
+        .execute(pool)
+        .await?;
+    } else {
+        sqlx::query(
+            r#"
+            UPDATE daily_game_rolls
+            SET badge_file_id = $4
+            WHERE chat_id = $1 AND game_kind = $2 AND roll_date = $3
+            "#,
+        )
+        .bind(chat_id)
+        .bind(kind.as_db())
+        .bind(roll_date)
+        .bind(file_id)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
 }
 
 #[derive(FromRow)]

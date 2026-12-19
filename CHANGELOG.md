@@ -2,6 +2,19 @@
 
 Изменения разложены по версиям. Формат опирается на [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), номера версий следуют [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.9] - 2026-12-19
+
+### Для пользователей
+
+- Новая команда /summary показывает последнее вечернее саммари дня лично запросившему с кнопкой «Показать в чат», даже после автоочистки.
+- Кнопка «🏅 Бейджи дня» теперь умеет дорисовывать стикер на лету, если розыгрыш уже прошел, а файл еще не сохранился или устарел.
+
+### Технические изменения
+
+- Добавлена миграция `migrations/0028_chat_daily_summaries.sql` (`public.chat_daily_summaries`, вне схемы `analytics` для изоляции роли `grafana_ro`), сохранение итогового HTML после отправки вечерней сводки в `src/bot/schedulers.rs`, команда `BotCommand::Summary` (`/summary`) с приватным выводом (`send_user_only_html` + «Показать в чат») в `src/bot/handlers/commands.rs`, перенос при `migrate_to_chat_id` и очистка при `/forget_me` в `src/db/archive.rs`.
+- В `src/db/daily_games.rs` и `src/bot/handlers/daily_games.rs` добавлены `list_date_revealed_badges`, `update_roll_badge_file_id` и `resend_daily_badges_with_fallback`: при `badge_file_id IS NULL` или ошибке Telegram API бейдж перерендеривается на лету и кешируется без перезаписи `badge_message_id`.
+- Телеметрия: добавлен `"gemini"` в allowlist `ai.provider` OTel (`src/observability/otel.rs`), добавлен структурный лог `event="ai_truncated"` при `finish_reason=length` и обновлен `deploy/monitoring/README.md`.
+
 ## [1.9.8] - 2026-12-19
 
 ### Для пользователей

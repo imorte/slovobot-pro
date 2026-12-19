@@ -34,7 +34,9 @@ fn home_thread(raw: Option<i64>) -> Option<ThreadId> {
 }
 
 enum MigratingSendOutcome {
-    Sent,
+    Sent {
+        effective_chat_id: i64,
+    },
     DuplicateSkipped,
     Failed {
         err: crate::error::AppError,
@@ -59,7 +61,9 @@ async fn send_content_html_migrating(
         Ok(sent) => {
             attach_scheduler_inline_keyboard(bot, ChatId(chat_id), sent.id, reply_markup).await;
             handled.insert(chat_id);
-            MigratingSendOutcome::Sent
+            MigratingSendOutcome::Sent {
+                effective_chat_id: chat_id,
+            }
         }
         Err(crate::error::AppError::Telegram(teloxide::RequestError::MigrateToChatId(new_id))) => {
             warn!(
@@ -89,7 +93,9 @@ async fn send_content_html_migrating(
             match send_content_html(bot, state, new_id, None, None, html).await {
                 Ok(sent) => {
                     attach_scheduler_inline_keyboard(bot, new_id, sent.id, reply_markup).await;
-                    MigratingSendOutcome::Sent
+                    MigratingSendOutcome::Sent {
+                        effective_chat_id: new_id.0,
+                    }
                 }
                 Err(err) => MigratingSendOutcome::Failed {
                     err,
@@ -136,10 +142,14 @@ async fn daily_badge_summary_markup(
 ) -> Option<InlineKeyboardMarkup> {
     #[cfg(feature = "daily")]
     {
-        match crate::db::daily_games::list_date_badge_file_ids(state.db.pool(), chat_id, local_date)
-            .await
+        match crate::db::daily_games::list_date_revealed_badges(
+            state.db.pool(),
+            chat_id,
+            local_date,
+        )
+        .await
         {
-            Ok(ids) if !ids.is_empty() => {
+            Ok(badges) if !badges.is_empty() => {
                 return Some(InlineKeyboardMarkup::new(vec![vec![
                     InlineKeyboardButton::callback(
                         "🏅 Бейджи дня",
@@ -559,7 +569,7 @@ pub async fn run_weekly_digest_tick(
         )
         .await
         {
-            MigratingSendOutcome::Sent => {
+            MigratingSendOutcome::Sent { .. } => {
                 sent += 1;
                 state
                     .metrics
@@ -885,7 +895,22 @@ pub async fn run_daily_summary_tick(
         )
         .await
         {
-            MigratingSendOutcome::Sent => {
+            MigratingSendOutcome::Sent { effective_chat_id } => {
+                if let Err(err) = crate::features::ai_summary::save_daily_summary(
+                    state.db.pool(),
+                    effective_chat_id,
+                    cand.local_date,
+                    &html,
+                )
+                .await
+                {
+                    warn!(
+                        chat_id = effective_chat_id,
+                        local_date = %cand.local_date,
+                        error = %err,
+                        "failed saving daily summary snapshot"
+                    );
+                }
                 sent += 1;
                 state.metrics.record_daily_summary_sent();
                 state
@@ -1521,7 +1546,7 @@ pub async fn run_daily_quiz_summary_tick(
         )
         .await
         {
-            MigratingSendOutcome::Sent => sent += 1,
+            MigratingSendOutcome::Sent { .. } => sent += 1,
             MigratingSendOutcome::DuplicateSkipped => {}
             MigratingSendOutcome::Failed {
                 err,

@@ -165,6 +165,7 @@ Try it · Open `/help` for the module menu with quick-launch buttons, `/app` for
 | `/cleanup` | Bot & Privacy | Everyone | Inspect or configure the auto-delete timer for noisy bot replies. |
 | `/app` | Bot & Privacy | Everyone | Open the Telegram Mini App (Guess the Quote game and Chat Wrapped stats). |
 | `/del` | Bot & Privacy | Everyone | Delete a bot reply in the chat (reply to it or remove your latest bot reply). |
+| `/summary` | Bot & Privacy | Everyone | Show the latest saved evening summary privately (with a Share to chat button). |
 
 ## Self-hosting and technical stack
 

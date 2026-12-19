@@ -2298,6 +2298,13 @@ async fn generate_daily_ai_summary_inner(
             .await;
             let stage_res = match first {
                 Err("truncated") => {
+                    tracing::info!(
+                        event = "ai_truncated",
+                        provider = inferred,
+                        model = %summary_cfg.model,
+                        chat_id,
+                        "ai summary response truncated (finish_reason=length); retrying with higher max_tokens"
+                    );
                     run_openai_compatible_stage(
                         summary_direct_http(),
                         base_url,
@@ -2461,6 +2468,64 @@ async fn generate_daily_ai_summary_inner(
 // ---------------------------------------------------------------------------
 // Компактные SQL-хелперы аналитики
 // ---------------------------------------------------------------------------
+
+/// Сохраненный HTML вечернего саммари чата для команды `/summary`.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct SavedDailySummary {
+    pub summary_date: NaiveDate,
+    pub html: String,
+}
+
+/// Сохраняет отрендеренный HTML вечернего саммари в `public.chat_daily_summaries`
+/// и чистит записи старше 30 дней для этого чата.
+pub async fn save_daily_summary(
+    pool: &PgPool,
+    chat_id: i64,
+    summary_date: NaiveDate,
+    html: &str,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        r#"
+        INSERT INTO public.chat_daily_summaries (chat_id, summary_date, html)
+        VALUES ($1, $2, $3)
+        ON CONFLICT (chat_id, summary_date)
+        DO UPDATE SET html = EXCLUDED.html, created_at = NOW()
+        "#,
+    )
+    .bind(chat_id)
+    .bind(summary_date)
+    .bind(html)
+    .execute(pool)
+    .await?;
+
+    let cutoff = summary_date - chrono::Duration::days(30);
+    sqlx::query("DELETE FROM public.chat_daily_summaries WHERE chat_id = $1 AND summary_date < $2")
+        .bind(chat_id)
+        .bind(cutoff)
+        .execute(pool)
+        .await?;
+
+    Ok(())
+}
+
+/// Возвращает последнее сохраненное вечернее саммари чата.
+pub async fn load_latest_daily_summary(
+    pool: &PgPool,
+    chat_id: i64,
+) -> sqlx::Result<Option<SavedDailySummary>> {
+    sqlx::query_as::<_, SavedDailySummary>(
+        r#"
+        SELECT summary_date, html
+        FROM public.chat_daily_summaries
+        WHERE chat_id = $1
+        ORDER BY summary_date DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(chat_id)
+    .fetch_optional(pool)
+    .await
+}
 
 /// Записывает один запуск AI-шуток в `analytics.ai_joke_runs`.
 /// Параметры продуктовой телеметрии для одного запуска `/ia`.

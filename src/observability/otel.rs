@@ -307,7 +307,7 @@ fn allowed_string(key: &str, value: &str) -> bool {
         "slovobot.command" => crate::bot::commands::BotCommand::ALL
             .iter()
             .any(|command| command.metric_name() == value),
-        "ai.provider" => matches!(value, "openai" | "zai" | "custom" | "local"),
+        "ai.provider" => matches!(value, "openai" | "zai" | "gemini" | "custom" | "local"),
         "ai.status" => matches!(
             value,
             "ok" | "fallback_zai"

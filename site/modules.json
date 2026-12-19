@@ -1,5 +1,5 @@
 {
-  "version": "1.9.8",
+  "version": "1.9.9",
   "modules": [
     {
       "id": "stats",
@@ -277,6 +277,10 @@
         },
         {
           "name": "del",
+          "admin_only": false
+        },
+        {
+          "name": "summary",
           "admin_only": false
         }
       ]
