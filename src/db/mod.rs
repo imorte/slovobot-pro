@@ -4,6 +4,7 @@ pub mod cooldowns;
 pub mod daily_games;
 pub mod media_pool;
 pub mod nofuck;
+pub mod profanity;
 pub mod quotes;
 pub mod rep;
 pub mod stats;

@@ -569,8 +569,42 @@ pub async fn run_weekly_digest_tick(
         )
         .await
         {
-            MigratingSendOutcome::Sent { .. } => {
+            MigratingSendOutcome::Sent { effective_chat_id } => {
                 sent += 1;
+                #[cfg(feature = "stats")]
+                {
+                    let should_quiz: bool = sqlx::query_scalar(
+                        r#"
+                        SELECT mat_weekly_quiz_enabled
+                           AND COALESCE(mat_weekly_quiz_last_week, '') <> $2
+                        FROM chats
+                        WHERE chat_id = $1
+                        "#,
+                    )
+                    .bind(effective_chat_id)
+                    .bind(&cand.iso_week)
+                    .fetch_optional(state.db.pool())
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or(false);
+                    if should_quiz
+                        && let Ok(true) = crate::bot::mat::send_weekly_mat_quiz(
+                            bot,
+                            state,
+                            ChatId(effective_chat_id),
+                            tid,
+                        )
+                        .await
+                    {
+                        crate::db::profanity::mark_weekly_mat_quiz_posted(
+                            state.db.pool(),
+                            effective_chat_id,
+                            &cand.iso_week,
+                        )
+                        .await;
+                    }
+                }
                 state
                     .metrics
                     .bot_digest_sent_total
@@ -881,6 +915,34 @@ pub async fn run_daily_summary_tick(
                 continue;
             }
         };
+
+        let mut html = html;
+        if let Ok(Some(hl)) = crate::db::profanity::get_chat_daily_profanity_highlights(
+            state.db.pool(),
+            cand.chat_id,
+            cand.local_date,
+        )
+        .await
+        {
+            if let Some((top_name, swears, pct)) = hl.top_swearer {
+                let clean_part = hl
+                    .cleanest
+                    .map(|(n, _)| {
+                        format!(
+                            " · Святой дня: <b>{}</b>",
+                            crate::features::text::escape_html(&n)
+                        )
+                    })
+                    .unwrap_or_default();
+                let mat_word = crate::db::profanity::plural_mat(swears);
+                html.push_str(&format!(
+                    "\n\n🤬 Сапожник дня: <b>{}</b> ({swears} {mat_word}, {pct:.1}%){clean_part}",
+                    crate::features::text::escape_html(&top_name)
+                ));
+            } else if hl.total_swears == 0 {
+                html.push_str("\n\n🧼 Чистый день: ни одного мата в чате!");
+            }
+        }
 
         let tid = home_thread(chat.home_thread_id);
         let summary_markup = daily_badge_summary_markup(state, cand.chat_id, cand.local_date).await;

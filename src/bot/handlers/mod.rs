@@ -133,11 +133,14 @@ pub async fn handle_callback_query(
                 #[cfg(feature = "challenges")]
                 "taboo" => crate::bot::taboo::handle_taboo_callback(&bot, &state, &q, data).await,
                 #[cfg(feature = "stats")]
-                "st" | "tp" | "me_card" => {
+                "st" | "tp" | "me_card" | "mat" => {
                     if callback_module_enabled(&state, &q, modules::FeatureModule::Stats).await? {
                         match data.split(':').next() {
                             Some("st") => commands::handle_stat_callback(&bot, &state, &q).await,
                             Some("tp") => commands::handle_top_callback(&bot, &state, &q).await,
+                            Some("mat") => {
+                                crate::bot::mat::handle_mat_callback(&bot, &state, &q, data).await
+                            }
                             #[cfg(feature = "renderer")]
                             Some("me_card") => {
                                 commands::handle_me_card_callback(&bot, &state, &q).await

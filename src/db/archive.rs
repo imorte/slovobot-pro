@@ -1047,11 +1047,13 @@ pub async fn migrate_chat_id(
         INSERT INTO user_chat_counters (
             chat_id, user_id, msg_count, word_count, char_count, emoji_count, command_count,
             photo_count, video_count, voice_count, video_note_count, sticker_count, gif_count,
-            doc_count, reply_count, forward_count, last_msg_at
+            doc_count, reply_count, forward_count, last_msg_at,
+            swear_count, swear_msg_count, swear_tracked_words, max_swear_in_msg, last_swear_at
         )
         SELECT $2, user_id, msg_count, word_count, char_count, emoji_count, command_count,
                photo_count, video_count, voice_count, video_note_count, sticker_count, gif_count,
-               doc_count, reply_count, forward_count, last_msg_at
+               doc_count, reply_count, forward_count, last_msg_at,
+               swear_count, swear_msg_count, swear_tracked_words, max_swear_in_msg, last_swear_at
         FROM user_chat_counters
         WHERE chat_id = $1
         ON CONFLICT (chat_id, user_id) DO UPDATE SET
@@ -1069,7 +1071,16 @@ pub async fn migrate_chat_id(
             doc_count = user_chat_counters.doc_count + EXCLUDED.doc_count,
             reply_count = user_chat_counters.reply_count + EXCLUDED.reply_count,
             forward_count = user_chat_counters.forward_count + EXCLUDED.forward_count,
-            last_msg_at = GREATEST(user_chat_counters.last_msg_at, EXCLUDED.last_msg_at)
+            last_msg_at = GREATEST(user_chat_counters.last_msg_at, EXCLUDED.last_msg_at),
+            swear_count = user_chat_counters.swear_count + EXCLUDED.swear_count,
+            swear_msg_count = user_chat_counters.swear_msg_count + EXCLUDED.swear_msg_count,
+            swear_tracked_words = user_chat_counters.swear_tracked_words + EXCLUDED.swear_tracked_words,
+            max_swear_in_msg = GREATEST(user_chat_counters.max_swear_in_msg, EXCLUDED.max_swear_in_msg),
+            last_swear_at = CASE
+                WHEN EXCLUDED.last_swear_at IS NULL THEN user_chat_counters.last_swear_at
+                WHEN user_chat_counters.last_swear_at IS NULL THEN EXCLUDED.last_swear_at
+                ELSE GREATEST(user_chat_counters.last_swear_at, EXCLUDED.last_swear_at)
+            END
         "#,
     )
     .bind(old_chat_id)
@@ -1077,6 +1088,30 @@ pub async fn migrate_chat_id(
     .execute(&mut *tx)
     .await?;
     sqlx::query("DELETE FROM user_chat_counters WHERE chat_id = $1")
+        .bind(old_chat_id)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO user_chat_daily_stats (
+            chat_id, user_id, day, msg_count, word_count, swear_count, swear_msg_count
+        )
+        SELECT $2, user_id, day, msg_count, word_count, swear_count, swear_msg_count
+        FROM user_chat_daily_stats
+        WHERE chat_id = $1
+        ON CONFLICT (chat_id, user_id, day) DO UPDATE SET
+            msg_count = user_chat_daily_stats.msg_count + EXCLUDED.msg_count,
+            word_count = user_chat_daily_stats.word_count + EXCLUDED.word_count,
+            swear_count = user_chat_daily_stats.swear_count + EXCLUDED.swear_count,
+            swear_msg_count = user_chat_daily_stats.swear_msg_count + EXCLUDED.swear_msg_count
+        "#,
+    )
+    .bind(old_chat_id)
+    .bind(new_chat_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM user_chat_daily_stats WHERE chat_id = $1")
         .bind(old_chat_id)
         .execute(&mut *tx)
         .await?;

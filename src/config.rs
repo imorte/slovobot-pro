@@ -124,6 +124,10 @@ pub struct TelegramConfig {
     pub collapse_max_lines: usize,
     #[serde(default)]
     pub buttons: tg_raw::ButtonTheme,
+    /// Opt-in Bot API 10.x `sendRichMessage` structured layouts (tables/accordions).
+    /// Falls back automatically to HTML on API errors.
+    #[serde(default)]
+    pub rich_messages: bool,
 }
 
 const fn default_auto_cleanup_secs() -> u64 {
@@ -144,6 +148,7 @@ impl Default for TelegramConfig {
             collapse_max_chars: default_collapse_max_chars(),
             collapse_max_lines: default_collapse_max_lines(),
             buttons: tg_raw::ButtonTheme::default(),
+            rich_messages: false,
         }
     }
 }
@@ -1114,6 +1119,7 @@ pub fn canonical_cooldown_command(raw: &str) -> Option<&'static str> {
         "words_dict" => Some("words_dict"),
         "taboo" => Some("taboo"),
         "summary" => Some("summary"),
+        "mat" | "мат" => Some("mat"),
         _ => None,
     }
 }

@@ -929,11 +929,24 @@ async function renderStatsTab() {
         if (!res.leaders?.length) {
           catList.appendChild(el('div', { class: 'muted', text: 'Пока нет совпадений за период.' }));
         } else {
+          if (typeof res.chat_pct === 'number') {
+            catList.appendChild(
+              el('div', {
+                class: 'muted',
+                text: `По чату: ${res.chat_pct}% (${res.total_swears ?? 0} из ${res.total_words ?? 0} слов)`,
+                style: 'margin-bottom:6px;font-size:12px;',
+              })
+            );
+          }
           for (const row of res.leaders) {
+            const metricText =
+              typeof row.pct === 'number'
+                ? `${row.count} (${row.pct}%${row.tier ? ' · ' + row.tier : ''})`
+                : String(row.count);
             catList.appendChild(
               el('div', { class: 'list-row' }, [
                 el('span', { text: `${row.rank}. ${row.name}` }),
-                el('span', { class: 'muted', text: String(row.count) }),
+                el('span', { class: 'muted', text: metricText }),
               ])
             );
           }

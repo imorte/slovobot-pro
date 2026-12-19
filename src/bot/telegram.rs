@@ -2225,6 +2225,113 @@ pub async fn send_user_only_html(
     }
 }
 
+/// Sends a public [`tg_raw::TableSpec`] message using Bot API 10.x `sendRichMessage` when
+/// `cfg.telegram.rich_messages` is enabled, automatically falling back to HTML on error,
+/// and scheduling standard interactive panel auto-cleanup in group chats.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_table_spec_public(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: ChatId,
+    thread_id: Option<ThreadId>,
+    reply_to: Option<MessageId>,
+    spec: &tg_raw::TableSpec,
+    markup: InlineKeyboardMarkup,
+) -> AppResult<MessageId> {
+    if state.cfg.telegram.rich_messages {
+        let mut req = bot
+            .send_rich_message(spec.to_rich_message())
+            .chat_id(chat_id)
+            .reply_markup(markup.clone())
+            .timeout(EPHEMERAL_REQUEST_TIMEOUT);
+        if let Some(tid) = thread_id {
+            req = req.message_thread_id(tid);
+        }
+        if let Some(r) = reply_to {
+            req = req.reply_parameters(ReplyParameters::new(r).allow_sending_without_reply());
+        }
+        match req.await {
+            Ok(sent) => {
+                let id = sent.message_id;
+                let _ =
+                    schedule_content_message_cleanup(bot, state, chat_id, id, reply_to, Some(id))
+                        .await;
+                return Ok(id);
+            }
+            Err(err) => {
+                state.metrics.record_rich_message_fallback();
+                warn!(
+                    chat_id = chat_id.0,
+                    error = %err.request_error,
+                    "sendRichMessage failed, falling back to HTML"
+                );
+            }
+        }
+    }
+
+    let html = spec.to_html_fallback();
+    let sent = send_plain_html_with_optional_markup(
+        bot,
+        &state.metrics,
+        chat_id,
+        thread_id,
+        &html,
+        Some(markup),
+    )
+    .await?;
+    let _ = schedule_content_message_cleanup(bot, state, chat_id, sent.id, reply_to, Some(sent.id))
+        .await;
+    Ok(sent.id)
+}
+
+/// Edits an existing public [`tg_raw::TableSpec`] message in place (rich when enabled,
+/// with automatic HTML fallback on error).
+pub async fn edit_table_spec_public(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: ChatId,
+    message_id: MessageId,
+    spec: &tg_raw::TableSpec,
+    markup: InlineKeyboardMarkup,
+) -> AppResult<()> {
+    if state.cfg.telegram.rich_messages {
+        match bot
+            .edit_rich_message_text(spec.to_rich_message())
+            .chat_id(chat_id)
+            .message_id(message_id)
+            .reply_markup(markup.clone())
+            .timeout(EPHEMERAL_REQUEST_TIMEOUT)
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(err) => {
+                state.metrics.record_rich_message_fallback();
+                warn!(
+                    chat_id = chat_id.0,
+                    error = %err.request_error,
+                    "editMessageText(rich_message) failed, falling back to HTML"
+                );
+            }
+        }
+    }
+
+    let html = spec.to_html_fallback();
+    let no_preview = LinkPreviewOptions {
+        is_disabled: true,
+        url: None,
+        prefer_small_media: false,
+        prefer_large_media: false,
+        show_above_text: false,
+    };
+    let _ = bot
+        .edit_message_text(chat_id, message_id, html)
+        .parse_mode(ParseMode::Html)
+        .link_preview_options(no_preview)
+        .reply_markup(markup)
+        .await;
+    Ok(())
+}
+
 /// Best-effort chat action feedback (e.g., `Typing`, `ChooseSticker`) for slow/backgrounded commands.
 pub async fn send_chat_action(
     bot: &AppBot,

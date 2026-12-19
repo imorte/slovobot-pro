@@ -16,10 +16,13 @@ use teloxide::types::{
 };
 use tracing::warn;
 
-use crate::bot::telegram::{is_chat_admin, send_content_html, send_content_html_keep_parent};
+use crate::bot::telegram::{
+    extract_profanity_skip_ranges, extract_quote_entities, is_chat_admin, send_content_html,
+    send_content_html_keep_parent,
+};
 use crate::bot::{AppBot, AppState};
 use crate::error::AppResult;
-use crate::features::profanity::contains_profanity;
+use crate::features::profanity::{contains_profanity, count_profanity};
 use crate::features::text::{escape_html, format_number};
 use crate::features::word_categories::{
     WordCategory, count_category_hits, match_category_words, merged_category_words, normalize_word,
@@ -1109,7 +1112,9 @@ pub async fn record_word_categories_and_taboo(
             .await
             .unwrap_or_default();
         let (slang_hits, toxic_hits) = count_category_hits(text, &slang_extra, &toxic_extra);
-        let mat_hits = i32::from(contains_profanity(text, &[]));
+        let entities = extract_quote_entities(msg);
+        let skip = extract_profanity_skip_ranges(text, &entities);
+        let mat_hits = count_profanity(text, &skip) as i32;
         let today = Utc::now().date_naive();
 
         for (cat, hits) in [

@@ -6,8 +6,8 @@
       "icon": "📊",
       "title_ru": "Статистика",
       "title_en": "Stats",
-      "short_ru": "/stat, /me и /top показывают активность и частые слова.",
-      "short_en": "Chat activity, personal stats and frequent words.",
+      "short_ru": "/stat, /me, /top и /mat показывают активность, частые слова и рейтинг мата.",
+      "short_en": "Chat activity, personal stats, frequent words and profanity leaderboard.",
       "toggleable": true,
       "anchor": "#stats",
       "commands": [
@@ -21,6 +21,10 @@
         },
         {
           "name": "top",
+          "admin_only": false
+        },
+        {
+          "name": "mat",
           "admin_only": false
         }
       ]

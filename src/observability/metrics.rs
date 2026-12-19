@@ -135,6 +135,13 @@ pub struct Metrics {
     pub cleanup_deleted_total: AtomicU64,
     pub cleanup_cancelled_total: AtomicU64,
     pub inline_queries_total: AtomicU64,
+    pub guest_queries_total: AtomicU64,
+    pub profanity_words_detected_total: AtomicU64,
+    pub rich_message_fallbacks_total: AtomicU64,
+    bot_can_read_all_group_messages: AtomicBool,
+    bot_supports_inline_queries: AtomicBool,
+    bot_supports_guest_queries: AtomicBool,
+    bot_capabilities_recorded: AtomicBool,
     ready: AtomicBool,
     started: Instant,
     runtime_probe: OnceLock<Arc<dyn Fn() -> RuntimeSnapshot + Send + Sync>>,
@@ -201,6 +208,13 @@ impl Default for Metrics {
             cleanup_deleted_total: AtomicU64::new(0),
             cleanup_cancelled_total: AtomicU64::new(0),
             inline_queries_total: AtomicU64::new(0),
+            guest_queries_total: AtomicU64::new(0),
+            profanity_words_detected_total: AtomicU64::new(0),
+            rich_message_fallbacks_total: AtomicU64::new(0),
+            bot_can_read_all_group_messages: AtomicBool::new(false),
+            bot_supports_inline_queries: AtomicBool::new(false),
+            bot_supports_guest_queries: AtomicBool::new(false),
+            bot_capabilities_recorded: AtomicBool::new(false),
             ready: AtomicBool::new(false),
             started: Instant::now(),
             runtime_probe: OnceLock::new(),
@@ -250,6 +264,29 @@ impl Metrics {
     pub fn record_command(&self, command: &BotCommand) {
         self.commands[*command as usize].fetch_add(1, Ordering::Relaxed);
         self.commands_total.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn record_guest_query(&self) {
+        self.guest_queries_total.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn record_profanity_words(&self, count: u64) {
+        if count > 0 {
+            self.profanity_words_detected_total
+                .fetch_add(count, Ordering::Relaxed);
+        }
+    }
+    pub fn record_rich_message_fallback(&self) {
+        self.rich_message_fallbacks_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn record_bot_capabilities(&self, info: &tg_raw::BotFullInfo) {
+        self.bot_can_read_all_group_messages
+            .store(info.can_read_all_group_messages, Ordering::Relaxed);
+        self.bot_supports_inline_queries
+            .store(info.supports_inline_queries, Ordering::Relaxed);
+        self.bot_supports_guest_queries
+            .store(info.supports_guest_queries, Ordering::Relaxed);
+        self.bot_capabilities_recorded
+            .store(true, Ordering::Relaxed);
     }
     pub fn record_handler_error(&self, handler: HandlerKind, error: &AppError) {
         let kind = ERROR_KINDS
@@ -541,6 +578,18 @@ impl Metrics {
                 self.bot_daily_summary_sent_total.load(Ordering::Relaxed),
             ),
             (
+                "slovobot_guest_queries_total",
+                self.guest_queries_total.load(Ordering::Relaxed),
+            ),
+            (
+                "slovobot_profanity_words_detected_total",
+                self.profanity_words_detected_total.load(Ordering::Relaxed),
+            ),
+            (
+                "slovobot_rich_message_fallbacks_total",
+                self.rich_message_fallbacks_total.load(Ordering::Relaxed),
+            ),
+            (
                 "slovobot_inline_queries_total",
                 self.inline_queries_total.load(Ordering::Relaxed),
             ),
@@ -617,6 +666,16 @@ impl Metrics {
             ),
         ] {
             gauge(&mut output, name, value);
+        }
+        if self.bot_capabilities_recorded.load(Ordering::Relaxed) {
+            let read_all = u8::from(self.bot_can_read_all_group_messages.load(Ordering::Relaxed));
+            let inline = u8::from(self.bot_supports_inline_queries.load(Ordering::Relaxed));
+            let guest = u8::from(self.bot_supports_guest_queries.load(Ordering::Relaxed));
+            writeln!(
+                output,
+                "# TYPE slovobot_bot_capabilities_info gauge\nslovobot_bot_capabilities_info{{can_read_all_group_messages=\"{read_all}\",supports_inline_queries=\"{inline}\",supports_guest_queries=\"{guest}\"}} 1"
+            )
+            .unwrap();
         }
         let snapshot = self
             .runtime_probe

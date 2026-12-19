@@ -11,8 +11,9 @@ use teloxide::payloads::AnswerInlineQuerySetters;
 use teloxide::prelude::*;
 use teloxide::types::{
     InlineQuery, InlineQueryResult, InlineQueryResultArticle, InlineQueryResultCachedGif,
-    InputMessageContent, InputMessageContentText, ParseMode,
+    InputMessageContent, InputMessageContentText, ParseMode, Update,
 };
+use tg_raw::BotApi10Ext;
 use tracing::{Instrument, field, info_span, warn};
 
 use crate::bot::{AppBot, AppState};
@@ -147,6 +148,88 @@ async fn process_inline_query(bot: &AppBot, q: &InlineQuery, state: &AppState) -
         .await
         .inspect_err(|err| state.metrics.record_telegram_error(err))?;
 
+    Ok(())
+}
+
+/// Top-level handler for Bot API 10.x updates not yet typed in `teloxide 0.17`
+/// (`UpdateKind::Error(raw)`): handles `guest_message` via `answerGuestQuery`
+/// using the same stateless content sources as inline mode (no group archive leakage).
+pub async fn handle_guest_or_unknown_update(
+    bot: AppBot,
+    update: Update,
+    state: AppState,
+) -> ResponseResult<()> {
+    let Some(gm) = tg_raw::extract_guest_message(&update) else {
+        return Ok(());
+    };
+    state.metrics.record_poll_ok();
+    state.metrics.record_guest_query();
+
+    let bot_tag = format!("@{}", state.bot_username.to_lowercase());
+    let cleaned: String = gm
+        .query_text()
+        .split_whitespace()
+        .filter(|tok| tok.to_lowercase() != bot_tag)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let raw = cleaned.trim();
+    let lower = raw.to_lowercase();
+
+    let mut results: Vec<InlineQueryResult> = Vec::new();
+    let res: AppResult<()> = if let Some(quote_text) = raw
+        .strip_prefix("q ")
+        .or_else(|| raw.strip_prefix("Q "))
+        .or_else(|| raw.strip_prefix("ц "))
+        .or_else(|| raw.strip_prefix("Ц "))
+    {
+        let clean = quote_text.trim();
+        if !clean.is_empty() {
+            let author = gm
+                .from
+                .as_ref()
+                .map(|u| escape_html(&u.full_name()).into_owned())
+                .unwrap_or_else(|| "Гость".to_owned());
+            let body: String = clean.chars().take(500).collect();
+            let html = format!(
+                "<blockquote>«{}»</blockquote>\n<i>© {}</i>",
+                escape_html(&body),
+                author
+            );
+            results.push(InlineQueryResult::Article(InlineQueryResultArticle::new(
+                format!("gq_{}", gm.guest_query_id),
+                "💬 Цитата",
+                InputMessageContent::Text(
+                    InputMessageContentText::new(html).parse_mode(ParseMode::Html),
+                ),
+            )));
+        }
+        Ok(())
+    } else if lower == "gif" || lower == "гиф" || lower.starts_with("gif ") {
+        append_gif_results(&state, &mut results).await
+    } else {
+        let term = raw
+            .strip_prefix("anek")
+            .or_else(|| raw.strip_prefix("анек"))
+            .map(str::trim)
+            .unwrap_or(raw);
+        append_anek_results(&state, term, &mut results).await
+    };
+
+    if let Err(err) = res {
+        warn!(error = %err, "failed building guest_message response");
+        return Ok(());
+    }
+
+    let Some(first) = results.into_iter().next() else {
+        return Ok(());
+    };
+    if let Err(err) = bot
+        .answer_guest_query(gm.guest_query_id, first)
+        .timeout(std::time::Duration::from_secs(5))
+        .await
+    {
+        warn!(error = %err.request_error, "answerGuestQuery failed");
+    }
     Ok(())
 }
 

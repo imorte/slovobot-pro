@@ -119,9 +119,96 @@ pub fn warmup() {
     let _ = &*RULES;
 }
 
+/// Maximum swear words credited per single message to prevent spam-farming the leaderboard.
+pub const MAX_SWEARS_PER_MESSAGE: u32 = 10;
+
+/// Result of a single-pass profanity scan over a message.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProfanityAnalysis {
+    /// Number of profanity occurrences detected (capped at [`MAX_SWEARS_PER_MESSAGE`]).
+    pub count: u32,
+    /// First matched rule ID (used for observability / nofuck violation diagnostics).
+    pub first_rule: Option<&'static str>,
+}
+
 /// Detect Russian profanity, ignoring the supplied UTF-8 byte ranges for Telegram entities.
 pub fn contains_profanity(text: &str, skip_byte_ranges: &[(usize, usize)]) -> bool {
     detect_profanity(text, skip_byte_ranges).is_some()
+}
+
+/// Count Russian profanity occurrences in `text` (capped at [`MAX_SWEARS_PER_MESSAGE`]),
+/// ignoring the supplied UTF-8 byte ranges for Telegram entities.
+pub fn count_profanity(text: &str, skip_byte_ranges: &[(usize, usize)]) -> u32 {
+    analyze_profanity(text, skip_byte_ranges).count
+}
+
+/// Single-pass profanity analysis returning both the capped count and the first matched rule ID.
+pub fn analyze_profanity(text: &str, skip_byte_ranges: &[(usize, usize)]) -> ProfanityAnalysis {
+    SCRATCH.with_borrow_mut(|scratch| {
+        let cleaned = mask_skipped_ranges(text, skip_byte_ranges, &mut scratch.masked);
+        let stripped = strip_invisible_and_combining(&cleaned, &mut scratch.stripped);
+        let run = &mut scratch.fragments;
+        let candidate = &mut scratch.candidate;
+
+        let mut analysis = ProfanityAnalysis::default();
+        run.clear();
+        for segment in stripped.split(MASKED_BOUNDARY) {
+            let mut prev_was_pi = false;
+            for raw in segment
+                .split(|c: char| c.is_whitespace() || c == '\u{2800}')
+                .filter(|s| !s.is_empty())
+            {
+                if analysis.count >= MAX_SWEARS_PER_MESSAGE {
+                    return analysis;
+                }
+                if is_url_or_mention(raw) {
+                    prev_was_pi = false;
+                    run.clear();
+                    continue;
+                }
+
+                if prev_was_pi && let Some(rule_id) = check_pi_tail(raw, candidate, true) {
+                    analysis.count = (analysis.count + 1).min(MAX_SWEARS_PER_MESSAGE);
+                    analysis.first_rule.get_or_insert(rule_id);
+                    prev_was_pi = false;
+                    run.clear();
+                    continue;
+                }
+                prev_was_pi = is_standalone_pi_number(raw);
+
+                let (tok_count, tok_rule) = count_token_profanity(raw, candidate);
+                if tok_count > 0 {
+                    analysis.count = (analysis.count + tok_count).min(MAX_SWEARS_PER_MESSAGE);
+                    if let Some(rule_id) = tok_rule {
+                        analysis.first_rule.get_or_insert(rule_id);
+                    }
+                    run.clear();
+                    continue;
+                }
+
+                let alnum_chars = raw
+                    .chars()
+                    .map(fold_fancy_char)
+                    .filter(|c| c.is_alphanumeric())
+                    .count();
+                if run.accepts(alnum_chars) {
+                    if run.frag_count == FRAGMENT_LIMIT {
+                        run.drop_first();
+                    }
+                    run.push(raw, alnum_chars);
+                    if let Some(rule_id) = run.match_ending_at_last(candidate) {
+                        analysis.count = (analysis.count + 1).min(MAX_SWEARS_PER_MESSAGE);
+                        analysis.first_rule.get_or_insert(rule_id);
+                        run.clear();
+                    }
+                } else {
+                    run.clear();
+                }
+            }
+            run.clear();
+        }
+        analysis
+    })
 }
 
 /// Detect Russian profanity and return the matching rule identifier for diagnostics.
@@ -715,6 +802,41 @@ fn check_token(raw: &str, scratch: &mut CandidateScratch) -> Option<&'static str
         }
     }
     None
+}
+
+fn count_token_profanity(raw: &str, scratch: &mut CandidateScratch) -> (u32, Option<&'static str>) {
+    let mut matched = 0_u32;
+    let mut first_rule: Option<&'static str> = None;
+
+    for part in raw
+        .split(|c| !is_candidate_char(fold_fancy_char(c)))
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(rule_id) = check_candidate(part, scratch) {
+            matched += 1;
+            first_rule.get_or_insert(rule_id);
+            continue;
+        }
+        for sub in part
+            .split(|c| !fold_fancy_char(c).is_alphanumeric())
+            .filter(|s| !s.is_empty() && *s != part)
+        {
+            if let Some(rule_id) = check_candidate(sub, scratch) {
+                matched += 1;
+                first_rule.get_or_insert(rule_id);
+                break;
+            }
+        }
+    }
+
+    if matched > 0 {
+        return (matched, first_rule);
+    }
+
+    if let Some(rule_id) = check_token(raw, scratch) {
+        return (1, Some(rule_id));
+    }
+    (0, None)
 }
 
 fn check_candidate(token: &str, scratch: &mut CandidateScratch) -> Option<&'static str> {
@@ -1396,5 +1518,17 @@ mod tests {
         assert!(!contains_profanity("хуXй", &[(4, 5)]));
         assert!(!contains_profanity("хуй", &[(1, usize::MAX)]));
         assert!(contains_profanity("хуй код", &[(7, 9), (8, 11)]));
+    }
+
+    #[test]
+    fn counts_profanity_with_split_dedup_and_cap() {
+        assert_eq!(count_profanity("привет мир", &[]), 0);
+        assert_eq!(count_profanity("пиздец,бля", &[]), 2);
+        assert_eq!(count_profanity("х у й н я", &[]), 1);
+        let spam = "бля ".repeat(50);
+        assert_eq!(count_profanity(&spam, &[]), MAX_SWEARS_PER_MESSAGE);
+        let analysis = analyze_profanity("ой блять и пиздец", &[]);
+        assert_eq!(analysis.count, 2);
+        assert!(analysis.first_rule.is_some());
     }
 }

@@ -539,6 +539,13 @@ async fn run_command(
             handle_me_command(bot, state, msg).await?;
         }
         #[cfg(feature = "stats")]
+        BotCommand::Mat => {
+            if !acquire_command_cooldown(bot, state, msg, cmd).await? {
+                return Ok(());
+            }
+            crate::bot::mat::handle_mat_command(bot, state, msg, args).await?;
+        }
+        #[cfg(feature = "stats")]
         BotCommand::Top => {
             if is_group {
                 if !acquire_command_cooldown(bot, state, msg, cmd).await? {
@@ -2643,8 +2650,33 @@ async fn handle_me_command(bot: &AppBot, state: &AppState, msg: &Message) -> App
     if is_group_chat(&msg.chat) {
         match db_stats::get_user_chat_stats(state.db.pool(), chat_id.0, user.id.0 as i64).await? {
             Some(stat) => {
-                let html =
+                let mut html =
                     format_user_chat_me(&user_display_name(user), &stat, &state.bot_username);
+                if let Ok(Some(prof)) = crate::db::profanity::get_user_profanity_profile(
+                    state.db.pool(),
+                    chat_id.0,
+                    user.id.0 as i64,
+                )
+                .await
+                {
+                    let tier = crate::db::profanity::profanity_tier_ru(prof.swear_pct);
+                    let rank = prof
+                        .rank_in_chat
+                        .map(|r| format!(" · #{r}"))
+                        .unwrap_or_default();
+                    let clean = match prof.clean_days {
+                        Some(0) => "сегодня уже ругались".to_owned(),
+                        Some(d) => format!("чистый {d} дн."),
+                        None => "ни одного мата".to_owned(),
+                    };
+                    html.push_str(&format!(
+                        "\n\n🤬 <b>Мат:</b> {} ({:.1}% слов{rank}) · <b>{tier}</b>\n\
+                         Комбо: {} за сообщение · <i>{clean}</i>",
+                        crate::features::text::format_number(prof.swear_count),
+                        prof.swear_pct,
+                        prof.max_swear_in_msg
+                    ));
+                }
                 #[cfg(feature = "renderer")]
                 {
                     state.outbound.enqueue_markup_html(

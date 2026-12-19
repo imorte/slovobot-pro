@@ -43,7 +43,7 @@ use crate::db::stats::{self as db_stats, CounterIncrement};
 use crate::db::toxic;
 use crate::error::AppResult;
 #[cfg(feature = "challenges")]
-use crate::features::profanity::detect_profanity;
+use crate::features::profanity::{analyze_profanity, detect_profanity};
 #[cfg(feature = "reputation")]
 use crate::features::reputation::{format_rep_outcome, match_rep_emoji, match_rep_trigger};
 use crate::features::text::extract_text_stats;
@@ -1116,6 +1116,17 @@ async fn persist_message(
     let (tokens, inc) = if user_id_for_stats.is_some() {
         let (tokens, word_count, char_count, emoji_count, is_command) =
             extract_text_stats(text, state.cfg.analytics.min_word_len);
+        let (swear_count, swear_tracked_words) = if !is_command && let Some(raw_text) = text {
+            let skip = extract_profanity_skip_ranges(raw_text, entities);
+            let analysis = analyze_profanity(raw_text, &skip);
+            let sc = i64::from(analysis.count);
+            if sc > 0 {
+                state.metrics.record_profanity_words(sc as u64);
+            }
+            (sc, word_count.max(sc))
+        } else {
+            (0, 0)
+        };
         let inc = CounterIncrement {
             word_count,
             char_count,
@@ -1124,6 +1135,8 @@ async fn persist_message(
             media_type: media_type.to_owned(),
             is_reply: msg.reply_to_message().is_some(),
             is_forward: false,
+            swear_count,
+            swear_tracked_words,
         };
         (tokens, inc)
     } else {

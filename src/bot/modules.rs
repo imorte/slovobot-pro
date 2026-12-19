@@ -3,14 +3,14 @@ use std::time::{Duration, Instant};
 
 use moka::ops::compute::Op;
 use serde::Serialize;
-use teloxide::payloads::{
-    AnswerCallbackQuerySetters, EditMessageTextSetters, SetMyCommandsSetters,
-};
+use teloxide::payloads::{AnswerCallbackQuerySetters, EditMessageTextSetters};
 use teloxide::prelude::*;
 use teloxide::types::{
     BotCommand as TgBotCommand, BotCommandScope, InlineKeyboardButton, InlineKeyboardButtonKind,
     InlineKeyboardMarkup, LinkPreviewOptions, MessageId, ParseMode, ThreadId,
 };
+use tg_raw::payloads::SetMyCommandsExtSetters as _;
+use tg_raw::{BotApi10Ext, BotCommandExt};
 
 use crate::bot::commands::BotCommand;
 use crate::bot::telegram::{
@@ -222,9 +222,9 @@ const MODULES: &[Module] = &[
         icon: "📊",
         title_ru: "Статистика",
         title_en: "Stats",
-        short_ru: "/stat, /me и /top показывают активность и частые слова.",
-        short_en: "Chat activity, personal stats and frequent words.",
-        help: "/stat покажет активность чата.\n/me покажет вашу активность.\n/top выведет частые слова чата.\n\nВ личке попробуйте /me для сводки по общим чатам.",
+        short_ru: "/stat, /me, /top и /mat показывают активность, частые слова и рейтинг мата.",
+        short_en: "Chat activity, personal stats, frequent words and profanity leaderboard.",
+        help: "/stat покажет активность чата.\n/me покажет вашу активность и мат-профиль.\n/top выведет частые слова чата.\n/mat покажет рейтинг матершинников (по %, по штукам и «Святые»), /mat me ваш личный профиль, /mat quiz квиз недели.\n\nВ личке попробуйте /me для сводки по общим чатам.",
     },
     Module {
         feature: FeatureModule::Reputation,
@@ -813,6 +813,7 @@ const GROUP_COMMANDS: &[(BotCommand, &str)] = {
         (Toxic, "Текущий токсик чата и Зал славы"),
         (Nomat, "Серия «Без мата» и рекорды"),
         (WordsTop, "Топ слов по категориям"),
+        (Mat, "Рейтинг матершинников (% и количество)"),
         (Taboo, "Игра на время без запрещенных слов"),
         (Anek, "Случайный анекдот или поиск по теме"),
         (Gif, "Гифка из общего пула с оценкой"),
@@ -924,6 +925,32 @@ pub fn scoped_chat_commands(modules: ChatModules, llm_configured: bool) -> Vec<T
     )
 }
 
+/// Group commands that should carry Bot API 10.2+ `BotCommand.is_ephemeral = true`
+/// so invoking them in groups does not clutter public chat history.
+pub fn is_ephemeral_group_command(command_name: &str) -> bool {
+    matches!(
+        command_name,
+        "help"
+            | "privacy"
+            | "forget_me"
+            | "quiz_off"
+            | "changelog"
+            | "app"
+            | "summary"
+            | "settings"
+    )
+}
+
+pub fn to_bot_commands_ext(commands: Vec<TgBotCommand>, group_scope: bool) -> Vec<BotCommandExt> {
+    commands
+        .into_iter()
+        .map(|cmd| {
+            let eph = group_scope && is_ephemeral_group_command(&cmd.command);
+            BotCommandExt::from(cmd).ephemeral(eph)
+        })
+        .collect()
+}
+
 pub async fn sync_chat_commands(
     bot: &AppBot,
     state: &AppState,
@@ -953,9 +980,11 @@ pub async fn sync_chat_commands(
             admin,
         ),
     ] {
-        bot.set_my_commands(commands)
+        bot.set_my_commands_ext(to_bot_commands_ext(commands, true))
             .scope(scope)
+            .send_with_ephemeral_fallback()
             .await
+            .map_err(|err| err.request_error)
             .inspect_err(|err| state.metrics.record_telegram_error(err))?;
     }
     state.synced_chat_commands.insert(chat_id.0, modules);
@@ -1150,6 +1179,7 @@ mod tests {
             "toxic",
             "nomat",
             "words_top",
+            "mat",
             "taboo",
             "anek",
             "gif",

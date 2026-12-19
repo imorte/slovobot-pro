@@ -10,6 +10,8 @@ pub mod dm_settings;
 mod gif_cleanup;
 pub mod handlers;
 pub mod inline;
+#[cfg(feature = "stats")]
+pub mod mat;
 pub mod modules;
 pub mod outbound;
 #[cfg(feature = "quotes")]

@@ -28,7 +28,7 @@ renderer = [
 
 [dependencies]
 teloxide = { version = "0.17.0", default-features = false, features = ["macros", "rustls", "throttle"] }
-tg-raw = { git = "https://github.com/websanya/tg-raw.git", tag = "v0.2.0", features = ["throttle"] }
+tg-raw = { git = "https://github.com/websanya/tg-raw.git", tag = "v0.3.0", features = ["throttle", "rich"] }
 
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "fs", "net", "io-util"] }
 tokio-util = { version = "0.7", features = ["rt"] }

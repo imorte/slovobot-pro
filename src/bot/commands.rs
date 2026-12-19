@@ -52,10 +52,11 @@ pub enum BotCommand {
     Taboo,
     Delete,
     Summary,
+    Mat,
 }
 
 impl BotCommand {
-    pub const ALL: [Self; 47] = [
+    pub const ALL: [Self; 48] = [
         Self::Start,
         Self::Help,
         Self::Stat,
@@ -103,11 +104,12 @@ impl BotCommand {
         Self::Taboo,
         Self::Delete,
         Self::Summary,
+        Self::Mat,
     ];
 
     pub const fn feature_module(self) -> FeatureModule {
         match self {
-            Self::Stat | Self::Me | Self::Top => FeatureModule::Stats,
+            Self::Stat | Self::Me | Self::Top | Self::Mat => FeatureModule::Stats,
             Self::Rating | Self::RatingCommands | Self::RatingSwitch | Self::Tag | Self::Untag => {
                 FeatureModule::Reputation
             }
@@ -218,6 +220,7 @@ impl BotCommand {
             Self::Taboo => "taboo",
             Self::Delete => "del",
             Self::Summary => "summary",
+            Self::Mat => "mat",
         }
     }
 
@@ -272,6 +275,7 @@ impl BotCommand {
             "taboo" => Self::Taboo,
             "del" => Self::Delete,
             "summary" => Self::Summary,
+            "mat" | "мат" => Self::Mat,
             _ => return None,
         };
         Some(kind)
@@ -315,6 +319,7 @@ impl BotCommand {
                 | Self::WordsDict
                 | Self::Taboo
                 | Self::Summary
+                | Self::Mat
         )
     }
 

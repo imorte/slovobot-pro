@@ -484,6 +484,7 @@ async fn full_postgres_integration_suite() {
         media_type: "text".to_owned(),
         is_reply: false,
         is_forward: false,
+        ..Default::default()
     };
     let idem_msg = NewMessage {
         chat_id,
@@ -557,6 +558,7 @@ async fn full_postgres_integration_suite() {
                 media_type: "text".to_owned(),
                 is_reply: false,
                 is_forward: false,
+                ..Default::default()
             };
             let msg = NewMessage {
                 chat_id,
@@ -2628,6 +2630,7 @@ async fn verify_v1_3_0_rollback_parity_pardon_and_privacy(pool: &PgPool) {
                 media_type: "text".to_owned(),
                 is_reply: false,
                 is_forward: false,
+                ..Default::default()
             };
             let msg = NewMessage {
                 chat_id,

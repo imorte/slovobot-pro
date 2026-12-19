@@ -110,18 +110,32 @@ impl SlovobotButtonPolicy {
                 return (role, Some("pack"));
             }
 
-            // Active tabs (`• ...` prefix on stats/daily/taboo/qtop selectors)
+            // Active tabs (`• ...` prefix on stats/daily/taboo/qtop/mat selectors)
             if text.starts_with("• ")
                 && (data.starts_with("st:")
                     || data.starts_with("tp:")
                     || data.starts_with("daystats:")
                     || data.starts_with("wt:")
-                    || data.starts_with("qtop:"))
+                    || data.starts_with("qtop:")
+                    || data.starts_with("mat:"))
             {
                 return (ButtonRole::ActiveTab, None);
             }
 
             return (ButtonRole::Neutral, None);
+        }
+
+        // Bot API 10.x disabled buttons (active tabs, boundary arrows, static indicators)
+        if button.get("disabled").is_some() {
+            if text.starts_with("• ") {
+                return (ButtonRole::ActiveTab, None);
+            }
+            return (ButtonRole::Neutral, None);
+        }
+
+        // Bot API 7.11+ copy_text buttons
+        if button.get("copy_text").is_some() {
+            return (ButtonRole::Neutral, Some("copy"));
         }
 
         // URL buttons (Mini App launches, DM settings bridge, add-to-group CTA)
@@ -144,7 +158,12 @@ impl SlovobotButtonPolicy {
 impl ButtonPolicy for SlovobotButtonPolicy {
     fn button_appearance(&self, button: &Value, is_group: bool) -> ButtonAppearance {
         let (role, icon_key) = Self::classify(button, is_group);
-        self.theme.resolve(role, icon_key)
+        let appearance = self.theme.resolve(role, icon_key);
+        if role == ButtonRole::ActiveTab {
+            appearance.with_disabled(true)
+        } else {
+            appearance
+        }
     }
 
     fn icons_enabled(&self) -> bool {

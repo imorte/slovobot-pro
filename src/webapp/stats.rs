@@ -529,6 +529,52 @@ async fn categories_handler(
         _ => None,
     };
     let pool = rt.state.db.pool();
+    if cat == "mat" {
+        let period = match query.period.as_deref().unwrap_or("7d") {
+            "7d" => crate::db::stats::StatsPeriod::Days7,
+            "30d" => crate::db::stats::StatsPeriod::Days30,
+            _ => crate::db::stats::StatsPeriod::All,
+        };
+        let board = crate::db::profanity::get_chat_profanity_leaderboard(
+            pool,
+            query.chat_id,
+            period,
+            crate::db::profanity::ProfanitySort::Pct,
+            10,
+        )
+        .await
+        .map_err(|err| {
+            warn!(chat_id = query.chat_id, error = %err, "webapp mat stats failed");
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_error",
+                "Не удалось загрузить рейтинг матершинников.",
+            )
+        })?;
+        let leaders: Vec<serde_json::Value> = board
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                json!({
+                    "rank": i + 1,
+                    "name": r.display_name,
+                    "count": r.swear_count,
+                    "words": r.tracked_words,
+                    "pct": (r.swear_pct * 10.0).round() / 10.0,
+                    "tier": crate::db::profanity::profanity_tier_ru(r.swear_pct),
+                })
+            })
+            .collect();
+        return Ok(Json(json!({
+            "category": cat,
+            "chat_pct": (board.chat_pct * 10.0).round() / 10.0,
+            "total_swears": board.total_swears,
+            "total_words": board.total_words,
+            "leaders": leaders,
+        })));
+    }
+
     let rows: Vec<CategoryLeaderRow> = if let Some(d) = days {
         let since = chrono::Utc::now().date_naive() - chrono::Duration::days(d);
         sqlx::query_as(

@@ -6,7 +6,6 @@ use anyhow::{Context, Result};
 use dashmap::{DashMap, DashSet};
 use moka::sync::Cache as SyncCache;
 use teloxide::adaptors::throttle::Limits as ThrottleLimits;
-use teloxide::payloads::SetMyCommandsSetters;
 use teloxide::prelude::*;
 use teloxide::types::BotCommandScope;
 use teloxide::update_listeners::{Polling, UpdateListener};
@@ -148,6 +147,18 @@ async fn async_main(healthcheck: bool) -> Result<()> {
     if db_stats::backfill_word_stats_if_needed(db.pool(), cfg.analytics.min_word_len).await? {
         info!("rebuilt group word statistics from archived messages");
     }
+    #[cfg(feature = "stats")]
+    {
+        let bf_pool = db.pool().clone();
+        let bf_min_len = cfg.analytics.min_word_len;
+        tokio::spawn(async move {
+            if let Err(err) =
+                slovobot_pro::db::profanity::run_profanity_backfill_once(&bf_pool, bf_min_len).await
+            {
+                warn!(error = %err, "background profanity backfill failed");
+            }
+        });
+    }
 
     // Build HTTP/2-capable reqwest client for Telegram (with optional HTTP/HTTPS/SOCKS5 proxy).
     // Shared between the throttled Bot and Bot API 10.x calls via `StyledBot` / `BotApi10Ext`.
@@ -222,6 +233,31 @@ async fn async_main(healthcheck: bool) -> Result<()> {
     let bot_username = me.username.clone().unwrap_or_default();
     let bot_user_id = me.id.0 as i64;
     info!(bot_username = %bot_username, bot_user_id, "authenticated with Telegram Bot API");
+
+    // Bot API 10.5 startup capability diagnostics (`BotFullInfo`)
+    {
+        use tg_raw::BotApi10Ext as _;
+        match bot.get_me_full_info().timeout(Duration::from_secs(5)).await {
+            Ok(full) => {
+                metrics.record_bot_capabilities(&full);
+                info!(
+                    can_read_all_group_messages = full.can_read_all_group_messages,
+                    supports_inline_queries = full.supports_inline_queries,
+                    supports_guest_queries = full.supports_guest_queries,
+                    has_main_web_app = full.has_main_web_app,
+                    "loaded BotFullInfo capabilities"
+                );
+                if !full.can_read_all_group_messages {
+                    warn!(
+                        "BotFullInfo reports can_read_all_group_messages=false (Group Privacy enabled in @BotFather); group analytics and profanity tracking may miss non-command messages unless bot is admin"
+                    );
+                }
+            }
+            Err(err) => {
+                warn!(error = %err.request_error, "getMe BotFullInfo probe failed (continuing)");
+            }
+        }
+    }
 
     register_bot_commands(&bot, &metrics, modules::llm_configured(&cfg.llm)).await;
 
@@ -640,7 +676,11 @@ async fn async_main(healthcheck: bool) -> Result<()> {
         .branch(Update::filter_message_reaction_updated().endpoint(handle_message_reaction))
         .branch(Update::filter_my_chat_member().endpoint(handle_my_chat_member))
         .branch(Update::filter_callback_query().endpoint(handle_callback_query))
-        .branch(Update::filter_inline_query().endpoint(handle_inline_query));
+        .branch(Update::filter_inline_query().endpoint(handle_inline_query))
+        .branch(
+            dptree::filter(|u: Update| matches!(u.kind, teloxide::types::UpdateKind::Error(_)))
+                .endpoint(slovobot_pro::bot::inline::handle_guest_or_unknown_update),
+        );
     let handler = if cfg.telegram.gif_batch_cleanup_secs > 0 {
         handler.branch(
             Update::filter_message_reaction_count_updated().endpoint(handle_message_reaction_count),
@@ -939,15 +979,23 @@ async fn wait_for_shutdown_signal() {
 }
 
 async fn register_bot_commands(bot: &AppBot, metrics: &Metrics, llm_configured: bool) {
+    use tg_raw::BotApi10Ext as _;
+    use tg_raw::payloads::SetMyCommandsExtSetters as _;
+
     let (group, admin, private) = modules::scoped_commands(llm_configured);
-    for (scope, commands) in [
-        (BotCommandScope::AllGroupChats, group),
-        (BotCommandScope::AllChatAdministrators, admin),
-        (BotCommandScope::AllPrivateChats, private),
+    for (scope, commands, is_group_scope) in [
+        (BotCommandScope::AllGroupChats, group, true),
+        (BotCommandScope::AllChatAdministrators, admin, true),
+        (BotCommandScope::AllPrivateChats, private, false),
     ] {
-        if let Err(err) = bot.set_my_commands(commands).scope(scope).await {
-            metrics.record_telegram_error(&err);
-            warn!(error = %err, "failed registering scoped bot commands");
+        if let Err(err) = bot
+            .set_my_commands_ext(modules::to_bot_commands_ext(commands, is_group_scope))
+            .scope(scope)
+            .send_with_ephemeral_fallback()
+            .await
+        {
+            metrics.record_telegram_error(&err.request_error);
+            warn!(error = %err.request_error, "failed registering scoped bot commands");
         }
     }
 }
