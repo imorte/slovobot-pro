@@ -2,6 +2,22 @@
 
 Изменения разложены по версиям. Формат опирается на [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), номера версий следуют [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.11.0] - 2026-12-20
+
+### Для пользователей
+
+- Появился рейтинг матершинников /mat за день, неделю, месяц и все время, личный профиль (/mat me), вкладка «Самые чистые» и еженедельный квиз (/mat quiz).
+- Вечернее саммари дня больше не обрезается посреди слова, остается в чате на час вместо 7 минут и подсказывает команду /summary для повторного просмотра.
+- Исправлена команда /summary в группах, где у бота нет прав администратора (теперь сводка корректно выводится в чат вместо тихого пропуска).
+- Добавлен гостевой режим Bot API 10.5 для запросов без вступления в группу, а в вечерней сводке появился хайлайт «Сапожник дня».
+
+### Технические изменения
+
+- Миграция `0030_profanity_stats.sql` (учет мата на горячем пути, `user_chat_daily_stats`, возобновляемый фоновый backfill архива, недельный авто-квиз и единый источник правды для `/words_top mat`) и обновление `tg-raw` до `v0.3.0` (`BotFullInfo`, `sendRichMessage` под `TELEGRAM_RICH_MESSAGES` с circuit-breaker, `answerGuestQuery`, `sendPollExt`).
+- Миграция `0031_llm_cost_and_quota.sql` (`analytics.llm_price`, `analytics.llm_usage_daily`, `analytics.llm_usage_chat_monthly`, `analytics.bot_kpi_daily`, атомарные персистентные квоты `public.ai_quota_usage` вместо RAM-кэша, предохранитель `AI_DAILY_BUDGET_USD` только для `metered`-моделей) и обновленные дашборды Grafana (`performance` и `product`).
+- Новые perf-метрики Prometheus (`slovobot_ai_request_duration_ms`, `slovobot_job_last_success_timestamp_seconds`, `slovobot_runtime_tick_lag_ms`, `slovobot_db_pool_max`, `slovobot_ai_oauth_expiry_timestamp_seconds`), поддержка заголовков `OTEL_EXPORTER_OTLP*_HEADERS`, опциональный `SUMMARY_PROXY`, явный `User-Agent` для Stage 1 и CLI-флаг `--regenerate-summaries=YYYY-MM-DD` для тихого перепрогона сводок в базу.
+- Безопасный откат в `deploy.yml` (без удаления строк из `_sqlx_migrations`, проверка по `/readyz`), единый дайджест `postgres:19-alpine` во всех Compose и CI-файлах с проверкой в `make compose-check`, тест парсинга `config.example.toml`, новые E2E-тесты на `0030`/`0031`/Bot API 10.5 и [UPGRADING.md](UPGRADING.md).
+
 ## [1.10.0] - 2026-12-19
 
 ### Для пользователей

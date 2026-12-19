@@ -131,7 +131,7 @@
 
 #### Настройки цитат группы (`/qsettings`)
 
-В `/qsettings` администратор выбирает формат WebP, фото на фоне или PNG без фона. Здесь же можно сменить стиль и фон, настроить частичную цитату, плашку ответа, медиа и умную обрезку или сбросить настройки.
+В `/qsettings` администратор выбирает формат цитаты (WebP-стикер или фото на фоне). Здесь же можно сменить стиль и фон, настроить частичную цитату, плашку ответа, медиа и умную обрезку или сбросить настройки.
 
 В группе есть переключатель «Роль автора». Переключатель «Тема форума» доступен только в супергруппе с темами. В ЛС меню сохраняет личные настройки и показывает общие параметры цитат.
 
@@ -170,7 +170,9 @@
 | `LOG_FORMAT` | `observability.log_format` | `json` | Формат логов в `stdout`: `json` (для Loki/Grafana) или `pretty` |
 | `RUST_LOG` | фильтр tracing | `info,slovobot_pro=info` | Уровень логирования по крейтам |
 | `METRICS_BIND` | `observability.metrics_bind` | loopback, порт `9095` | Адрес HTTP-сервера проб и метрик. Пустая строка отключает сервер |
+| `TELEGRAM_RICH_MESSAGES` | `telegram.rich_messages` | `false` | Включает Bot API 10.x `sendRichMessage` для структурированных таблиц (при ошибках API автоматически откатывается к HTML) |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | переменная среды | не задан | Включает экспорт трасс по OTLP/HTTP JSON. Также доступна `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` с приоритетом над общим адресом |
+| `OTEL_EXPORTER_OTLP_HEADERS` | переменная среды | не задан | Заголовки авторизации OTLP в формате `k1=v1,k2=v2` (приоритет у `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, скрыты в логах) |
 | `OTEL_SERVICE_NAME` | переменная среды | `slovobot-pro` | Имя сервиса в трассах |
 | `OTEL_ENVIRONMENT` или `DEPLOYMENT_ENVIRONMENT` | переменная среды | не задан | Имя окружения в трассах |
 | `CACHE_DIR` | `storage.cache_dir` | `/var/lib/slovobot/cache` | Дисковый кэш сырых аватаров (TTL 24ч), Twemoji и Custom Emoji (RAM <= 24 МБ; суточная автоочистка файлов > 30д и `bot_sent_media` > 14д) |
@@ -186,7 +188,9 @@
 | `LLM_BASE_URL` | `llm.base_url` | `https://api.openai.com/v1` | Базовый URL OpenAI-совместимого API. В шаблоне указан Z.AI (`https://api.z.ai/api/paas/v4`). HTTP-редиректы отключены |
 | `LLM_API_KEY` | `llm.api_key` | пусто | Bearer-ключ выбранного API для `/ia`. При подключении по loopback ключ можно опустить |
 | `LLM_MODEL` | `llm.model` | `gpt-4o-mini` | Имя модели. В шаблоне указан `glm-5.3` (`timeout_secs = 25`, `user_cooldown_secs = 30`) |
-| `LLM_DAILY_CHAT_LIMIT` | `llm.daily_chat_limit` | `50` | Суточный лимит запросов `/ia` на один чат (`0` снимает лимит) |
+| `LLM_DAILY_CHAT_LIMIT` | `llm.daily_chat_limit` | `50` | Суточный лимит запросов `/ia` на один чат (`0` снимает лимит; хранится в PostgreSQL `public.ai_quota_usage`) |
+| `AI_DAILY_BUDGET_USD` | `llm.daily_budget_usd` | `0.0` | Глобальный дневной лимит расходов в USD для `metered`-моделей (`0` отключает; подписочные и бесплатные модели не блокируются) |
+| `SUMMARY_PROXY` | `summary.proxy` | не задан | Опциональный HTTP/SOCKS прокси строго для Stage 1 саммари (fail-closed при невалидном URL) |
 | `WEBAPP_ENABLED` | `webapp.enabled` | `false` | Включает встроенный HTTP-сервер Telegram Mini App (`/app`, `/quiz_off`) |
 | `WEBAPP_BIND` | `webapp.bind` | `0.0.0.0:8080` | Адрес прослушивания HTTP-сервера Mini App внутри контейнера |
 | `WEBAPP_HOST_PORT` | (только Compose) | `18088` | Локальный loopback-порт на хосте (`127.0.0.1:${WEBAPP_HOST_PORT}:8080`) за Nginx/Caddy |
@@ -202,11 +206,12 @@
 - `[analytics]`: `min_word_len = 4`.
 - `[cooldowns]` задает глобальные дефолты по всем чатам (`user_secs = 0`, `global_secs = 0`, `notice_delete_secs = 5`; переменные `COMMAND_USER_COOLDOWN_SECS`, `COMMAND_GLOBAL_COOLDOWN_SECS`, `COMMAND_COOLDOWN_NOTICE_DELETE_SECS`) и переопределения `[cooldowns.commands.<имя>]`. Ключи команд нормализуются по алиасам и валидируются при старте.
 
-### Контракт совместимости v1.0
+### Контракт совместимости и обновления
 
-- Имена переменных из `.env` и ключей из `config.toml` сохраняются в серии v1.x. Переменные окружения имеют приоритет над файлом. Ключи перечислены в таблице выше, шаблонах [.env.example](../.env.example) и [config.example.toml](../config.example.toml), параметры контейнеров в [compose.prod.yml](../compose.prod.yml).
-- Канонические имена команд из [Руководства пользователя](USER_GUIDE.md) (включая `/start`, `/help`, `/settings`, `/q`, `/nomat`, `/app`, `/quiz_off`) стабильны в серии v1.x; устаревшие псевдонимы серий 1.0–1.4 подсказывают актуальную каноническую команду.
-- При запуске PostgreSQL 19 получает миграции `0001..0021` по порядку. Начиная с `v1.3.0`, мигратор работает с `ignore_missing = true`, поэтому откат на более ранний образ серии `1.3+` при аддитивной миграции не ломает старт. При автоматическом откате в `deploy.yml` на образ старше `v1.3.0` записи новых аддитивных миграций удаляются из `_sqlx_migrations`, чтобы старый бинарник без `ignore_missing` запустился без ошибки. Если требуется ручной откат с `v1.3.0` на `v1.2.1` уже после боевого трафика, выполните `DELETE FROM _sqlx_migrations WHERE version >= 16;` и пересинхронизируйте `user_word_stats` из `word_stats`. [Миграции](../migrations).
+- Имена переменных из `.env` и ключей из `config.toml` сохраняются в пределах мажорной версии. Переменные окружения имеют приоритет над файлом. Ключи перечислены в таблице выше, шаблонах [.env.example](../.env.example) и [config.example.toml](../config.example.toml), параметры контейнеров в [compose.prod.yml](../compose.prod.yml).
+- Канонические имена команд из [Руководства пользователя](USER_GUIDE.md) (включая `/start`, `/help`, `/settings`, `/q`, `/nomat`, `/mat`, `/summary`, `/app`, `/quiz_off`) стабильны в пределах мажорной версии.
+- При запуске PostgreSQL 19 получает миграции `0001..0031` по порядку (только вперед по принципу expand/contract). Мигратор работает с `ignore_missing = true`, поэтому автоматический откат в `deploy.yml` возвращает только предыдущий образ и проверяет `/readyz`, не удаляя строки из `_sqlx_migrations`. Подробности переходов между версиями собраны в [UPGRADING.md](../UPGRADING.md) и каталоге [migrations](../migrations).
+- Для тихого перепрогона вечерних сводок за конкретную дату в базу без отправки сообщений в чаты запустите `docker compose -f compose.prod.yml exec -T bot /usr/local/bin/slovobot-pro --regenerate-summaries=YYYY-MM-DD` (опционально `--chat-id=-100...`). При ошибке ИИ уже сохраненная сводка не затирается.
 - Для публикации Mini App (`WEBAPP_ENABLED=true`) проксируйте публичный HTTPS-домен через Nginx или Caddy на `http://127.0.0.1:${WEBAPP_HOST_PORT}` с перезаписью `X-Forwarded-For $remote_addr` и без добавления дублирующих `Content-Security-Policy` или `X-Frame-Options` (заголовки безопасности, включая `frame-ancestors https://web.telegram.org https://*.telegram.org` и `Cache-Control: no-store` для `/api/`, выставляет сам сервис).
 
 ### Первичная подготовка VPS
@@ -233,7 +238,7 @@
 2. Дождитесь зеленого прогона `CI`: он соберет `amd64` и `arm64`, сольет multi-arch OCI-индекс в GHCR, приложит SBOM обеих архитектур, `IMAGE_DIGEST.txt` и `SHA256SUMS.txt` к GitHub Release.
 3. Откройте Actions -> `Deploy Release` -> `Run workflow`, введите `v0.2.1` и подтвердите деплой в Environment `production`.
 
-Перед переключением `deploy.yml` заново сканирует точный digest через Trivy, делает дамп БД на VPS, останавливает старый контейнер `bot` (чтобы избежать `409 Conflict` от Telegram при двух одновременно работающих поллерах), запускает новый образ и проверяет локальный `/readyz` (подтверждает и PostgreSQL, и готовность Telegram polling). Если проба не отвечает за 45 секунд, скрипт автоматически откатывает контейнер на прошлый дайджест из `.last_good_image`.
+Перед переключением `deploy.yml` заново сканирует точный digest через Trivy, делает дамп БД на VPS, останавливает старый контейнер `bot` (чтобы избежать `409 Conflict` от Telegram при двух одновременно работающих поллерах), запускает новый образ и проверяет локальный `/readyz` (подтверждает и PostgreSQL, и готовность Telegram polling). Если проба не отвечает за 15 попыток (до ~90 секунд), скрипт автоматически откатывает контейнер на прошлый запущенный дайджест (`PREV_IMAGE`, также сохраняется в `.last_good_image`) и заново проверяет `/readyz`, не трогая `_sqlx_migrations`.
 
 ### Бэкапы PostgreSQL 19 и шифрование
 

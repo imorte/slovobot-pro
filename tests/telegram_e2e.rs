@@ -5817,3 +5817,454 @@ async fn v1_7_tag_votes_taboo_inline_and_webhook() {
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn summary_ephemeral_fallback_and_silent_regeneration_e2e() {
+    use chrono::{NaiveDate, TimeZone};
+    use slovobot_pro::bot::schedulers::regenerate_daily_summaries_silent;
+    use slovobot_pro::features::ai_summary::{load_latest_daily_summary, save_daily_summary};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const GROUP: i64 = -1_009_932_001;
+    const USER: i64 = 993_2001;
+    let Some(ctx) = TestContext::new(&[GROUP], &[USER]).await else {
+        return;
+    };
+    ctx.enable_all_modules(&[GROUP]).await;
+    sqlx::query(
+        "UPDATE chats SET daily_summary_enabled = TRUE, archive_texts = TRUE WHERE chat_id = $1",
+    )
+    .bind(GROUP)
+    .execute(ctx.state.db.pool())
+    .await
+    .unwrap();
+    slovobot_pro::db::archive::upsert_user(
+        ctx.state.db.pool(),
+        USER,
+        Some("tester"),
+        "Тестер",
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+
+    let target_date = NaiveDate::from_ymd_opt(2026, 12, 19).unwrap();
+    save_daily_summary(
+        ctx.state.db.pool(),
+        GROUP,
+        target_date,
+        "🌙 <b>Итоги дня</b>\n\nСтарый снимок",
+    )
+    .await
+    .unwrap();
+
+    // 1. `/summary` when Telegram returns `BOT_NOT_ADMIN` on ephemeral send -> must fall back to public sendMessage (no share button).
+    ctx.mock.take_requests();
+    ctx.mock
+        .enqueue_error("sendMessage", 400, "Bad Request: BOT_NOT_ADMIN");
+    ctx.send(message(GROUP, 10, USER, "/summary")).await;
+    let msgs = ctx.mock.requests("sendMessage");
+    assert_eq!(
+        msgs.len(),
+        2,
+        "BOT_NOT_ADMIN on ephemeral must trigger public fallback"
+    );
+    assert!(
+        msgs[0].fields.get("ephemeral_message_parameters").is_some(),
+        "first attempt must be ephemeral"
+    );
+    assert!(
+        msgs[1].fields.get("ephemeral_message_parameters").is_none(),
+        "fallback must be public sendMessage"
+    );
+    assert!(
+        msgs[1].fields["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Старый снимок")
+    );
+    let fallback_markup = msgs[1]
+        .fields
+        .get("reply_markup")
+        .map(Value::to_string)
+        .unwrap_or_default();
+    assert!(
+        !fallback_markup.contains("Показать в чат") && !fallback_markup.contains("sh:"),
+        "public fallback must not attach share button, got: {fallback_markup}"
+    );
+
+    // 2. `/summary` when Telegram returns transient 500 -> must NOT fall back publicly.
+    ctx.mock.take_requests();
+    ctx.mock
+        .enqueue_error("sendMessage", 500, "Internal Server Error");
+    ctx.send(message(GROUP, 11, USER, "/summary")).await;
+    let err_msgs = ctx.mock.requests("sendMessage");
+    assert_eq!(
+        err_msgs.len(),
+        1,
+        "transient 500 must not leak a duplicate public message"
+    );
+
+    // 3. Silent historical regeneration for 2026-12-19: must strictly include only 2026-12-19 MSK
+    // messages and exclude 2026-12-20 MSK messages, without touching Telegram API.
+    let msk_day_msg = Utc.with_ymd_and_hms(2026, 12, 19, 12, 0, 0).unwrap();
+    let msk_next_day_msg = Utc.with_ymd_and_hms(2026, 12, 19, 22, 0, 0).unwrap(); // 2026-12-20 01:00 MSK
+    for i in 1..=16i32 {
+        let text = if i == 1 {
+            "Релиз пойдет ровно после всех тестов".to_owned()
+        } else {
+            format!("Сообщение номер {i} про обсуждение архитектуры и миграций")
+        };
+        sqlx::query(
+            "INSERT INTO messages (chat_id, message_id, user_id, text, media_type, analytics_counted, created_at)
+             VALUES ($1, $2, $3, $4, 'text', TRUE, $5)",
+        )
+        .bind(GROUP)
+        .bind(100 + i)
+        .bind(USER)
+        .bind(text)
+        .bind(msk_day_msg + chrono::Duration::minutes(i64::from(i)))
+        .execute(ctx.state.db.pool())
+        .await
+        .unwrap();
+    }
+    for i in 1..=4i32 {
+        sqlx::query(
+            "INSERT INTO messages (chat_id, message_id, user_id, text, media_type, analytics_counted, created_at)
+             VALUES ($1, $2, $3, $4, 'text', TRUE, $5)",
+        )
+        .bind(GROUP)
+        .bind(200 + i)
+        .bind(USER)
+        .bind(format!("NEXT_DAY_SHOULD_NOT_APPEAR_{i}"))
+        .bind(msk_next_day_msg + chrono::Duration::minutes(i64::from(i)))
+        .execute(ctx.state.db.pool())
+        .await
+        .unwrap();
+    }
+
+    // Start local mock OpenAI-compatible server capturing the exact request body.
+    let llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llm_port = llm_listener.local_addr().unwrap().port();
+    let captured_body = Arc::new(std::sync::Mutex::new(String::new()));
+    let captured_body_c = Arc::clone(&captured_body);
+    let llm_srv = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = llm_listener.accept().await {
+            let mut buf = vec![0u8; 65_536];
+            let mut full = Vec::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            let mut content_len: Option<usize> = None;
+            let mut header_end: Option<usize> = None;
+            while tokio::time::Instant::now() < deadline {
+                let Ok(Ok(n)) =
+                    tokio::time::timeout(Duration::from_millis(500), stream.read(&mut buf)).await
+                else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                full.extend_from_slice(&buf[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = full.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let hdr = String::from_utf8_lossy(&full[..pos]);
+                    for line in hdr.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse::<usize>().ok();
+                        }
+                    }
+                }
+                if let (Some(he), Some(cl)) = (header_end, content_len)
+                    && full.len() >= he + cl
+                {
+                    break;
+                }
+            }
+            if let Some(he) = header_end {
+                *captured_body_c.lock().unwrap() =
+                    String::from_utf8_lossy(&full[he..]).into_owned();
+            }
+            let summary_json = json!({
+                "day_type": "normal",
+                "topics": [{
+                    "title": "Подготовка релиза",
+                    "text": "В чате разобрали архитектуру и договорились проверить все тесты до выкладки.",
+                    "anchor_id": 1,
+                    "evidence_ids": [1, 2]
+                }],
+                "quote": {
+                    "message_id": 1,
+                    "text": "Релиз пойдет ровно после всех тестов"
+                }
+            })
+            .to_string();
+            let resp_body = json!({
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": { "role": "assistant", "content": summary_json }
+                }],
+                "usage": { "prompt_tokens": 320, "completion_tokens": 90 }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    let mut regen_cfg = (*ctx.state.cfg).clone();
+    regen_cfg.summary.enabled = true;
+    regen_cfg.summary.base_url = Some(format!("http://127.0.0.1:{llm_port}/v1"));
+    regen_cfg.summary.api_key = "local-test-key".to_owned();
+    regen_cfg.summary.model = "gemini-4-helium".to_owned();
+    regen_cfg.summary.min_messages = 15;
+
+    ctx.mock.take_requests();
+    let reports = regenerate_daily_summaries_silent(
+        ctx.state.db.pool(),
+        &ctx.state.llm_http,
+        None,
+        &ctx.state.ai_cost,
+        &regen_cfg,
+        target_date,
+        Some(GROUP),
+    )
+    .await
+    .unwrap();
+    llm_srv.abort();
+
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].provider, "gemini");
+    assert_eq!(reports[0].status, "ok");
+    assert!(reports[0].saved);
+    assert!(
+        ctx.mock.take_requests().is_empty(),
+        "silent regeneration must never call Telegram API"
+    );
+
+    let sent_prompt = captured_body.lock().unwrap().clone();
+    assert!(sent_prompt.contains("Релиз пойдет ровно после всех тестов"));
+    assert!(
+        !sent_prompt.contains("NEXT_DAY_SHOULD_NOT_APPEAR"),
+        "day_end_utc must exclude next-day messages"
+    );
+
+    let saved = load_latest_daily_summary(ctx.state.db.pool(), GROUP)
+        .await
+        .unwrap()
+        .expect("regenerated summary must exist in DB");
+    assert_eq!(saved.summary_date, target_date);
+    assert!(saved.html.contains("Подготовка релиза"));
+    assert!(saved.html.contains("/summary"));
+
+    // Verify `chats.daily_summary_last_sent_date` was NOT touched by silent regeneration.
+    let last_sent: Option<NaiveDate> =
+        sqlx::query_scalar("SELECT daily_summary_last_sent_date FROM chats WHERE chat_id = $1")
+            .bind(GROUP)
+            .fetch_one(ctx.state.db.pool())
+            .await
+            .unwrap();
+    assert!(
+        last_sent.is_none(),
+        "silent regeneration must not alter chats.daily_summary_last_sent_date"
+    );
+
+    // 4. Safety guard: when AI fails on a subsequent silent regen, the existing AI summary
+    // must NOT be overwritten with a degraded stats-only fallback.
+    let mut failing_cfg = regen_cfg.clone();
+    failing_cfg.summary.base_url = Some("http://127.0.0.1:1/v1".to_owned());
+    let fail_reports = regenerate_daily_summaries_silent(
+        ctx.state.db.pool(),
+        &ctx.state.llm_http,
+        None,
+        &ctx.state.ai_cost,
+        &failing_cfg,
+        target_date,
+        Some(GROUP),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fail_reports.len(), 1);
+    assert!(
+        !fail_reports[0].saved,
+        "failed AI regen must not clobber existing saved summary"
+    );
+    let preserved = load_latest_daily_summary(ctx.state.db.pool(), GROUP)
+        .await
+        .unwrap()
+        .expect("previous AI summary must remain intact");
+    assert!(preserved.html.contains("Подготовка релиза"));
+
+    sqlx::query("DELETE FROM analytics.ai_summary_runs WHERE chat_id = $1")
+        .bind(GROUP)
+        .execute(ctx.state.db.pool())
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM analytics.llm_usage_chat_monthly WHERE chat_id = $1")
+        .bind(GROUP)
+        .execute(ctx.state.db.pool())
+        .await
+        .unwrap();
+    sqlx::query(
+        "DELETE FROM analytics.llm_usage_daily WHERE day = $1 AND provider = 'gemini' AND model = 'gemini-4-helium' AND feature = 'summary'",
+    )
+    .bind(Utc::now().date_naive())
+    .execute(ctx.state.db.pool())
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM public.chat_daily_summaries WHERE chat_id = $1")
+        .bind(GROUP)
+        .execute(ctx.state.db.pool())
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM messages WHERE chat_id = $1")
+        .bind(GROUP)
+        .execute(ctx.state.db.pool())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn mat_send_rich_message_fallback_and_guest_query_e2e() {
+    use slovobot_pro::bot::inline::handle_guest_or_unknown_update;
+
+    const GROUP: i64 = -1_009_933_001;
+    const USER: i64 = 993_3001;
+    let Some(mut ctx) = TestContext::new(&[GROUP], &[USER]).await else {
+        return;
+    };
+    ctx.enable_all_modules(&[GROUP]).await;
+
+    // Enable opt-in Bot API 10.x sendRichMessage on state.cfg.
+    let mut cfg = (*ctx.state.cfg).clone();
+    cfg.telegram.rich_messages = true;
+    ctx.state.cfg = Arc::new(cfg);
+
+    // Seed group messages with profanity so `/mat` renders a table.
+    ctx.send(message(
+        GROUP,
+        1,
+        USER,
+        "ну блядь пиздец какая длинная проверка для рейтинга мата в чате",
+    ))
+    .await;
+
+    // 1a. `sendRichMessage` succeeds -> Telegram receives `sendRichMessage` directly.
+    ctx.mock.take_requests();
+    ctx.mock.enqueue_ok(
+        "sendRichMessage",
+        json!({
+            "message_id": 9001,
+            "date": 1_700_000_000,
+            "chat": chat(GROUP),
+            "text": "rich"
+        }),
+    );
+    ctx.send(message(GROUP, 2, USER, "/mat")).await;
+    assert_eq!(ctx.mock.requests("sendRichMessage").len(), 1);
+    assert_eq!(ctx.mock.requests("sendMessage").len(), 0);
+
+    // 1b. `sendRichMessage` returns API 400 -> automatic fallback to HTML `sendMessage`.
+    ctx.mock.take_requests();
+    ctx.mock
+        .enqueue_error("sendRichMessage", 400, "Bad Request: method not found");
+    ctx.send(message(GROUP, 3, USER, "/mat")).await;
+    assert_eq!(ctx.mock.requests("sendRichMessage").len(), 1);
+    let fallback_msgs = ctx.mock.requests("sendMessage");
+    assert_eq!(fallback_msgs.len(), 1);
+    assert!(
+        fallback_msgs[0].fields["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Рейтинг матершинников")
+    );
+
+    // 2. Bot API 10.5 `guest_message` -> `answerGuestQuery` (quote mode + private GIF isolation).
+    // Note: in polling mode `teloxide` populates `UpdateKind::Error(raw)` with the full update JSON;
+    // in webhook mode `telegram_webhook_handler` preserves raw JSON the same way.
+    ctx.mock.take_requests();
+    ctx.mock.set_response(
+        "answerGuestQuery",
+        json!({ "inline_message_id": "guest_inline_1" }),
+    );
+    let guest_update = teloxide::types::Update {
+        id: teloxide::types::UpdateId(993_301),
+        kind: teloxide::types::UpdateKind::Error(json!({
+            "update_id": 993_301,
+            "guest_message": {
+                "guest_query_id": "gq_test_1",
+                "from": user(USER),
+                "text": "@e2etestbot q Привет гостю из теста"
+            }
+        })),
+    };
+    handle_guest_or_unknown_update(ctx.bot.clone(), guest_update, ctx.state.clone())
+        .await
+        .unwrap();
+    let gq_reqs = ctx.mock.requests("answerGuestQuery");
+    assert_eq!(gq_reqs.len(), 1);
+    assert_eq!(gq_reqs[0].fields["guest_query_id"], "gq_test_1");
+
+    // Seed an approved group-scoped GIF in `media_pool`, then verify:
+    // (a) with `gif_pool_scope = "chat"`, guest `gif` query returns safe empty article (no cross-chat leak);
+    // (b) with `gif_pool_scope = "global"`, guest `gif` query returns the approved cached GIF.
+    sqlx::query(
+        "INSERT INTO media_pool (pool_kind, file_unique_id, file_id, source_chat_id, status)
+         VALUES ('gif', 'guest_priv_gif_uid', 'guest_priv_gif_fid', $1, 'approved')",
+    )
+    .bind(GROUP)
+    .execute(ctx.state.db.pool())
+    .await
+    .unwrap();
+
+    ctx.mock.take_requests();
+    let gif_guest_update = teloxide::types::Update {
+        id: teloxide::types::UpdateId(993_302),
+        kind: teloxide::types::UpdateKind::Error(json!({
+            "update_id": 993_302,
+            "guest_message": {
+                "guest_query_id": "gq_test_gif_chat",
+                "from": user(USER),
+                "text": "@e2etestbot gif"
+            }
+        })),
+    };
+    handle_guest_or_unknown_update(ctx.bot.clone(), gif_guest_update, ctx.state.clone())
+        .await
+        .unwrap();
+    let gif_gq_reqs = ctx.mock.requests("answerGuestQuery");
+    assert_eq!(gif_gq_reqs.len(), 1);
+    assert_eq!(gif_gq_reqs[0].fields["guest_query_id"], "gq_test_gif_chat");
+    assert_eq!(gif_gq_reqs[0].fields["result"]["type"], "article");
+
+    let mut global_cfg = (*ctx.state.cfg).clone();
+    global_cfg.storage.gif_pool_scope = "global".to_owned();
+    ctx.state.cfg = Arc::new(global_cfg);
+    ctx.mock.take_requests();
+    let gif_guest_global = teloxide::types::Update {
+        id: teloxide::types::UpdateId(993_303),
+        kind: teloxide::types::UpdateKind::Error(json!({
+            "update_id": 993_303,
+            "guest_message": {
+                "guest_query_id": "gq_test_gif_global",
+                "from": user(USER),
+                "text": "@e2etestbot gif"
+            }
+        })),
+    };
+    handle_guest_or_unknown_update(ctx.bot.clone(), gif_guest_global, ctx.state.clone())
+        .await
+        .unwrap();
+    let gif_global_reqs = ctx.mock.requests("answerGuestQuery");
+    assert_eq!(gif_global_reqs.len(), 1);
+    assert_eq!(gif_global_reqs[0].fields["result"]["type"], "gif");
+}

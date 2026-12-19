@@ -805,6 +805,7 @@ struct DueDailySummaryCandidate {
     chat_id: i64,
     local_date: NaiveDate,
     day_start_utc: DateTime<Utc>,
+    day_end_utc: DateTime<Utc>,
     tz_offset_secs: i32,
 }
 
@@ -860,7 +861,9 @@ pub async fn run_daily_summary_tick(
                 c.daily_summary_last_sent_date,
                 ($1::timestamptz AT TIME ZONE COALESCE(vt.name, 'Europe/Moscow')) AS local_ts,
                 ((($1::timestamptz AT TIME ZONE COALESCE(vt.name, 'Europe/Moscow'))::date)::timestamp
-                    AT TIME ZONE COALESCE(vt.name, 'Europe/Moscow')) AS day_start_utc
+                    AT TIME ZONE COALESCE(vt.name, 'Europe/Moscow')) AS day_start_utc,
+                ((((($1::timestamptz AT TIME ZONE COALESCE(vt.name, 'Europe/Moscow'))::date) + 1)::timestamp)
+                    AT TIME ZONE COALESCE(vt.name, 'Europe/Moscow')) AS day_end_utc
             FROM chats c
             LEFT JOIN daily_game_settings dgs ON dgs.chat_id = c.chat_id
             LEFT JOIN valid_tz vt ON vt.name = dgs.timezone
@@ -872,6 +875,7 @@ pub async fn run_daily_summary_tick(
             l.chat_id,
             l.local_ts::date AS local_date,
             l.day_start_utc,
+            l.day_end_utc,
             EXTRACT(EPOCH FROM (l.local_ts - ($1::timestamptz AT TIME ZONE 'UTC')))::INT AS tz_offset_secs
         FROM localized l
         WHERE (
@@ -947,11 +951,13 @@ pub async fn run_daily_summary_tick(
             FROM messages
             WHERE chat_id = $1
               AND created_at >= $2
+              AND created_at < $3
               AND analytics_counted = TRUE
             "#,
         )
         .bind(cand.chat_id)
         .bind(cand.day_start_utc)
+        .bind(cand.day_end_utc)
         .fetch_one(state.db.pool())
         .await
         {
@@ -1052,6 +1058,7 @@ pub async fn run_daily_summary_tick(
                     cand.chat_id,
                     cand.local_date,
                     cand.day_start_utc,
+                    cand.day_end_utc,
                     cand.tz_offset_secs,
                 )
                 .await;
@@ -1170,6 +1177,7 @@ pub async fn run_daily_summary_tick(
             modules,
             daily_msgs,
             cand.day_start_utc,
+            cand.day_end_utc,
             cand.local_date,
             ai_section.as_deref(),
             profanity_highlight.as_deref(),
@@ -1278,6 +1286,350 @@ async fn release_daily_summary_claim(pool: &sqlx::PgPool, chat_id: i64, local_da
     .await;
 }
 
+/// Structured per-chat outcome returned by [`regenerate_daily_summaries_silent`].
+#[derive(Debug, serde::Serialize)]
+pub struct RegeneratedSummaryReport {
+    pub chat_id: i64,
+    pub summary_date: NaiveDate,
+    pub daily_msgs: i64,
+    pub provider: &'static str,
+    pub model: String,
+    pub status: &'static str,
+    pub tokens_in: i32,
+    pub tokens_out: i32,
+    pub latency_ms: i32,
+    pub html_chars: usize,
+    pub saved: bool,
+    pub error_class: Option<String>,
+}
+
+#[derive(FromRow)]
+struct SilentRegenChatRow {
+    chat_id: i64,
+    title: String,
+    archive_texts: bool,
+    module_stats: bool,
+    module_reputation: bool,
+    module_quotes: bool,
+    module_daily: bool,
+    module_challenges: bool,
+    module_fun: bool,
+    module_miniapp: bool,
+    day_start_utc: DateTime<Utc>,
+    day_end_utc: DateTime<Utc>,
+    tz_offset_secs: i32,
+}
+
+/// Silently regenerates daily summaries for `target_date` and upserts them into
+/// `chat_daily_summaries` without sending any Telegram messages or altering
+/// `chats.daily_summary_last_sent_date`.
+#[allow(clippy::too_many_arguments)]
+pub async fn regenerate_daily_summaries_silent(
+    pool: &sqlx::PgPool,
+    llm_http: &reqwest::Client,
+    openai_oauth: Option<&crate::features::ai_summary::OpenAiOAuthStore>,
+    ai_cost: &crate::db::llm_cost::LlmCostTracker,
+    cfg: &crate::config::AppConfig,
+    target_date: NaiveDate,
+    only_chat_id: Option<i64>,
+) -> AppResult<Vec<RegeneratedSummaryReport>> {
+    let rows = sqlx::query_as::<_, SilentRegenChatRow>(
+        r#"
+        WITH valid_tz AS MATERIALIZED (
+            SELECT name FROM pg_timezone_names
+        ),
+        scoped AS (
+            SELECT
+                c.chat_id,
+                COALESCE(NULLIF(c.title, ''), 'Этот чат') AS title,
+                c.archive_texts,
+                c.module_stats,
+                c.module_reputation,
+                c.module_quotes,
+                c.module_daily,
+                c.module_challenges,
+                c.module_fun,
+                c.module_miniapp,
+                COALESCE(vt.name, 'Europe/Moscow') AS tz_name
+            FROM chats c
+            LEFT JOIN daily_game_settings dgs ON dgs.chat_id = c.chat_id
+            LEFT JOIN valid_tz vt ON vt.name = dgs.timezone
+            WHERE c.chat_id < 0
+              AND c.daily_summary_enabled = TRUE
+              AND c.bot_status NOT IN ('left', 'kicked')
+              AND ($2::BIGINT IS NULL OR c.chat_id = $2)
+        ),
+        windows AS (
+            SELECT
+                s.*,
+                ($1::date::timestamp AT TIME ZONE s.tz_name) AS day_start_utc,
+                ((($1::date + 1)::timestamp) AT TIME ZONE s.tz_name) AS day_end_utc,
+                ((($1::date::timestamp + INTERVAL '12 hours')) AT TIME ZONE s.tz_name) AS midday_utc
+            FROM scoped s
+        )
+        SELECT
+            w.chat_id,
+            w.title,
+            w.archive_texts,
+            w.module_stats,
+            w.module_reputation,
+            w.module_quotes,
+            w.module_daily,
+            w.module_challenges,
+            w.module_fun,
+            w.module_miniapp,
+            w.day_start_utc,
+            w.day_end_utc,
+            EXTRACT(EPOCH FROM ((w.midday_utc AT TIME ZONE w.tz_name) - (w.midday_utc AT TIME ZONE 'UTC')))::INT AS tz_offset_secs
+        FROM windows w
+        ORDER BY w.chat_id
+        "#,
+    )
+    .bind(target_date)
+    .bind(only_chat_id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut reports = Vec::with_capacity(rows.len());
+    let now_utc = Utc::now();
+    for row in rows {
+        // Refuse regenerating future dates that have not started yet in the chat's local timezone.
+        if row.day_start_utc > now_utc {
+            continue;
+        }
+        let daily_msgs: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)::BIGINT
+            FROM messages
+            WHERE chat_id = $1
+              AND created_at >= $2
+              AND created_at < $3
+              AND analytics_counted = TRUE
+            "#,
+        )
+        .bind(row.chat_id)
+        .bind(row.day_start_utc)
+        .bind(row.day_end_utc)
+        .fetch_one(pool)
+        .await?;
+
+        if daily_msgs < MIN_DAILY_SUMMARY_MESSAGES {
+            continue;
+        }
+
+        let modules = ChatModules {
+            stats: row.module_stats,
+            reputation: row.module_reputation,
+            quotes: row.module_quotes,
+            daily: row.module_daily,
+            challenges: row.module_challenges,
+            fun: row.module_fun,
+            miniapp: row.module_miniapp,
+        };
+
+        let mut provider: &'static str = "local";
+        let mut model = "local".to_owned();
+        let mut status: &'static str = "ok";
+        let mut tokens_in = 0i32;
+        let mut tokens_out = 0i32;
+        let mut latency_ms = 0i32;
+        let mut error_class: Option<String> = None;
+
+        let ai_section = if cfg.summary.enabled && row.archive_texts {
+            let utc_today = Utc::now().date_naive();
+            let stage1_provider = cfg
+                .summary
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .filter(|_| !cfg.summary.api_key.trim().is_empty())
+                .map(|u| crate::features::ai_summary::infer_summary_provider(u, &cfg.summary.model))
+                .unwrap_or("openai");
+            let stage1_budget_blocked =
+                ai_cost.is_budget_exceeded_for(utc_today, stage1_provider, &cfg.summary.model);
+            let fallback_allowed_and_unblocked = cfg.summary.allow_fallback_provider
+                && !cfg.llm.api_key.trim().is_empty()
+                && !ai_cost.is_budget_exceeded_for(
+                    utc_today,
+                    crate::features::ai_summary::infer_summary_provider(
+                        cfg.llm.base_url.trim(),
+                        &cfg.summary.fallback_model,
+                    ),
+                    &cfg.summary.fallback_model,
+                );
+            if stage1_budget_blocked && !fallback_allowed_and_unblocked {
+                if daily_msgs >= cfg.summary.min_messages as i64 {
+                    let _ = crate::db::llm_cost::record_quota_denial(
+                        pool,
+                        utc_today,
+                        crate::db::llm_cost::QUOTA_SCOPE_GLOBAL,
+                        0,
+                        "summary",
+                    )
+                    .await;
+                }
+                status = "quota_exceeded";
+                error_class = Some("budget".to_owned());
+                None
+            } else {
+                let mut effective_summary_cfg = cfg.summary.clone();
+                effective_summary_cfg.allow_fallback_provider = fallback_allowed_and_unblocked;
+                let oauth_opt = if stage1_budget_blocked {
+                    effective_summary_cfg.base_url = None;
+                    effective_summary_cfg.api_key.clear();
+                    None
+                } else {
+                    openai_oauth
+                };
+                let ai_res = crate::features::ai_summary::generate_daily_ai_summary(
+                    pool,
+                    llm_http,
+                    oauth_opt,
+                    &effective_summary_cfg,
+                    &cfg.llm,
+                    row.chat_id,
+                    target_date,
+                    row.day_start_utc,
+                    row.day_end_utc,
+                    row.tz_offset_secs,
+                )
+                .await;
+                for att in &ai_res.attempts {
+                    let _ = crate::db::llm_cost::record_llm_call(
+                        pool,
+                        ai_cost,
+                        crate::db::llm_cost::LlmCallUsage {
+                            day: Utc::now().date_naive(),
+                            chat_id: row.chat_id,
+                            feature: "summary",
+                            provider: att.provider,
+                            model: &att.model,
+                            outcome: att.outcome,
+                            plan: "free",
+                            input_tokens: i64::from(att.tokens_in),
+                            cached_tokens: 0,
+                            output_tokens: i64::from(att.tokens_out),
+                            latency_ms: i64::from(att.latency_ms),
+                        },
+                    )
+                    .await;
+                }
+                provider = ai_res.provider;
+                model = ai_res.model;
+                status = ai_res.status;
+                tokens_in = ai_res.tokens_in;
+                tokens_out = ai_res.tokens_out;
+                latency_ms = ai_res.latency_ms;
+                error_class = ai_res.error_class;
+                ai_res.html_section
+            }
+        } else {
+            None
+        };
+
+        let profanity_highlight: Option<String> = {
+            #[cfg(feature = "stats")]
+            {
+                if row.module_stats
+                    && let Ok(Some(hl)) = crate::db::profanity::get_chat_daily_profanity_highlights(
+                        pool,
+                        row.chat_id,
+                        target_date,
+                    )
+                    .await
+                {
+                    if let Some((top_name, swears, pct)) = hl.top_swearer {
+                        let clean_part = hl
+                            .cleanest
+                            .map(|(n, _)| {
+                                format!(
+                                    " · Святой дня: <b>{}</b>",
+                                    crate::features::text::escape_html(&n)
+                                )
+                            })
+                            .unwrap_or_default();
+                        let mat_word = crate::db::profanity::plural_mat(swears);
+                        Some(format!(
+                            "🤬 Сапожник дня: <b>{}</b> ({swears} {mat_word}, {pct:.1}%){clean_part}",
+                            crate::features::text::escape_html(&top_name)
+                        ))
+                    } else if hl.total_swears == 0 {
+                        Some("🧼 Чистый день: ни одного мата в чате!".to_owned())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            #[cfg(not(feature = "stats"))]
+            {
+                None
+            }
+        };
+
+        let html_opt = build_daily_summary_html(
+            pool,
+            row.chat_id,
+            &row.title,
+            modules,
+            daily_msgs,
+            row.day_start_utc,
+            row.day_end_utc,
+            target_date,
+            ai_section.as_deref(),
+            profanity_highlight.as_deref(),
+        )
+        .await?;
+
+        // Safety guard: when AI summary was expected (`summary.enabled && archive_texts`) and
+        // failed or was budget-blocked (`ai_section.is_none()`), never clobber an already saved
+        // snapshot for `(chat_id, target_date)` with a degraded stats-only fallback.
+        let ai_expected_but_missing =
+            cfg.summary.enabled && row.archive_texts && ai_section.is_none();
+        let existing_snapshot: bool = if ai_expected_but_missing {
+            sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM public.chat_daily_summaries WHERE chat_id = $1 AND summary_date = $2)",
+            )
+            .bind(row.chat_id)
+            .bind(target_date)
+            .fetch_one(pool)
+            .await?
+        } else {
+            false
+        };
+
+        let (saved, html_chars) = if existing_snapshot {
+            (false, 0)
+        } else if let Some(html) = html_opt {
+            let chars = html.chars().count();
+            crate::features::ai_summary::save_daily_summary(pool, row.chat_id, target_date, &html)
+                .await?;
+            (true, chars)
+        } else {
+            (false, 0)
+        };
+
+        reports.push(RegeneratedSummaryReport {
+            chat_id: row.chat_id,
+            summary_date: target_date,
+            daily_msgs,
+            provider,
+            model,
+            status,
+            tokens_in,
+            tokens_out,
+            latency_ms,
+            html_chars,
+            saved,
+            error_class,
+        });
+    }
+
+    Ok(reports)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn build_daily_summary_html(
     pool: &sqlx::PgPool,
@@ -1286,6 +1638,7 @@ async fn build_daily_summary_html(
     modules: ChatModules,
     daily_msgs: i64,
     day_start_utc: DateTime<Utc>,
+    day_end_utc: DateTime<Utc>,
     local_date: NaiveDate,
     ai_section: Option<&str>,
     profanity_highlight: Option<&str>,
@@ -1309,6 +1662,7 @@ async fn build_daily_summary_html(
             LEFT JOIN users u ON u.user_id = m.user_id
             WHERE m.chat_id = $1
               AND m.created_at >= $2
+              AND m.created_at < $3
               AND m.analytics_counted = TRUE
               AND m.user_id IS NOT NULL
             GROUP BY m.user_id, u.first_name, u.last_name, u.username
@@ -1318,6 +1672,7 @@ async fn build_daily_summary_html(
         )
         .bind(chat_id)
         .bind(day_start_utc)
+        .bind(day_end_utc)
         .fetch_all(pool)
         .await?;
 
@@ -1355,6 +1710,7 @@ async fn build_daily_summary_html(
             LEFT JOIN users u ON u.user_id = rl.target_id
             WHERE rl.chat_id = $1
               AND rl.created_at >= $2
+              AND rl.created_at < $3
               AND rl.delta > 0
             GROUP BY rl.target_id, u.first_name, u.last_name, u.username
             ORDER BY cnt DESC, rl.target_id ASC
@@ -1363,6 +1719,7 @@ async fn build_daily_summary_html(
         )
         .bind(chat_id)
         .bind(day_start_utc)
+        .bind(day_end_utc)
         .fetch_all(pool)
         .await?;
 
@@ -1388,10 +1745,12 @@ async fn build_daily_summary_html(
             JOIN sticker_packs sp ON sp.id = spi.pack_id
             WHERE sp.chat_id = $1
               AND spi.created_at >= $2
+              AND spi.created_at < $3
             "#,
         )
         .bind(chat_id)
         .bind(day_start_utc)
+        .bind(day_end_utc)
         .fetch_one(pool)
         .await?;
         if saved_quotes > 0 {

@@ -161,6 +161,10 @@ jobs:
           VPS_DEPLOY_DIR: ${{ vars.VPS_DEPLOY_DIR || '/opt/slovobot-pro' }}
           IMAGE_REF: ${{ needs.verify-release.outputs.image_ref }}
         run: |
+          if [[ ! "${VPS_DEPLOY_DIR}" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::Invalid VPS_DEPLOY_DIR path: ${VPS_DEPLOY_DIR}"
+            exit 1
+          fi
           SSH_OPTS=(-i ~/.ssh/deploy_key -p "${VPS_PORT}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o ConnectTimeout=15)
           # Buffer the remote script into a private temp file before running it with </dev/null
           # so child commands (like `docker compose exec -T` in backup-postgres.sh) cannot consume
@@ -182,18 +186,15 @@ jobs:
 
           # 1. Record current running image for rollback
           PREV_IMAGE=""
-          if docker compose -f compose.prod.yml ps -q bot </dev/null 2>/dev/null | grep -q .; then
-            PREV_IMAGE="$(docker inspect --format '{{.Config.Image}}' "$(docker compose -f compose.prod.yml ps -q bot </dev/null)" 2>/dev/null || true)"
+          if SLOVOBOT_IMAGE="${IMAGE_REF}" docker compose -f compose.prod.yml ps -q bot </dev/null 2>/dev/null | grep -q .; then
+            PREV_IMAGE="$(docker inspect --format '{{.Config.Image}}' "$(SLOVOBOT_IMAGE="${IMAGE_REF}" docker compose -f compose.prod.yml ps -q bot </dev/null)" 2>/dev/null || true)"
             if [ -n "${PREV_IMAGE}" ]; then
               printf '%s\n' "${PREV_IMAGE}" > .last_good_image
             fi
           fi
 
-          # 2. Ensure Postgres is running, record highest pre-deploy migration version, and take backup
+          # 2. Ensure Postgres is running and take pre-deploy backup
           SLOVOBOT_IMAGE="${IMAGE_REF}" docker compose -f compose.prod.yml up -d postgres </dev/null
-          PRE_MIGRATION_VER="$(docker compose -f compose.prod.yml exec -T postgres \
-            sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -tAc "SELECT COALESCE(MAX(version), 0) FROM _sqlx_migrations"' \
-            </dev/null 2>/dev/null | tr -d '[:space:]' || echo 0)"
           COMPOSE_FILE=compose.prod.yml ./deploy/backup-postgres.sh </dev/null
 
           # 3. Pull exact immutable image digest
@@ -208,7 +209,7 @@ jobs:
           for _ in $(seq 1 15); do
             if curl -fsS --max-time 3 http://127.0.0.1:9095/readyz >/dev/null 2>&1; then
               sleep 2
-              BOT_CID="$(docker compose -f compose.prod.yml ps -q bot </dev/null 2>/dev/null || true)"
+              BOT_CID="$(SLOVOBOT_IMAGE="${IMAGE_REF}" docker compose -f compose.prod.yml ps -q bot </dev/null 2>/dev/null || true)"
               if [ -n "${BOT_CID}" ] \
                 && [ "$(docker inspect --format '{{.State.Running}}' "${BOT_CID}" 2>/dev/null || true)" = "true" ] \
                 && [ "$(docker inspect --format '{{.Config.Image}}' "${BOT_CID}" 2>/dev/null || true)" = "${IMAGE_REF}" ] \
@@ -222,37 +223,37 @@ jobs:
 
           if [ "${ok}" -ne 1 ]; then
             echo "ERROR: new container failed /readyz check; dumping recent logs" >&2
-            docker compose -f compose.prod.yml logs --tail=80 bot </dev/null >&2 || true
+            SLOVOBOT_IMAGE="${IMAGE_REF}" docker compose -f compose.prod.yml logs --tail=80 bot </dev/null >&2 || true
             if [ -n "${PREV_IMAGE}" ]; then
               echo "Rolling back to ${PREV_IMAGE}" >&2
               SLOVOBOT_IMAGE="${PREV_IMAGE}" docker compose -f compose.prod.yml stop bot </dev/null || true
               if [ -f compose.prod.yml.prev ]; then
                 mv compose.prod.yml.prev compose.prod.yml
               fi
-              # Additive migrations applied by the failed release are idempotent (IF NOT EXISTS),
-              # so removing their _sqlx_migrations rows lets older binaries without ignore_missing
-              # start cleanly on rollback and lets the next upgrade re-apply them cleanly.
-              if [[ "${PRE_MIGRATION_VER:-0}" =~ ^[0-9]+$ ]] && [ "${PRE_MIGRATION_VER:-0}" -gt 0 ]; then
-                if ! docker compose -f compose.prod.yml exec -T postgres \
-                  sh -c "psql -U \"\$POSTGRES_USER\" -d \"\$POSTGRES_DB\" -c \"DELETE FROM _sqlx_migrations WHERE version > ${PRE_MIGRATION_VER};\"" \
-                  </dev/null >&2; then
-                  echo "WARNING: failed to remove failed-release rows from _sqlx_migrations during rollback" >&2
-                fi
-              fi
+              # Migrations follow forward-only expand/contract discipline and `sqlx::migrate!()`
+              # runs with `ignore_missing = true` since v1.3.0, so rollback only restores the
+              # previous binary and compose file without mutating `_sqlx_migrations`.
               SLOVOBOT_IMAGE="${PREV_IMAGE}" docker compose -f compose.prod.yml up -d --no-deps bot </dev/null
               rb_ok=0
-              for _ in $(seq 1 10); do
-                if curl -fsS --max-time 3 http://127.0.0.1:9095/healthz >/dev/null 2>&1; then
-                  rb_ok=1
-                  break
+              for _ in $(seq 1 15); do
+                if curl -fsS --max-time 3 http://127.0.0.1:9095/readyz >/dev/null 2>&1; then
+                  sleep 2
+                  RB_CID="$(SLOVOBOT_IMAGE="${PREV_IMAGE}" docker compose -f compose.prod.yml ps -q bot </dev/null 2>/dev/null || true)"
+                  if [ -n "${RB_CID}" ] \
+                    && [ "$(docker inspect --format '{{.State.Running}}' "${RB_CID}" 2>/dev/null || true)" = "true" ] \
+                    && [ "$(docker inspect --format '{{.Config.Image}}' "${RB_CID}" 2>/dev/null || true)" = "${PREV_IMAGE}" ] \
+                    && curl -fsS --max-time 3 http://127.0.0.1:9095/readyz >/dev/null 2>&1; then
+                    rb_ok=1
+                    break
+                  fi
                 fi
                 sleep 3
               done
               if [ "${rb_ok}" -ne 1 ]; then
-                echo "CRITICAL: rollback container ${PREV_IMAGE} failed /healthz check" >&2
-                docker compose -f compose.prod.yml logs --tail=60 bot </dev/null >&2 || true
+                echo "CRITICAL: rollback container ${PREV_IMAGE} failed /readyz check" >&2
+                SLOVOBOT_IMAGE="${PREV_IMAGE}" docker compose -f compose.prod.yml logs --tail=60 bot </dev/null >&2 || true
               else
-                echo "Rollback verified healthy: ${PREV_IMAGE}" >&2
+                echo "Rollback verified healthy (/readyz): ${PREV_IMAGE}" >&2
               fi
             fi
             exit 1

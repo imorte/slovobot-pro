@@ -43,6 +43,87 @@ use slovobot_pro::render::assets::AssetCache;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+#[derive(Debug, PartialEq, Eq)]
+enum CliAction {
+    RunBot,
+    Version,
+    Healthcheck,
+    RegenerateSummaries {
+        target_date: chrono::NaiveDate,
+        chat_id: Option<i64>,
+    },
+}
+
+fn parse_cli_args<I>(args: I) -> Result<CliAction>
+where
+    I: IntoIterator<Item = std::ffi::OsString>,
+{
+    let mut healthcheck = false;
+    let mut regenerate_summaries: Option<chrono::NaiveDate> = None;
+    let mut regenerate_chat_id: Option<i64> = None;
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        let Some(s) = arg.to_str() else {
+            anyhow::bail!("non-UTF-8 CLI argument");
+        };
+        if s == "--version" || s == "-V" {
+            return Ok(CliAction::Version);
+        }
+        if s == "--healthcheck" {
+            healthcheck = true;
+            continue;
+        }
+        if s == "--regenerate-summaries" {
+            let val = iter
+                .next()
+                .context("--regenerate-summaries requires YYYY-MM-DD date")?;
+            let val_str = val
+                .to_str()
+                .context("--regenerate-summaries date must be valid UTF-8")?;
+            regenerate_summaries = Some(
+                chrono::NaiveDate::parse_from_str(val_str, "%Y-%m-%d")
+                    .context("invalid --regenerate-summaries date (expected YYYY-MM-DD)")?,
+            );
+            continue;
+        }
+        if let Some(date_str) = s.strip_prefix("--regenerate-summaries=") {
+            regenerate_summaries = Some(
+                chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
+                    .context("invalid --regenerate-summaries date (expected YYYY-MM-DD)")?,
+            );
+            continue;
+        }
+        if s == "--chat-id" {
+            let val = iter.next().context("--chat-id requires integer chat ID")?;
+            let val_str = val.to_str().context("--chat-id must be valid UTF-8")?;
+            regenerate_chat_id = Some(val_str.parse::<i64>().context("invalid --chat-id")?);
+            continue;
+        }
+        if let Some(id_str) = s.strip_prefix("--chat-id=") {
+            regenerate_chat_id = Some(id_str.parse::<i64>().context("invalid --chat-id")?);
+            continue;
+        }
+        anyhow::bail!("unrecognized CLI argument: {s}");
+    }
+
+    if healthcheck && (regenerate_summaries.is_some() || regenerate_chat_id.is_some()) {
+        anyhow::bail!("--healthcheck cannot be combined with --regenerate-summaries or --chat-id");
+    }
+    if regenerate_chat_id.is_some() && regenerate_summaries.is_none() {
+        anyhow::bail!("--chat-id requires --regenerate-summaries=YYYY-MM-DD");
+    }
+    if healthcheck {
+        return Ok(CliAction::Healthcheck);
+    }
+    if let Some(target_date) = regenerate_summaries {
+        return Ok(CliAction::RegenerateSummaries {
+            target_date,
+            chat_id: regenerate_chat_id,
+        });
+    }
+    Ok(CliAction::RunBot)
+}
+
 fn main() -> Result<()> {
     std::panic::set_hook(Box::new(|info| {
         let payload = info.payload();
@@ -63,15 +144,12 @@ fn main() -> Result<()> {
         });
         let _ = writeln!(std::io::stderr().lock(), "{record}");
     }));
-    let mut healthcheck = false;
-    // Skip argv[0]. The remaining arguments are compared only with these fixed switches.
+    // Skip argv[0]. Any unrecognized or malformed argument fails closed before starting the bot.
     // nosemgrep: rust.lang.security.args-os.args-os
-    for arg in std::env::args_os().skip(1) {
-        if arg == "--version" || arg == "-V" {
-            println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
-            return Ok(());
-        }
-        healthcheck |= arg == "--healthcheck";
+    let action = parse_cli_args(std::env::args_os().skip(1))?;
+    if action == CliAction::Version {
+        println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+        return Ok(());
     }
 
     let workers = std::thread::available_parallelism()
@@ -86,11 +164,30 @@ fn main() -> Result<()> {
         .build()
         .context("failed to build Tokio runtime")?;
 
-    rt.block_on(async_main(healthcheck))
+    rt.block_on(async_main(action))
 }
 
-async fn async_main(healthcheck: bool) -> Result<()> {
-    if healthcheck {
+fn build_llm_http_client(llm_cfg: &slovobot_pro::config::LlmConfig) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_secs(10))
+        .pool_idle_timeout(Duration::from_secs(60))
+        .pool_max_idle_per_host(4);
+    if let Some(proxy_url) = llm_cfg
+        .proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        builder = builder
+            .proxy(reqwest::Proxy::all(proxy_url).context("invalid LLM_PROXY / llm.proxy URL")?);
+    }
+    builder.build().context("failed to build LLM HTTP client")
+}
+
+async fn async_main(action: CliAction) -> Result<()> {
+    if action == CliAction::Healthcheck {
         let bind = std::env::var("METRICS_BIND").unwrap_or_else(|_| "127.0.0.1:9095".to_owned());
         return run_healthcheck_probe(&bind).await;
     }
@@ -117,6 +214,47 @@ async fn async_main(healthcheck: bool) -> Result<()> {
     let cfg = Arc::new(cfg);
 
     let db = Database::connect_and_migrate(&cfg.database).await?;
+
+    if let CliAction::RegenerateSummaries {
+        target_date,
+        chat_id: regenerate_chat_id,
+    } = action
+    {
+        let llm_http = build_llm_http_client(&cfg.llm)?;
+        let ai_cost =
+            slovobot_pro::db::llm_cost::LlmCostTracker::load(db.pool(), cfg.llm.daily_budget_usd)
+                .await;
+        let openai_oauth = cfg
+            .summary
+            .enabled
+            .then(|| cfg.summary.openai_oauth_file.clone())
+            .flatten()
+            .map(|path| {
+                slovobot_pro::features::ai_summary::OpenAiOAuthStore::new(
+                    path,
+                    cfg.summary.openai_proxy.as_deref(),
+                )
+            });
+        let reports = slovobot_pro::bot::schedulers::regenerate_daily_summaries_silent(
+            db.pool(),
+            &llm_http,
+            openai_oauth.as_ref(),
+            &ai_cost,
+            &cfg,
+            target_date,
+            regenerate_chat_id,
+        )
+        .await?;
+        for rep in &reports {
+            println!("{}", serde_json::to_string(rep)?);
+        }
+        db.pool().close().await;
+        if let Some(handle) = otel_handle {
+            handle.shutdown(Duration::from_secs(3)).await;
+        }
+        return Ok(());
+    }
+
     let db_pool_for_shutdown = db.pool().clone();
 
     // Bind /livez, /healthz, /readyz, /metrics before one-time startup maintenance
@@ -190,26 +328,7 @@ async fn async_main(healthcheck: bool) -> Result<()> {
 
     // Dedicated LLM client with redirects disabled so Bearer credentials are never forwarded
     #[cfg(feature = "fun")]
-    let llm_http = {
-        let mut builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .tcp_nodelay(true)
-            .connect_timeout(Duration::from_secs(10))
-            .pool_idle_timeout(Duration::from_secs(60))
-            .pool_max_idle_per_host(4);
-        if let Some(proxy_url) = cfg
-            .llm
-            .proxy
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            builder = builder.proxy(
-                reqwest::Proxy::all(proxy_url).context("invalid LLM_PROXY / llm.proxy URL")?,
-            );
-        }
-        builder.build().context("failed to build LLM HTTP client")?
-    };
+    let llm_http = build_llm_http_client(&cfg.llm)?;
 
     let me = bot
         .get_me()
@@ -1090,5 +1209,56 @@ fn redact_proxy_url(raw: &str) -> String {
             u.to_string()
         }
         Err(_) => "<redacted-proxy>".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn os(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn parse_cli_args_accepts_known_switches_and_rejects_typos() {
+        assert_eq!(parse_cli_args(os(&[])).unwrap(), CliAction::RunBot);
+        assert_eq!(
+            parse_cli_args(os(&["--version"])).unwrap(),
+            CliAction::Version
+        );
+        assert_eq!(
+            parse_cli_args(os(&["--healthcheck"])).unwrap(),
+            CliAction::Healthcheck
+        );
+        assert_eq!(
+            parse_cli_args(os(&["--regenerate-summaries=2026-12-19"])).unwrap(),
+            CliAction::RegenerateSummaries {
+                target_date: chrono::NaiveDate::from_ymd_opt(2026, 12, 19).unwrap(),
+                chat_id: None,
+            }
+        );
+        assert_eq!(
+            parse_cli_args(os(&[
+                "--regenerate-summaries",
+                "2026-12-19",
+                "--chat-id=-10012345"
+            ]))
+            .unwrap(),
+            CliAction::RegenerateSummaries {
+                target_date: chrono::NaiveDate::from_ymd_opt(2026, 12, 19).unwrap(),
+                chat_id: Some(-10_012_345),
+            }
+        );
+
+        // Fail-closed on typos, unknown flags, standalone --chat-id, and conflicting switches.
+        assert!(parse_cli_args(os(&["--regenerate-summary=2026-12-19"])).is_err());
+        assert!(parse_cli_args(os(&["--unknown-flag"])).is_err());
+        assert!(parse_cli_args(os(&["--chat-id=-10012345"])).is_err());
+        assert!(
+            parse_cli_args(os(&["--healthcheck", "--regenerate-summaries=2026-12-19"])).is_err()
+        );
+        assert!(parse_cli_args(os(&["--regenerate-summaries=not-a-date"])).is_err());
     }
 }

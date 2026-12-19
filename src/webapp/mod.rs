@@ -136,13 +136,21 @@ async fn telegram_webhook_handler(
     if !auth::ct_eq(provided.as_bytes(), &wh.secret) {
         return StatusCode::FORBIDDEN;
     }
-    let update = match tg_raw::parse_update_tolerant(raw_update) {
+    let mut update = match tg_raw::parse_update_tolerant(raw_update.clone()) {
         Ok(u) => u,
         Err(err) => {
             tracing::warn!(error = %err, "failed to parse incoming Telegram webhook update");
             return StatusCode::OK;
         }
     };
+    // `teloxide_core::types::UpdateKind`'s serde impl leaves `UpdateKind::Error` empty
+    // (only `getUpdates` fills it); preserve raw JSON so Bot API 10.x updates like `guest_message`
+    // work identically over webhooks.
+    if let teloxide::types::UpdateKind::Error(ref mut v) = update.kind
+        && v.as_object().is_none_or(|m| m.is_empty())
+    {
+        *v = raw_update;
+    }
     if wh.seen_updates.contains_key(&update.id.0) {
         return StatusCode::OK;
     }

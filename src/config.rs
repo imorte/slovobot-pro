@@ -1031,6 +1031,20 @@ impl AppConfig {
             self.llm.daily_budget_usd.is_finite() && self.llm.daily_budget_usd >= 0.0,
             "llm.daily_budget_usd must be a non-negative finite number"
         );
+        if let Some(proxy_url) = self
+            .summary
+            .proxy
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            reqwest::Proxy::all(proxy_url).map_err(|err| {
+                anyhow::anyhow!(
+                    "invalid SUMMARY_PROXY / summary.proxy URL: {}",
+                    err.without_url()
+                )
+            })?;
+        }
         anyhow::ensure!(
             self.telegram.gif_batch_cleanup_secs < 48 * 60 * 60,
             "telegram.gif_batch_cleanup_secs must be less than 48 hours"
@@ -1451,5 +1465,16 @@ mod tests {
         let with_userinfo = format!("http://{}:{}@127.0.0.1:8081", "demo", "value");
         assert!(validate_http_url("telegram.api_url", &with_userinfo).is_err());
         assert!(validate_http_url("telegram.api_url", "not a url").is_err());
+    }
+
+    #[test]
+    fn config_example_toml_parses_cleanly() {
+        let raw = include_str!("../config.example.toml");
+        let parsed: AppConfig =
+            toml::from_str(raw).expect("config.example.toml must parse into AppConfig");
+        assert_eq!(parsed.llm.model, "glm-5.3");
+        assert!(!parsed.summary.enabled);
+        assert_eq!(parsed.summary.fallback_model, "glm-5.3");
+        assert!(!parsed.webapp.enabled);
     }
 }

@@ -1717,14 +1717,17 @@ fn parse_codex_sse(raw: &str) -> SseParseResult {
 // Вызовы провайдеров
 // ---------------------------------------------------------------------------
 
+const SUMMARY_HTTP_USER_AGENT: &str = concat!("slovobot-pro/", env!("CARGO_PKG_VERSION"));
+
 /// Direct client for Stage 1 OpenAI-compatible summary calls (e.g. Gemini):
-/// built with `.no_proxy()` and `.redirect(Policy::none())` so Stage 1 does not
-/// inherit `LLM_PROXY` or ambient `HTTPS_PROXY` environment variables.
+/// built with `.no_proxy()`, explicit `User-Agent`, and `.redirect(Policy::none())` so Stage 1
+/// does not inherit `LLM_PROXY` or ambient `HTTPS_PROXY` environment variables.
 fn summary_direct_http() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .no_proxy()
+            .user_agent(SUMMARY_HTTP_USER_AGENT)
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .build()
@@ -1754,6 +1757,7 @@ fn resolve_summary_stage1_client(proxy: Option<&str>) -> Result<reqwest::Client,
     })?;
     let client = reqwest::Client::builder()
         .proxy(p)
+        .user_agent(SUMMARY_HTTP_USER_AGENT)
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .build()
@@ -2118,6 +2122,7 @@ async fn load_chat_messages(
     pool: &PgPool,
     chat_id: i64,
     day_start_utc: DateTime<Utc>,
+    day_end_utc: DateTime<Utc>,
 ) -> Result<Vec<RichSummaryRow>, String> {
     let mut rows = sqlx::query_as::<_, SummaryDbRow>(
         r#"
@@ -2164,6 +2169,7 @@ async fn load_chat_messages(
         LEFT JOIN users ru ON ru.user_id = rp.user_id
         WHERE m.chat_id = $1
           AND m.created_at >= $2
+          AND m.created_at < $3
           AND NOT m.migrated_history
           AND m.text_redacted IS NOT TRUE
           AND (u.is_bot IS NULL OR u.is_bot = FALSE)
@@ -2175,6 +2181,7 @@ async fn load_chat_messages(
                   WHERE ch.chat_id = m.chat_id
                     AND ch.reply_to_message_id = m.message_id
                     AND ch.created_at >= $2
+                    AND ch.created_at < $3
               ))
           )
         ORDER BY m.created_at DESC, m.message_id DESC
@@ -2183,6 +2190,7 @@ async fn load_chat_messages(
     )
     .bind(chat_id)
     .bind(day_start_utc)
+    .bind(day_end_utc)
     .fetch_all(pool)
     .await
     .map_err(|e| format!("load messages: {e}"))?;
@@ -2306,6 +2314,7 @@ pub async fn generate_daily_ai_summary(
     chat_id: i64,
     local_date: NaiveDate,
     day_start_utc: DateTime<Utc>,
+    day_end_utc: DateTime<Utc>,
     tz_offset_secs: i32,
 ) -> AiSummaryResult {
     let span = info_span!(
@@ -2328,6 +2337,7 @@ pub async fn generate_daily_ai_summary(
             chat_id,
             local_date,
             day_start_utc,
+            day_end_utc,
             tz_offset_secs,
         )
         .await;
@@ -2356,6 +2366,7 @@ async fn generate_daily_ai_summary_inner(
     chat_id: i64,
     local_date: NaiveDate,
     day_start_utc: DateTime<Utc>,
+    day_end_utc: DateTime<Utc>,
     tz_offset_secs: i32,
 ) -> AiSummaryResult {
     let started = Instant::now();
@@ -2363,7 +2374,7 @@ async fn generate_daily_ai_summary_inner(
     let mut oauth_needs_relogin = false;
 
     // 1. Сообщения чата за сутки.
-    let db_rows = match load_chat_messages(pool, chat_id, day_start_utc).await {
+    let db_rows = match load_chat_messages(pool, chat_id, day_start_utc, day_end_utc).await {
         Ok(rows) => rows,
         Err(e) => {
             warn!(error = %e, "ai summary: failed to load chat messages");

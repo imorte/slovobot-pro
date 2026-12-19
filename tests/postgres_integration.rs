@@ -3383,3 +3383,431 @@ async fn daily_games_postgres_integration() {
     assert_eq!(migrated_records.total_rolls, 2);
     assert_eq!(migrated_records.top_combos[0].combos, 1);
 }
+
+#[tokio::test]
+async fn llm_cost_quota_and_kpi_migration_0031_end_to_end() {
+    use chrono::NaiveDate;
+    use slovobot_pro::db::llm_cost::{
+        LlmCallUsage, LlmCostTracker, QUOTA_SCOPE_CHAT, QUOTA_SCOPE_USER, month_start,
+        prune_old_quota_and_cost_rows, record_llm_call, record_quota_denial, refresh_bot_kpi_daily,
+        refund_quota, try_reserve_quota,
+    };
+
+    let Some(db) = maybe_test_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let old_chat_id = -1_009_931_001_i64;
+    let new_chat_id = -1_009_931_002_i64;
+    let test_user_id = 993_1001i64;
+    let today = Utc::now().date_naive();
+    let future_day = NaiveDate::from_ymd_opt(2099, 1, 15).unwrap();
+    let stale_day = NaiveDate::from_ymd_opt(2020, 1, 1).unwrap();
+    let test_model = "test-metered-0031";
+
+    // Clean any leftover test rows first.
+    sqlx::query(
+        "DELETE FROM public.ai_quota_usage WHERE scope_id IN ($1, $2, $3) OR day IN ($4, $5)",
+    )
+    .bind(old_chat_id)
+    .bind(new_chat_id)
+    .bind(test_user_id)
+    .bind(future_day)
+    .bind(stale_day)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM analytics.llm_usage_chat_monthly WHERE chat_id IN ($1, $2)")
+        .bind(old_chat_id)
+        .bind(new_chat_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM analytics.llm_usage_daily WHERE model = $1 OR day = $2")
+        .bind(test_model)
+        .bind(future_day)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM analytics.llm_price WHERE model = $1")
+        .bind(test_model)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM analytics.bot_kpi_daily WHERE day = $1")
+        .bind(future_day)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM chats WHERE chat_id IN ($1, $2)")
+        .bind(old_chat_id)
+        .bind(new_chat_id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    archive::upsert_chat(
+        pool,
+        old_chat_id,
+        "group",
+        Some("Cost Old"),
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    archive::upsert_chat(
+        pool,
+        new_chat_id,
+        "supergroup",
+        Some("Cost New"),
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+
+    // 1. Atomic concurrent quota reservation: 6 concurrent callers against limit=3 -> strictly 3 win.
+    let mut futs = Vec::new();
+    for _ in 0..6 {
+        futs.push(try_reserve_quota(
+            pool,
+            future_day,
+            QUOTA_SCOPE_CHAT,
+            old_chat_id,
+            "ia",
+            3,
+        ));
+    }
+    let results = futures_util::future::join_all(futs).await;
+    let allowed = results.into_iter().filter(|r| *r.as_ref().unwrap()).count();
+    assert_eq!(allowed, 3, "exactly 3 concurrent reservations must succeed");
+
+    record_quota_denial(pool, future_day, QUOTA_SCOPE_CHAT, old_chat_id, "ia")
+        .await
+        .unwrap();
+    record_quota_denial(pool, future_day, QUOTA_SCOPE_USER, test_user_id, "ia")
+        .await
+        .unwrap();
+
+    // Refund restores 1 slot cleanly and allows exactly 1 more reservation.
+    refund_quota(pool, future_day, QUOTA_SCOPE_CHAT, old_chat_id, "ia").await;
+    assert!(
+        try_reserve_quota(pool, future_day, QUOTA_SCOPE_CHAT, old_chat_id, "ia", 3)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !try_reserve_quota(pool, future_day, QUOTA_SCOPE_CHAT, old_chat_id, "ia", 3)
+            .await
+            .unwrap()
+    );
+
+    // 2. Seed a metered test price and record metered + subscription calls; verify persistence across reload.
+    sqlx::query(
+        "INSERT INTO analytics.llm_price (provider, model, valid_from, billing, in_usd_mtok, out_usd_mtok)
+         VALUES ('zai', $1, '2026-01-01', 'metered', 1000.0, 1000.0)",
+    )
+    .bind(test_model)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let tracker = LlmCostTracker::load(pool, 0.005).await;
+    record_llm_call(
+        pool,
+        &tracker,
+        LlmCallUsage {
+            day: today,
+            chat_id: old_chat_id,
+            feature: "ia",
+            provider: "zai",
+            model: test_model,
+            outcome: "ok",
+            plan: "free",
+            input_tokens: 6_000,
+            cached_tokens: 0,
+            output_tokens: 0,
+            latency_ms: 420,
+        },
+    )
+    .await
+    .unwrap();
+    record_llm_call(
+        pool,
+        &tracker,
+        LlmCallUsage {
+            day: future_day,
+            chat_id: old_chat_id,
+            feature: "summary",
+            provider: "zai",
+            model: "glm-5.3",
+            outcome: "ok",
+            plan: "free",
+            input_tokens: 2_000,
+            cached_tokens: 0,
+            output_tokens: 500,
+            latency_ms: 1500,
+        },
+    )
+    .await
+    .unwrap();
+
+    let (sub_shadow, sub_cash): (i64, i64) = sqlx::query_as(
+        "SELECT shadow_cost_musd, cash_cost_musd FROM analytics.llm_usage_daily
+         WHERE day = $1 AND provider = 'zai' AND model = 'glm-5.3'",
+    )
+    .bind(future_day)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(sub_shadow > 0, "subscription call must track shadow cost");
+    assert_eq!(sub_cash, 0, "subscription call must have zero cash cost");
+
+    // Simulated restart: fresh LlmCostTracker::load must hydrate today's metered spend from Postgres.
+    let reloaded = LlmCostTracker::load(pool, 0.005).await;
+    assert!(
+        reloaded.is_budget_exceeded_for(today, "zai", test_model),
+        "metered spend above budget must stay blocked after reload"
+    );
+    assert!(
+        !reloaded.is_budget_exceeded_for(today, "zai", "glm-5.3"),
+        "subscription model must never be blocked by metered cash budget"
+    );
+
+    // 3. Chat migration moves chat-scoped ai_quota_usage (scope=1) and llm_usage_chat_monthly.
+    archive::migrate_chat_id(pool, old_chat_id, new_chat_id, 4)
+        .await
+        .unwrap();
+    let migrated_used: i32 = sqlx::query_scalar(
+        "SELECT used FROM public.ai_quota_usage WHERE day = $1 AND scope = $2 AND scope_id = $3 AND feature = 'ia'",
+    )
+    .bind(future_day)
+    .bind(QUOTA_SCOPE_CHAT)
+    .bind(new_chat_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(migrated_used, 3);
+    let migrated_monthly: i32 = sqlx::query_scalar(
+        "SELECT requests FROM analytics.llm_usage_chat_monthly WHERE month = $1 AND chat_id = $2 AND feature = 'summary'",
+    )
+    .bind(month_start(future_day))
+    .bind(new_chat_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(migrated_monthly, 1);
+
+    // 4. Daily KPI refresh and retention pruning.
+    refresh_bot_kpi_daily(pool, future_day).await.unwrap();
+    let kpi_denied_chats: i32 =
+        sqlx::query_scalar("SELECT quota_denied_chats FROM analytics.bot_kpi_daily WHERE day = $1")
+            .bind(future_day)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(kpi_denied_chats >= 1);
+
+    assert!(
+        try_reserve_quota(pool, stale_day, QUOTA_SCOPE_CHAT, new_chat_id, "ia", 5)
+            .await
+            .unwrap()
+    );
+    let (pruned_quota, _) = prune_old_quota_and_cost_rows(pool).await.unwrap();
+    assert!(pruned_quota >= 1, "stale 2020 quota row must be pruned");
+
+    // Cleanup synthetic test records so other tests see a clean state.
+    sqlx::query("DELETE FROM public.ai_quota_usage WHERE scope_id IN ($1, $2, $3) OR day = $4")
+        .bind(old_chat_id)
+        .bind(new_chat_id)
+        .bind(test_user_id)
+        .bind(future_day)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM analytics.llm_usage_chat_monthly WHERE chat_id IN ($1, $2)")
+        .bind(old_chat_id)
+        .bind(new_chat_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM analytics.llm_usage_daily WHERE model = $1 OR day = $2")
+        .bind(test_model)
+        .bind(future_day)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM analytics.llm_price WHERE model = $1")
+        .bind(test_model)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM analytics.bot_kpi_daily WHERE day = $1")
+        .bind(future_day)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM chats WHERE chat_id IN ($1, $2)")
+        .bind(old_chat_id)
+        .bind(new_chat_id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn profanity_stats_migration_0030_and_backfill_end_to_end() {
+    use slovobot_pro::db::profanity::{
+        ProfanitySort, get_chat_daily_profanity_highlights, get_chat_profanity_leaderboard,
+        run_profanity_backfill_once,
+    };
+    use slovobot_pro::db::stats::StatsPeriod;
+
+    let Some(db) = maybe_test_db().await else {
+        return;
+    };
+    let pool = db.pool();
+    let chat_id = -1_009_930_001_i64;
+    let swearer_id = 993_0001i64;
+    let clean_id = 993_0002i64;
+    let bot_id = 993_0003i64;
+    let now = Utc::now();
+
+    sqlx::query("DELETE FROM chats WHERE chat_id = $1")
+        .bind(chat_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM users WHERE user_id IN ($1, $2, $3)")
+        .bind(swearer_id)
+        .bind(clean_id)
+        .bind(bot_id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    archive::upsert_chat(
+        pool,
+        chat_id,
+        "supergroup",
+        Some("Mat Backfill Chat"),
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    archive::upsert_user(pool, swearer_id, Some("swearer"), "Сапожник", None, false)
+        .await
+        .unwrap();
+    archive::upsert_user(pool, clean_id, Some("saint"), "Святой", None, false)
+        .await
+        .unwrap();
+    archive::upsert_user(pool, bot_id, Some("testbot"), "Бот", None, true)
+        .await
+        .unwrap();
+
+    // Insert historical messages with swear_counted = FALSE (simulating pre-0030 archive).
+    let rows = [
+        (
+            1i32,
+            swearer_id,
+            "ну блядь пиздец какая история получилась сегодня вечером",
+        ),
+        (
+            2,
+            swearer_id,
+            "опять хуйня какая-то приключилась на сервере вчера",
+        ),
+        (
+            3,
+            clean_id,
+            "отличный солнечный день программирование тестирование проверка стабильности",
+        ),
+        (
+            4,
+            clean_id,
+            "спокойная беседа без единого грубого выражения сегодня",
+        ),
+        (5, bot_id, "блядь бот не должен попадать в статистику"),
+    ];
+    for (msg_id, uid, text) in rows {
+        sqlx::query(
+            "INSERT INTO messages (chat_id, message_id, user_id, text, media_type, analytics_counted, swear_counted, created_at)
+             VALUES ($1, $2, $3, $4, 'text', TRUE, FALSE, $5)",
+        )
+        .bind(chat_id)
+        .bind(msg_id)
+        .bind(uid)
+        .bind(text)
+        .bind(now)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    // Reset backfill completion flag using the exact task name from src/db/profanity.rs
+    // so the worker processes our freshly inserted pre-0030 rows even on a reused test DB.
+    sqlx::query("DELETE FROM backfill_progress WHERE task_name = 'profanity_v1_11'")
+        .execute(pool)
+        .await
+        .unwrap();
+
+    run_profanity_backfill_once(pool, 4, None).await.unwrap();
+
+    let (swear_words, swear_msgs): (i64, i64) = sqlx::query_as(
+        "SELECT swear_count, swear_msg_count FROM user_chat_counters WHERE chat_id = $1 AND user_id = $2",
+    )
+    .bind(chat_id)
+    .bind(swearer_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(
+        swear_words >= 3 && swear_msgs == 2,
+        "expected >=3 swear words in 2 messages, got ({swear_words}, {swear_msgs})"
+    );
+
+    // Second run must be idempotent (swear_counted is now TRUE).
+    run_profanity_backfill_once(pool, 4, None).await.unwrap();
+    let swear_words_after: i64 = sqlx::query_scalar(
+        "SELECT swear_count FROM user_chat_counters WHERE chat_id = $1 AND user_id = $2",
+    )
+    .bind(chat_id)
+    .bind(swearer_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(swear_words_after, swear_words);
+
+    let board =
+        get_chat_profanity_leaderboard(pool, chat_id, StatsPeriod::Days7, ProfanitySort::Count, 10)
+            .await
+            .unwrap();
+    assert_eq!(board.total_swears, swear_words);
+    assert!(
+        board.rows.iter().all(|e| e.user_id != bot_id),
+        "bots must never appear in profanity leaderboard"
+    );
+
+    let hl = get_chat_daily_profanity_highlights(pool, chat_id, now.date_naive())
+        .await
+        .unwrap()
+        .expect("daily profanity highlight expected");
+    assert_eq!(hl.top_swearer.unwrap().0, "Сапожник");
+
+    sqlx::query("DELETE FROM chats WHERE chat_id = $1")
+        .bind(chat_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM users WHERE user_id IN ($1, $2, $3)")
+        .bind(swearer_id)
+        .bind(clean_id)
+        .bind(bot_id)
+        .execute(pool)
+        .await
+        .unwrap();
+}

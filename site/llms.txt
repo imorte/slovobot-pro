@@ -8,7 +8,7 @@ Slovobot (`websanya/slovobot-pro`, Telegram handle `@slovobot_pro_bot`) is an in
 
 ### Operational boundaries and non-goals
 
-- Current release is v1.10.0 (released 2026-12-19).
+- Current release is v1.11.0 (released 2026-12-20).
 - Self-hosting requires Docker Compose and PostgreSQL 18 or newer (PostgreSQL 19 Alpine is pinned by default).
 - Group statistics and multi-message `/q N` quotes require Group Privacy disabled in BotFather or administrator rights in the group.
 - Contact phone numbers and exact GPS coordinates are never stored; `/forget_me` erases a member's archived texts per chat, `/privacy` controls archiving, and `/cleanup` sets the auto-delete timer for noisy bot replies (45 seconds by default).
@@ -26,7 +26,7 @@ Slovobot (`websanya/slovobot-pro`, Telegram handle `@slovobot_pro_bot`) is an in
 - [GitHub repository](https://github.com/websanya/slovobot-pro): Rust source code, migrations, Dockerfile, and CI workflows under MIT.
 - [User Guide](https://github.com/websanya/slovobot-pro/blob/main/docs/USER_GUIDE.md): Full command walkthrough in Russian.
 - [Admin Guide](https://github.com/websanya/slovobot-pro/blob/main/docs/ADMIN_GUIDE.md): Telegram permissions, config.toml options, cooldowns, backups, and metrics.
-- [Changelog](https://github.com/websanya/slovobot-pro/blob/main/CHANGELOG.md): Release history up to v1.10.0.
+- [Changelog](https://github.com/websanya/slovobot-pro/blob/main/CHANGELOG.md): Release history up to v1.11.0.
 
 ## Related links
 
