@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{NaiveDate, Utc};
 use rand::RngExt;
 use rand::seq::SliceRandom;
 use teloxide::ApiError;
@@ -961,7 +961,29 @@ async fn deliver_roll_announcement(
     {
         match render_res {
             Ok(webp_bytes) => {
-                send_daily_badge_sticker(bot, state, chat_id, thread_id, webp_bytes).await;
+                if let Some((msg_id, file_id)) =
+                    send_daily_badge_sticker(bot, state, chat_id, thread_id, webp_bytes).await
+                {
+                    replace_previous_badge_messages(bot, state, chat_id, kind, record.roll_date)
+                        .await;
+                    if let Err(err) = db_daily::record_roll_badge(
+                        state.db.pool(),
+                        chat_id.0,
+                        kind,
+                        record.roll_date,
+                        false,
+                        msg_id,
+                        file_id.as_deref(),
+                    )
+                    .await
+                    {
+                        warn!(
+                            chat_id = chat_id.0,
+                            error = %err,
+                            "failed to record daily game badge sticker"
+                        );
+                    }
+                }
             }
             Err(err) => {
                 warn!(chat_id = chat_id.0, error = %err, "failed to render daily game badge sticker");
@@ -1002,7 +1024,35 @@ async fn deliver_roll_announcement(
         {
             match render_res {
                 Ok(webp_bytes) => {
-                    send_daily_badge_sticker(bot, state, chat_id, thread_id, webp_bytes).await;
+                    if let Some((msg_id, file_id)) =
+                        send_daily_badge_sticker(bot, state, chat_id, thread_id, webp_bytes).await
+                    {
+                        replace_previous_badge_messages(
+                            bot,
+                            state,
+                            chat_id,
+                            kind,
+                            record.roll_date,
+                        )
+                        .await;
+                        if let Err(err) = db_daily::record_roll_badge(
+                            state.db.pool(),
+                            chat_id.0,
+                            kind,
+                            record.roll_date,
+                            true,
+                            msg_id,
+                            file_id.as_deref(),
+                        )
+                        .await
+                        {
+                            warn!(
+                                chat_id = chat_id.0,
+                                error = %err,
+                                "failed to record daily game combo badge sticker"
+                            );
+                        }
+                    }
                 }
                 Err(err) => {
                     warn!(chat_id = chat_id.0, error = %err, "failed to render daily game combo badge sticker");
@@ -1099,13 +1149,15 @@ fn spawn_daily_badge_task(
     }))
 }
 
+/// Sends the winner badge sticker without scheduling 7-minute auto-cleanup (it lives until
+/// replaced by the next day's draw) and returns `(message_id, file_id)` for retention.
 async fn send_daily_badge_sticker(
     bot: &AppBot,
     state: &AppState,
     chat_id: ChatId,
     thread_id: Option<ThreadId>,
     webp_bytes: Vec<u8>,
-) {
+) -> Option<(i32, Option<String>)> {
     let started = Instant::now();
     let build = |tid: Option<ThreadId>, bytes: Vec<u8>| {
         let mut req = bot.send_sticker(
@@ -1129,14 +1181,52 @@ async fn send_daily_badge_sticker(
         .metrics
         .record_telegram_send_duration_ms(started.elapsed().as_millis() as u64);
     match res {
-        Ok(sent) => {
-            let _ =
-                schedule_content_message_cleanup(bot, state, chat_id, sent.id, None, Some(sent.id))
-                    .await;
-        }
+        Ok(sent) => Some((sent.id.0, sent.sticker().map(|s| s.file.id.0.clone()))),
         Err(err) => {
             state.metrics.record_telegram_error(&err);
             warn!(chat_id = chat_id.0, error = %err, "failed to send daily game badge sticker");
+            None
+        }
+    }
+}
+
+async fn replace_previous_badge_messages(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: ChatId,
+    kind: DailyGameKind,
+    roll_date: NaiveDate,
+) {
+    let old_ids = match db_daily::take_previous_badge_message_ids(
+        state.db.pool(),
+        chat_id.0,
+        kind,
+        roll_date,
+    )
+    .await
+    {
+        Ok(ids) => ids,
+        Err(err) => {
+            warn!(
+                chat_id = chat_id.0,
+                game_kind = kind.as_db(),
+                error = %err,
+                "failed to take previous daily badge message ids"
+            );
+            return;
+        }
+    };
+    for old_id in old_ids {
+        if let Err(err) = bot
+            .delete_message(chat_id, teloxide::types::MessageId(old_id))
+            .await
+        {
+            tracing::debug!(
+                chat_id = chat_id.0,
+                message_id = old_id,
+                error = %err,
+                "failed deleting previous daily badge sticker"
+            );
         }
     }
 }
@@ -1451,6 +1541,7 @@ pub(crate) async fn handle_daily_reg_callback(
     }
     let chat_id = msg.chat.id.0;
     let uid = q.from.id.0 as i64;
+    let thread_id = msg.thread_id;
     // Ensure user row exists before registering into daily_game_participants.
     let _ = crate::db::archive::upsert_user(
         state.db.pool(),
@@ -1462,6 +1553,7 @@ pub(crate) async fn handle_daily_reg_callback(
     )
     .await;
 
+    let mut resend_badge_file_ids: Vec<String> = Vec::new();
     let toast = match q.data.as_deref() {
         Some("dg:reg") => {
             let outcome = db_daily::register_participant(state.db.pool(), chat_id, uid).await?;
@@ -1484,13 +1576,183 @@ pub(crate) async fn handle_daily_reg_callback(
             }
             UnregisterOutcome::AlreadyUnregistered => "ℹ️ Вы уже вне списка розыгрышей.".to_owned(),
         },
+        Some("dg:badges") => match daily_badges_today(state.db.pool(), chat_id).await {
+            Ok(target_date) => {
+                if !claim_badge_resend_cooldown(chat_id, target_date) {
+                    "Бейджи дня уже отправлялись недавно, прокрутите чуть выше.".to_owned()
+                } else {
+                    match db_daily::list_date_badge_file_ids(state.db.pool(), chat_id, target_date)
+                        .await
+                    {
+                        Ok(ids) if ids.is_empty() => {
+                            release_badge_resend_cooldown(chat_id, target_date);
+                            "Сегодня бейджей еще не было.".to_owned()
+                        }
+                        Ok(ids) => {
+                            resend_badge_file_ids = ids;
+                            "Отправляю бейджи дня...".to_owned()
+                        }
+                        Err(err) => {
+                            release_badge_resend_cooldown(chat_id, target_date);
+                            warn!(chat_id, error = %err, "failed loading daily badges");
+                            "Не удалось загрузить бейджи дня.".to_owned()
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                warn!(chat_id, error = %err, "failed resolving daily badges date");
+                "Не удалось определить дату розыгрыша.".to_owned()
+            }
+        },
+        Some(d) if d.starts_with("dg:badges:") => {
+            let raw_date = &d["dg:badges:".len()..];
+            let target_date = match NaiveDate::parse_from_str(raw_date, "%Y-%m-%d") {
+                Ok(dt) => Ok(dt),
+                Err(_) => daily_badges_today(state.db.pool(), chat_id).await,
+            };
+            match target_date {
+                Ok(target_date) => {
+                    if !claim_badge_resend_cooldown(chat_id, target_date) {
+                        "Бейджи дня уже отправлялись недавно, прокрутите чуть выше.".to_owned()
+                    } else {
+                        match db_daily::list_date_badge_file_ids(
+                            state.db.pool(),
+                            chat_id,
+                            target_date,
+                        )
+                        .await
+                        {
+                            Ok(ids) if ids.is_empty() => {
+                                release_badge_resend_cooldown(chat_id, target_date);
+                                "Бейджей за эту дату еще не было.".to_owned()
+                            }
+                            Ok(ids) => {
+                                resend_badge_file_ids = ids;
+                                "Отправляю бейджи дня...".to_owned()
+                            }
+                            Err(err) => {
+                                release_badge_resend_cooldown(chat_id, target_date);
+                                warn!(chat_id, error = %err, "failed loading daily badges");
+                                "Не удалось загрузить бейджи дня.".to_owned()
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!(chat_id, error = %err, "failed resolving daily badges date");
+                    "Не удалось определить дату розыгрыша.".to_owned()
+                }
+            }
+        }
         _ => {
             let _ = bot.answer_callback_query(q.id.clone()).await;
             return Ok(());
         }
     };
     let _ = bot.answer_callback_query(q.id.clone()).text(toast).await;
+    if !resend_badge_file_ids.is_empty() {
+        resend_daily_badges(
+            bot,
+            state,
+            ChatId(chat_id),
+            thread_id,
+            resend_badge_file_ids,
+        )
+        .await;
+    }
     Ok(())
+}
+
+fn badge_resend_cooldown_cache() -> &'static moka::sync::Cache<(i64, NaiveDate), ()> {
+    static CACHE: std::sync::LazyLock<moka::sync::Cache<(i64, NaiveDate), ()>> =
+        std::sync::LazyLock::new(|| {
+            moka::sync::Cache::builder()
+                .max_capacity(4_096)
+                .time_to_live(Duration::from_secs(7 * 60))
+                .build()
+        });
+    &CACHE
+}
+
+fn claim_badge_resend_cooldown(chat_id: i64, date: NaiveDate) -> bool {
+    let mut claimed = false;
+    badge_resend_cooldown_cache()
+        .entry((chat_id, date))
+        .and_compute_with(|existing| {
+            if existing.is_some() {
+                moka::ops::compute::Op::Nop
+            } else {
+                claimed = true;
+                moka::ops::compute::Op::Put(())
+            }
+        });
+    claimed
+}
+
+fn release_badge_resend_cooldown(chat_id: i64, date: NaiveDate) {
+    badge_resend_cooldown_cache().invalidate(&(chat_id, date));
+}
+
+async fn daily_badges_today(pool: &sqlx::PgPool, chat_id: i64) -> AppResult<NaiveDate> {
+    let settings = db_daily::get_settings(pool, chat_id).await?;
+    sqlx::query_scalar::<_, NaiveDate>("SELECT ($1::timestamptz AT TIME ZONE $2)::date")
+        .bind(Utc::now())
+        .bind(settings.timezone.as_str())
+        .fetch_one(pool)
+        .await
+        .map_err(Into::into)
+}
+
+/// Re-sends stored badge stickers on demand; these copies ARE scheduled for 7-minute cleanup.
+async fn resend_daily_badges(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: ChatId,
+    thread_id: Option<ThreadId>,
+    file_ids: Vec<String>,
+) {
+    for fid in file_ids {
+        let build = |tid: Option<ThreadId>| {
+            let mut req = bot.send_sticker(
+                chat_id,
+                InputFile::file_id(teloxide::types::FileId(fid.clone())),
+            );
+            if let Some(t) = tid {
+                req = req.message_thread_id(t);
+            }
+            req
+        };
+        let sent = match build(thread_id).await {
+            Ok(m) => m,
+            Err(err) if thread_id.is_some() && is_thread_not_found(&err) => {
+                state.metrics.record_telegram_error(&err);
+                match build(None).await {
+                    Ok(m) => m,
+                    Err(retry_err) => {
+                        state.metrics.record_telegram_error(&retry_err);
+                        warn!(
+                            chat_id = chat_id.0,
+                            error = %retry_err,
+                            "failed re-sending daily badge sticker"
+                        );
+                        continue;
+                    }
+                }
+            }
+            Err(err) => {
+                state.metrics.record_telegram_error(&err);
+                warn!(
+                    chat_id = chat_id.0,
+                    error = %err,
+                    "failed re-sending daily badge sticker"
+                );
+                continue;
+            }
+        };
+        let _ = schedule_content_message_cleanup(bot, state, chat_id, sent.id, None, Some(sent.id))
+            .await;
+    }
 }
 
 fn build_stats_keyboard(
@@ -1535,7 +1797,8 @@ fn build_stats_keyboard(
         InlineKeyboardButton::callback("🙋 Участвовать", "dg:reg"),
         InlineKeyboardButton::callback("🚪 Выйти", "dg:unreg"),
     ];
-    InlineKeyboardMarkup::new(vec![game_row, period_row, reg_row])
+    let badges_row = vec![InlineKeyboardButton::callback("🏅 Бейджи дня", "dg:badges")];
+    InlineKeyboardMarkup::new(vec![game_row, period_row, reg_row, badges_row])
 }
 
 pub(super) async fn handle_day_settings_command(

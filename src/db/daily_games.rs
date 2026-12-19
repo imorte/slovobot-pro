@@ -1090,6 +1090,134 @@ pub async fn release_daily_roll_lease(
     Ok(())
 }
 
+/// Records the delivered badge sticker's Telegram message id and file id on the roll row.
+pub async fn record_roll_badge(
+    pool: &PgPool,
+    chat_id: i64,
+    kind: DailyGameKind,
+    roll_date: NaiveDate,
+    is_combo: bool,
+    message_id: i32,
+    file_id: Option<&str>,
+) -> AppResult<()> {
+    if is_combo {
+        sqlx::query(
+            r#"
+            UPDATE daily_game_rolls
+            SET combo_badge_message_id = $4,
+                combo_badge_file_id = $5
+            WHERE chat_id = $1 AND game_kind = $2 AND roll_date = $3
+            "#,
+        )
+        .bind(chat_id)
+        .bind(kind.as_db())
+        .bind(roll_date)
+        .bind(message_id)
+        .bind(file_id)
+        .execute(pool)
+        .await?;
+    } else {
+        sqlx::query(
+            r#"
+            UPDATE daily_game_rolls
+            SET badge_message_id = $4,
+                badge_file_id = $5
+            WHERE chat_id = $1 AND game_kind = $2 AND roll_date = $3
+            "#,
+        )
+        .bind(chat_id)
+        .bind(kind.as_db())
+        .bind(roll_date)
+        .bind(message_id)
+        .bind(file_id)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Atomically selects and clears stored badge message ids for earlier rolls of this game
+/// within the last 2 days (Telegram's 48h delete window).
+pub async fn take_previous_badge_message_ids(
+    pool: &PgPool,
+    chat_id: i64,
+    kind: DailyGameKind,
+    before_date: NaiveDate,
+) -> AppResult<Vec<i32>> {
+    let rows = sqlx::query_as::<_, (Option<i32>, Option<i32>)>(
+        r#"
+        WITH prev AS (
+            SELECT chat_id, game_kind, roll_date, badge_message_id, combo_badge_message_id
+            FROM daily_game_rolls
+            WHERE chat_id = $1
+              AND game_kind = $2
+              AND roll_date < $3
+              AND roll_date >= ($3 - 2)
+              AND (badge_message_id IS NOT NULL OR combo_badge_message_id IS NOT NULL)
+            FOR UPDATE
+        )
+        UPDATE daily_game_rolls r
+        SET badge_message_id = NULL,
+            combo_badge_message_id = NULL
+        FROM prev
+        WHERE r.chat_id = prev.chat_id
+          AND r.game_kind = prev.game_kind
+          AND r.roll_date = prev.roll_date
+        RETURNING prev.badge_message_id, prev.combo_badge_message_id
+        "#,
+    )
+    .bind(chat_id)
+    .bind(kind.as_db())
+    .bind(before_date)
+    .fetch_all(pool)
+    .await?;
+
+    let mut ids = Vec::with_capacity(rows.len() * 2);
+    for (regular, combo) in rows {
+        if let Some(id) = regular {
+            ids.push(id);
+        }
+        if let Some(id) = combo {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
+/// Stored badge file ids (regular + combo) of revealed rolls for one chat-local date.
+pub async fn list_date_badge_file_ids(
+    pool: &PgPool,
+    chat_id: i64,
+    roll_date: NaiveDate,
+) -> AppResult<Vec<String>> {
+    let rows = sqlx::query_scalar::<_, String>(
+        r#"
+        SELECT b.fid
+        FROM (
+            SELECT game_kind, 0 AS combo_ord, badge_file_id AS fid
+            FROM daily_game_rolls
+            WHERE chat_id = $1
+              AND roll_date = $2
+              AND revealed = TRUE
+              AND badge_file_id IS NOT NULL
+            UNION ALL
+            SELECT game_kind, 1 AS combo_ord, combo_badge_file_id AS fid
+            FROM daily_game_rolls
+            WHERE chat_id = $1
+              AND roll_date = $2
+              AND revealed = TRUE
+              AND combo_badge_file_id IS NOT NULL
+        ) b
+        ORDER BY b.game_kind, b.combo_ord, b.fid
+        "#,
+    )
+    .bind(chat_id)
+    .bind(roll_date)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
 #[derive(FromRow)]
 struct StatSqlRow {
     user_id: i64,

@@ -1313,10 +1313,12 @@ pub async fn migrate_chat_id(
         r#"
         INSERT INTO daily_game_rolls (
             chat_id, game_kind, roll_date, winner_user_id, triggered_by_user_id,
-            streak_len, is_combo, revealed, reveal_lease_until, reveal_lease_token, created_at
+            streak_len, is_combo, revealed, reveal_lease_until, reveal_lease_token,
+            badge_message_id, badge_file_id, combo_badge_message_id, combo_badge_file_id, created_at
         )
         SELECT $2, game_kind, roll_date, winner_user_id, triggered_by_user_id,
-               streak_len, is_combo, revealed, reveal_lease_until, reveal_lease_token, created_at
+               streak_len, is_combo, revealed, reveal_lease_until, reveal_lease_token,
+               NULL, badge_file_id, NULL, combo_badge_file_id, created_at
         FROM daily_game_rolls
         WHERE chat_id = $1
         ON CONFLICT (chat_id, game_kind, roll_date) DO NOTHING

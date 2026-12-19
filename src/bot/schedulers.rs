@@ -8,7 +8,11 @@ use std::time::Duration;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use sqlx::FromRow;
-use teloxide::types::{ChatId, MessageId, ThreadId};
+use teloxide::payloads::EditMessageReplyMarkupSetters;
+use teloxide::prelude::Requester;
+#[cfg(feature = "daily")]
+use teloxide::types::InlineKeyboardButton;
+use teloxide::types::{ChatId, InlineKeyboardMarkup, MessageId, ThreadId};
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -48,10 +52,12 @@ async fn send_content_html_migrating(
     chat_id: i64,
     thread_id: Option<ThreadId>,
     html: &str,
+    reply_markup: Option<InlineKeyboardMarkup>,
     handled: &mut HashSet<i64>,
 ) -> MigratingSendOutcome {
     match send_content_html(bot, state, ChatId(chat_id), thread_id, None, html).await {
-        Ok(_) => {
+        Ok(sent) => {
+            attach_scheduler_inline_keyboard(bot, ChatId(chat_id), sent.id, reply_markup).await;
             handled.insert(chat_id);
             MigratingSendOutcome::Sent
         }
@@ -81,7 +87,10 @@ async fn send_content_html_migrating(
                 return MigratingSendOutcome::DuplicateSkipped;
             }
             match send_content_html(bot, state, new_id, None, None, html).await {
-                Ok(_) => MigratingSendOutcome::Sent,
+                Ok(sent) => {
+                    attach_scheduler_inline_keyboard(bot, new_id, sent.id, reply_markup).await;
+                    MigratingSendOutcome::Sent
+                }
                 Err(err) => MigratingSendOutcome::Failed {
                     err,
                     effective_chat_id: new_id.0,
@@ -95,6 +104,62 @@ async fn send_content_html_migrating(
             migration_failed: false,
         },
     }
+}
+
+async fn attach_scheduler_inline_keyboard(
+    bot: &AppBot,
+    chat_id: ChatId,
+    message_id: MessageId,
+    reply_markup: Option<InlineKeyboardMarkup>,
+) {
+    let Some(kb) = reply_markup else {
+        return;
+    };
+    if let Err(err) = bot
+        .edit_message_reply_markup(chat_id, message_id)
+        .reply_markup(kb)
+        .await
+    {
+        warn!(
+            chat_id = chat_id.0,
+            message_id = message_id.0,
+            error = %err,
+            "failed attaching inline keyboard to scheduler message"
+        );
+    }
+}
+
+async fn daily_badge_summary_markup(
+    state: &AppState,
+    chat_id: i64,
+    local_date: NaiveDate,
+) -> Option<InlineKeyboardMarkup> {
+    #[cfg(feature = "daily")]
+    {
+        match crate::db::daily_games::list_date_badge_file_ids(state.db.pool(), chat_id, local_date)
+            .await
+        {
+            Ok(ids) if !ids.is_empty() => {
+                return Some(InlineKeyboardMarkup::new(vec![vec![
+                    InlineKeyboardButton::callback(
+                        "🏅 Бейджи дня",
+                        format!("dg:badges:{local_date}"),
+                    ),
+                ]]));
+            }
+            Ok(_) => {}
+            Err(err) => {
+                warn!(
+                    chat_id,
+                    error = %err,
+                    "failed looking up daily badge file ids for summary button"
+                );
+            }
+        }
+    }
+    #[cfg(not(feature = "daily"))]
+    let _ = (state, chat_id, local_date);
+    None
 }
 
 /// Запускает фоновую задачу планировщиков (тик каждые 60 секунд до отмены `shutdown`).
@@ -489,6 +554,7 @@ pub async fn run_weekly_digest_tick(
             cand.chat_id,
             tid,
             &html,
+            None,
             &mut handled_chat_ids,
         )
         .await
@@ -807,12 +873,14 @@ pub async fn run_daily_summary_tick(
         };
 
         let tid = home_thread(chat.home_thread_id);
+        let summary_markup = daily_badge_summary_markup(state, cand.chat_id, cand.local_date).await;
         match send_content_html_migrating(
             bot,
             state,
             cand.chat_id,
             tid,
             &html,
+            summary_markup,
             &mut handled_chat_ids,
         )
         .await
@@ -894,7 +962,7 @@ async fn build_daily_summary_html(
 ) -> AppResult<Option<String>> {
     let mut sections: Vec<String> = Vec::new();
     if let Some(ai_text) = ai_section.map(str::trim).filter(|s| !s.is_empty()) {
-        sections.push(format!("🧠 <b>О чем говорили сегодня:</b>\n{ai_text}"));
+        sections.push(ai_text.to_owned());
     }
 
     if modules.stats && cfg!(feature = "stats") {
@@ -1448,6 +1516,7 @@ pub async fn run_daily_quiz_summary_tick(
             cand.chat_id,
             tid,
             &html,
+            None,
             &mut handled_chat_ids,
         )
         .await
