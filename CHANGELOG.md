@@ -2,6 +2,19 @@
 
 Изменения разложены по версиям. Формат опирается на [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), номера версий следуют [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.9.5] - 2026-12-19
+
+### Для пользователей
+
+- Вечерние ИИ-саммари дня теперь умеют работать напрямую через Google Gemini (gemini-4-helium) и другие OpenAI-совместимые API.
+- Команда /ia и резервная модель саммари по умолчанию переведены на флагманскую Z.AI GLM-5.3 (#46, @imorte).
+
+### Технические изменения
+
+- Добавлена поддержка OpenAI-совместимого основного провайдера для ежедневных саммари (`SUMMARY_BASE_URL` + `SUMMARY_API_KEY` с валидацией HTTPS/loopback, запретом креденшалов/query и обязательной парности, прямой HTTP-клиент `summary_direct_http()` с `.no_proxy()` и `redirect::Policy::none()`), сохранив OpenAI Codex OAuth и Z.AI Stage 2 fallback.
+- Добавлена миграция `migrations/0026_gemini_summary_provider.sql` (расширение одиночного `CHECK` на `analytics.ai_summary_runs.provider` под `'gemini'` и `'custom'` через `NOT VALID` + `VALIDATE CONSTRAINT` с `lock_timeout = '5s'`) и метрика `AiProvider::Gemini` в `src/observability/metrics.rs`.
+- Переключены шаблоны `.env.example`, `config.example.toml`, `README.md`, `docs/ADMIN_GUIDE.md` и дефолт `SUMMARY_FALLBACK_MODEL` на `glm-5.3` (#46, @imorte).
+
 ## [1.9.4] - 2026-12-18
 
 ### Для пользователей

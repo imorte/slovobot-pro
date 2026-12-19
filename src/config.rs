@@ -371,7 +371,15 @@ pub struct SummaryConfig {
     /// Optional HTTP/SOCKS proxy specifically for OpenAI OAuth (`auth.openai.com` / `chatgpt.com`).
     #[serde(default)]
     pub openai_proxy: Option<String>,
-    /// Primary OpenAI model for daily chat summary.
+    /// Base URL of an OpenAI-compatible primary provider (e.g. Google Gemini
+    /// `https://generativelanguage.googleapis.com/v1beta/openai`). When set together
+    /// with a non-empty `api_key`, it replaces the Codex OAuth stage.
+    #[serde(default)]
+    pub base_url: Option<String>,
+    /// API key for the OpenAI-compatible primary provider (`[summary]`).
+    #[serde(default)]
+    pub api_key: String,
+    /// Primary model for daily chat summary.
     #[serde(default = "default_summary_model")]
     pub model: String,
     /// Reasoning effort for OpenAI Responses API (`none` | `minimal` | `low` | `medium`).
@@ -423,6 +431,8 @@ impl Default for SummaryConfig {
             allow_fallback_provider: false,
             openai_oauth_file: None,
             openai_proxy: None,
+            base_url: None,
+            api_key: String::new(),
             model: default_summary_model(),
             effort: default_summary_effort(),
             fallback_model: default_summary_fallback_model(),
@@ -446,6 +456,15 @@ impl fmt::Debug for SummaryConfig {
             .field(
                 "openai_proxy",
                 &self.openai_proxy.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("base_url", &self.base_url)
+            .field(
+                "api_key",
+                if self.api_key.is_empty() {
+                    &""
+                } else {
+                    &"[REDACTED]"
+                },
             )
             .field("model", &self.model)
             .field("effort", &self.effort)
@@ -854,6 +873,12 @@ impl AppConfig {
         if let Some(v) = non_empty_env("OPENAI_PROXY") {
             self.summary.openai_proxy = Some(v);
         }
+        if let Some(v) = non_empty_env("SUMMARY_BASE_URL") {
+            self.summary.base_url = Some(v);
+        }
+        if let Some(v) = non_empty_env("SUMMARY_API_KEY") {
+            self.summary.api_key = v;
+        }
         if let Some(v) = non_empty_env("SUMMARY_MODEL") {
             self.summary.model = v;
         }
@@ -935,6 +960,40 @@ impl AppConfig {
         }
         if let Some(anek_url) = self.storage.anekdot_base_url.as_deref() {
             validate_http_url("storage.anekdot_base_url", anek_url)?;
+        }
+        let summary_base_url = self
+            .summary
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let has_summary_key = !self.summary.api_key.trim().is_empty();
+        anyhow::ensure!(
+            summary_base_url.is_some() == has_summary_key,
+            "summary.base_url and summary.api_key must either both be set or both be empty"
+        );
+        if let Some(summary_url) = summary_base_url {
+            validate_http_url("summary.base_url", summary_url)?;
+            let parsed = reqwest::Url::parse(summary_url)
+                .map_err(|err| anyhow::anyhow!("invalid summary.base_url: {err}"))?;
+            anyhow::ensure!(
+                parsed.username().is_empty()
+                    && parsed.password().is_none()
+                    && parsed.query().is_none()
+                    && parsed.fragment().is_none(),
+                "summary.base_url must not contain credentials, query parameters, or fragments"
+            );
+            let is_loopback = parsed.host_str().is_some_and(|h| {
+                let bare = h.trim_start_matches('[').trim_end_matches(']');
+                bare.eq_ignore_ascii_case("localhost")
+                    || bare
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback())
+            });
+            anyhow::ensure!(
+                parsed.scheme() == "https" || is_loopback,
+                "summary.base_url must use https unless targeting a loopback host"
+            );
         }
         anyhow::ensure!(
             self.telegram.gif_batch_cleanup_secs < 48 * 60 * 60,

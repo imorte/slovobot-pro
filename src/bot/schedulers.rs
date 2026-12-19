@@ -747,6 +747,7 @@ pub async fn run_daily_summary_tick(
             let provider = match ai_res.provider {
                 "openai" => crate::observability::AiProvider::OpenAi,
                 "zai" => crate::observability::AiProvider::Zai,
+                "gemini" => crate::observability::AiProvider::Gemini,
                 _ => crate::observability::AiProvider::Custom,
             };
             let result_label = match ai_res.status {

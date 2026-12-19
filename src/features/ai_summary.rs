@@ -1,15 +1,17 @@
-//! AI-саммари дня: OpenAI Codex OAuth → Z.AI fallback → локальный режим.
+//! AI-саммари дня: OpenAI-совместимый провайдер (Gemini и др.) или Codex OAuth
+//! -> Z.AI fallback -> локальный режим.
 //!
 //! Модуль собирает транскрипт чата за сутки, отправляет его в LLM
-//! (основной провайдер — ChatGPT/Codex через OAuth-токены из `auth.json`,
-//! фолбэк — OpenAI-совместимый Z.AI) и возвращает готовый безопасный HTML
+//! (основной провайдер: OpenAI-совместимый эндпоинт `[summary]` или
+//! ChatGPT/Codex через OAuth-токены из `auth.json`, фолбэк: OpenAI-совместимый Z.AI)
+//! и возвращает готовый безопасный HTML
 //! для вставки в ежедневное саммари. Все токены нигде не логируются:
 //! у структур с секретами кастомный `Debug` с `[REDACTED]`.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, NaiveDate, Utc};
@@ -794,6 +796,38 @@ fn parse_codex_sse(raw: &str) -> SseParseResult {
 // Вызовы провайдеров
 // ---------------------------------------------------------------------------
 
+/// Direct client for Stage 1 OpenAI-compatible summary calls (e.g. Gemini):
+/// built with `.no_proxy()` and `.redirect(Policy::none())` so Stage 1 does not
+/// inherit `LLM_PROXY` or ambient `HTTPS_PROXY` environment variables.
+fn summary_direct_http() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+            .expect("summary direct HTTP client must build")
+    })
+}
+
+/// Infers the summary provider label from base URL and model name.
+pub fn infer_summary_provider(base_url: &str, model: &str) -> &'static str {
+    let url = base_url.to_lowercase();
+    if url.contains("googleapis.com")
+        || url.contains("gemini")
+        || model.to_lowercase().starts_with("gemini-")
+    {
+        "gemini"
+    } else if url.contains("openai.com") {
+        "openai"
+    } else if url.contains("z.ai") || url.contains("bigmodel.cn") {
+        "zai"
+    } else {
+        "custom"
+    }
+}
+
 enum OpenAiStageOutcome {
     Success {
         text: String,
@@ -931,44 +965,61 @@ async fn run_openai_stage(
     OpenAiStageOutcome::Hard("http_401".into())
 }
 
-struct ZaiResult {
+struct OpenAiCompatResult {
     content: String,
     tokens_in: i32,
     tokens_out: i32,
 }
 
-async fn run_zai_stage(
-    http: &reqwest::Client,
-    llm_cfg: &LlmConfig,
-    summary_cfg: &SummaryConfig,
+/// Builds OpenAI-compatible `chat/completions` JSON body.
+/// Omits `reasoning_effort` when `effort` is `None`, empty, or `"none"` (case-insensitive).
+fn openai_compat_chat_body(
+    model: &str,
+    effort: Option<&str>,
     instructions: &str,
     wrapped: &str,
-    timeout: Duration,
-) -> Result<ZaiResult, &'static str> {
-    let url = format!(
-        "{}/chat/completions",
-        llm_cfg.base_url.trim_end_matches('/')
-    );
-    let body = json!({
-        "model": summary_cfg.fallback_model,
+) -> Value {
+    let mut body = json!({
+        "model": model,
         "messages": [
             { "role": "system", "content": instructions },
             { "role": "user", "content": wrapped },
         ],
-        "reasoning_effort": "low",
         "max_tokens": 4096,
         "temperature": 0.4,
     });
+    if let Some(e) = effort.map(str::trim)
+        && !e.is_empty()
+        && !e.eq_ignore_ascii_case("none")
+    {
+        body["reasoning_effort"] = json!(e);
+    }
+    body
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_openai_compatible_stage(
+    http: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    effort: Option<&str>,
+    instructions: &str,
+    wrapped: &str,
+    timeout: Duration,
+) -> Result<OpenAiCompatResult, &'static str> {
+    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let body = openai_compat_chat_body(model, effort, instructions, wrapped);
     let resp = http
         .post(&url)
-        .bearer_auth(llm_cfg.api_key.trim())
+        .bearer_auth(api_key.trim())
         .json(&body)
         .timeout(timeout)
         .send()
         .await
         .map_err(|e| {
             let is_timeout = e.is_timeout();
-            debug!(error = %e.without_url(), "zai summary request failed");
+            debug!(error = %e.without_url(), "openai-compatible summary request failed");
             if is_timeout { "timeout" } else { "network" }
         })?;
     let status = resp.status();
@@ -976,7 +1027,10 @@ async fn run_zai_stage(
         return Err("response_too_large");
     };
     if !status.is_success() {
-        debug!(status = status.as_u16(), "zai summary non-2xx");
+        debug!(
+            status = status.as_u16(),
+            "openai-compatible summary non-2xx"
+        );
         return Err(match status.as_u16() {
             429 => "http_429",
             401 => "http_401",
@@ -1004,7 +1058,7 @@ async fn run_zai_stage(
     if content.is_empty() {
         return Err("empty");
     }
-    Ok(ZaiResult {
+    Ok(OpenAiCompatResult {
         content,
         tokens_in,
         tokens_out,
@@ -1273,9 +1327,10 @@ async fn generate_daily_ai_summary_inner(
     let instructions = daily_summary_instructions();
     let timeout = Duration::from_secs(summary_cfg.timeout_secs.clamp(10, 300));
 
-    // 5. Stage 1: OpenAI OAuth.
+    // 5. Stage 1: OpenAI-compatible primary provider (e.g. Gemini) or OpenAI Codex OAuth.
     let mut openai_attempted = false;
     let mut any_provider_failed = false;
+    let mut primary_succeeded = false;
     let mut final_text: Option<String> = None;
     let mut tokens_in = 0;
     let mut tokens_out = 0;
@@ -1283,7 +1338,47 @@ async fn generate_daily_ai_summary_inner(
     let mut model = "local".to_owned();
     let mut effort = "none".to_owned();
 
-    if let Some(store) = oauth {
+    let direct_base_url = summary_cfg
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(base_url) = direct_base_url
+        && !summary_cfg.api_key.trim().is_empty()
+    {
+        if quota_exceeded {
+            err_class = Some("quota");
+        } else {
+            openai_attempted = true;
+            match run_openai_compatible_stage(
+                summary_direct_http(),
+                base_url,
+                &summary_cfg.api_key,
+                &summary_cfg.model,
+                Some(&summary_cfg.effort),
+                &instructions,
+                &wrapped,
+                timeout,
+            )
+            .await
+            {
+                Ok(res) => {
+                    final_text = Some(res.content);
+                    tokens_in = res.tokens_in;
+                    tokens_out = res.tokens_out;
+                    provider = infer_summary_provider(base_url, &summary_cfg.model);
+                    model = summary_cfg.model.clone();
+                    effort = summary_cfg.effort.clone();
+                    primary_succeeded = true;
+                }
+                Err(code) => {
+                    any_provider_failed = true;
+                    err_class = Some(code);
+                }
+            }
+        }
+    } else if let Some(store) = oauth {
         if quota_exceeded {
             err_class = Some("quota");
         } else if store.is_relogin_required() {
@@ -1303,6 +1398,7 @@ async fn generate_daily_ai_summary_inner(
                     provider = "openai";
                     model = summary_cfg.model.clone();
                     effort = summary_cfg.effort.clone();
+                    primary_succeeded = true;
                 }
                 OpenAiStageOutcome::NeedsRelogin => {
                     oauth_needs_relogin = true;
@@ -1334,20 +1430,22 @@ async fn generate_daily_ai_summary_inner(
         && summary_cfg.allow_fallback_provider
         && !llm_cfg.api_key.trim().is_empty()
     {
-        match run_zai_stage(
+        match run_openai_compatible_stage(
             http_default,
-            llm_cfg,
-            summary_cfg,
+            llm_cfg.base_url.trim(),
+            llm_cfg.api_key.trim(),
+            &summary_cfg.fallback_model,
+            Some("low"),
             &instructions,
             &wrapped,
             timeout,
         )
         .await
         {
-            Ok(zai) => {
-                final_text = Some(zai.content);
-                tokens_in = zai.tokens_in;
-                tokens_out = zai.tokens_out;
+            Ok(res) => {
+                final_text = Some(res.content);
+                tokens_in = res.tokens_in;
+                tokens_out = res.tokens_out;
                 provider = "zai";
                 model = summary_cfg.fallback_model.clone();
                 effort = "low".to_owned();
@@ -1364,7 +1462,7 @@ async fn generate_daily_ai_summary_inner(
 
     // 7. Stage 3: local + статусы.
     let status: &'static str = match (&final_text, quota_exceeded, any_provider_failed) {
-        (Some(_), _, _) if provider == "openai" => "ok",
+        (Some(_), _, _) if primary_succeeded => "ok",
         (Some(_), _, _) => "fallback_zai",
         (None, true, false) => "quota_exceeded",
         (None, _, true) => "failed",
@@ -1647,5 +1745,63 @@ mod tests {
         assert!(safe.contains("• пункт"));
         assert!(safe.contains("• маркер"));
         assert!(safe.contains("• звезда"));
+    }
+
+    #[test]
+    fn infer_summary_provider_routes_by_url_and_model() {
+        assert_eq!(
+            infer_summary_provider(
+                "https://generativelanguage.googleapis.com/v1beta/openai",
+                "gemini-4-helium"
+            ),
+            "gemini"
+        );
+        assert_eq!(
+            infer_summary_provider(
+                "https://ironscribe-gemini-proxy.example.workers.dev/v1beta/openai/",
+                "gemini-4-helium"
+            ),
+            "gemini"
+        );
+        assert_eq!(
+            infer_summary_provider("https://gw.example.com/v1", "Gemini-4-Helium"),
+            "gemini"
+        );
+        assert_eq!(
+            infer_summary_provider("https://api.openai.com/v1", "gpt-6-luna"),
+            "openai"
+        );
+        assert_eq!(
+            infer_summary_provider("https://api.z.ai/api/paas/v4", "glm-5.3"),
+            "zai"
+        );
+        assert_eq!(
+            infer_summary_provider("https://openrouter.ai/api/v1", "anthropic/claude-sonnet-4"),
+            "custom"
+        );
+    }
+
+    #[test]
+    fn openai_compat_body_sets_reasoning_effort_conditionally() {
+        let body = openai_compat_chat_body("gemini-4-helium", Some("low"), "INST", "WRAPPED");
+        assert_eq!(body["model"], json!("gemini-4-helium"));
+        assert_eq!(body["reasoning_effort"], json!("low"));
+        assert_eq!(body["max_tokens"], json!(4096));
+        assert_eq!(body["temperature"], json!(0.4));
+
+        for effort in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("none"),
+            Some("NONE"),
+            Some("None"),
+        ] {
+            let body = openai_compat_chat_body("glm-5.3", effort, "INST", "WRAPPED");
+            assert!(
+                body.get("reasoning_effort").is_none(),
+                "effort {effort:?} must be omitted"
+            );
+        }
     }
 }

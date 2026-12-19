@@ -1251,6 +1251,7 @@ async fn run_command(
                 let provider_metric = match meta.provider {
                     "openai" => crate::observability::AiProvider::OpenAi,
                     "zai" => crate::observability::AiProvider::Zai,
+                    "gemini" => crate::observability::AiProvider::Gemini,
                     _ => crate::observability::AiProvider::Custom,
                 };
                 if meta.status != "cooldown" && meta.status != "not_configured" {

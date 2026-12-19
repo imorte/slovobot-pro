@@ -38,7 +38,7 @@ labels!(AnekdotSource { Db => "db", Remote => "remote" });
 labels!(OutboundDropReason { Full => "full", Expired => "expired", Closed => "closed" });
 labels!(StickerPackOp { Create => "create", Add => "add", Delete => "delete", Reorder => "reorder", Rename => "rename", Link => "link", Import => "import" });
 labels!(StickerPackOutcome { Ok => "ok", PackFull => "pack_full", NeedsStart => "needs_start", Error => "error" });
-labels!(AiProvider { OpenAi => "openai", Zai => "zai", Custom => "custom" });
+labels!(AiProvider { OpenAi => "openai", Zai => "zai", Gemini => "gemini", Custom => "custom" });
 labels!(AiResult { Ok => "ok", Error => "error", Ratelimit => "ratelimit", Timeout => "timeout" });
 labels!(AiFeature { Ia => "ia", Summary => "summary" });
 labels!(AiFeatureOutcome { Ok => "ok", Fallback => "fallback", Quota => "quota", Error => "error" });
