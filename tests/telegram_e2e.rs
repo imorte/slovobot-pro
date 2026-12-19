@@ -1476,14 +1476,25 @@ async fn release_announcements_respect_opt_in_and_concurrent_startup() {
         "opt-in starts at the installed release"
     );
 
-    // Simulate the checkpoint retained from the previous deployment.
-    let previous: Vec<i32> = include_str!("../CHANGELOG.md")
+    // Simulate the checkpoint retained from the previous public deployment.
+    let public_versions: Vec<&str> = include_str!("../CHANGELOG.md")
         .split("\n## [")
         .skip(1)
-        .filter_map(|section| section.split_once(']').map(|(version, _)| version))
-        .filter(|version| version.starts_with(|c: char| c.is_ascii_digit()))
-        .nth(1)
-        .unwrap()
+        .filter_map(|section| {
+            let (heading, notes) = section.split_once('\n')?;
+            let (version, _) = heading.split_once(']')?;
+            if !version.starts_with(|c: char| c.is_ascii_digit()) {
+                return None;
+            }
+            let is_shadow = notes
+                .lines()
+                .take_while(|line| !line.trim().starts_with("### "))
+                .any(|line| line.trim() == "<!-- shadow -->");
+            (!is_shadow).then_some(version)
+        })
+        .collect();
+    let latest_public = public_versions[0];
+    let previous: Vec<i32> = public_versions[1]
         .split('.')
         .map(|part| part.parse().unwrap())
         .collect();
@@ -1504,11 +1515,12 @@ async fn release_announcements_respect_opt_in_and_concurrent_startup() {
     b.unwrap();
     let post = only_request(&ctx.mock, "sendMessage");
     assert_eq!(post.fields["chat_id"].as_i64(), Some(GROUP));
-    assert!(post.fields["text"].as_str().unwrap().contains(concat!(
-        "<b>Словобот v",
-        env!("CARGO_PKG_VERSION"),
-        "</b>"
-    )));
+    assert!(
+        post.fields["text"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("<b>Словобот v{latest_public}</b>"))
+    );
     assert!(
         post.fields["text"]
             .as_str()
@@ -1517,6 +1529,12 @@ async fn release_announcements_respect_opt_in_and_concurrent_startup() {
     );
 
     ctx.mock.take_requests();
+    // Re-running announce_releases must send nothing (including when current is a shadow release).
+    announce_releases(&ctx.bot, &ctx.state).await.unwrap();
+    assert!(
+        ctx.mock.take_requests().is_empty(),
+        "already-announced or shadow releases must not send another post"
+    );
 
     ctx.send(message(GROUP, 4, ADMIN, "/changelog_post")).await;
     let response = only_request(&ctx.mock, "sendMessage");
