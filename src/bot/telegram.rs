@@ -13,8 +13,10 @@ use teloxide::types::Chat;
 use teloxide::types::{
     ChatAction, ChatKind, ChatMemberKind, InlineKeyboardButton, InlineKeyboardButtonKind,
     InlineKeyboardMarkup, InputFile, LinkPreviewOptions, MessageEntity, MessageEntityKind,
-    MessageId, ParseMode, PollType, ReplyParameters, ThreadId,
+    MessageId, ParseMode, PollType, ReplyParameters, ThreadId, UserId,
 };
+use tg_raw::payloads::setters::*;
+use tg_raw::{BotApi10Ext, EphemeralMessageId, EphemeralMessageParameters};
 use tracing::{debug, info, warn};
 #[cfg(any(test, feature = "reputation"))]
 use unicode_segmentation::UnicodeSegmentation;
@@ -1544,6 +1546,7 @@ pub struct ShareSnapshot {
     pub user_id: u64,
     pub author_label: String,
     pub html: String,
+    pub ephemeral_message_id: Option<EphemeralMessageId>,
 }
 
 fn new_share_id() -> String {
@@ -1577,6 +1580,7 @@ pub fn create_shareable_snapshot(
         user_id,
         author_label: author_label.to_owned(),
         html: html.to_owned(),
+        ephemeral_message_id: None,
     };
     loop {
         let id = new_share_id();
@@ -1584,6 +1588,17 @@ pub fn create_shareable_snapshot(
             state.share_snapshots.insert(id.clone(), snapshot);
             return id;
         }
+    }
+}
+
+pub fn set_share_snapshot_ephemeral_id(
+    state: &AppState,
+    share_id: &str,
+    ephemeral_message_id: EphemeralMessageId,
+) {
+    if let Some(mut snapshot) = state.share_snapshots.get(share_id) {
+        snapshot.ephemeral_message_id = Some(ephemeral_message_id);
+        state.share_snapshots.insert(share_id.to_owned(), snapshot);
     }
 }
 
@@ -1614,14 +1629,9 @@ pub async fn handle_share_callback(
             .show_alert(true)
             .await;
         if msg.chat.id.0 < 0 {
-            let eph_res = state
-                .tg_raw
-                .delete_ephemeral_message(
-                    msg.chat.id.0,
-                    q.from.id.0,
-                    msg.id.0,
-                    EPHEMERAL_REQUEST_TIMEOUT,
-                )
+            let eph_res = bot
+                .delete_ephemeral_message(msg.chat.id, q.from.id, EphemeralMessageId(msg.id.0))
+                .timeout(EPHEMERAL_REQUEST_TIMEOUT)
                 .await;
             if matches!(
                 eph_res,
@@ -1659,16 +1669,21 @@ pub async fn handle_share_callback(
         .text("📢 Опубликовано в чат.")
         .await;
     if msg.chat.id.0 < 0 {
-        let eph_res = state
-            .tg_raw
-            .edit_ephemeral_message_text(
-                msg.chat.id.0,
-                q.from.id.0,
-                msg.id.0,
-                "✅ Опубликовано в чат.",
-                None,
-                EPHEMERAL_REQUEST_TIMEOUT,
-            )
+        let eph_id = snapshot
+            .ephemeral_message_id
+            .unwrap_or(EphemeralMessageId(msg.id.0));
+        let eph_res = bot
+            .edit_ephemeral_message_text(msg.chat.id, q.from.id, eph_id)
+            .text("✅ Опубликовано в чат.")
+            .parse_mode(ParseMode::Html)
+            .link_preview_options(LinkPreviewOptions {
+                is_disabled: true,
+                url: None,
+                prefer_small_media: false,
+                prefer_large_media: false,
+                show_above_text: false,
+            })
+            .timeout(EPHEMERAL_REQUEST_TIMEOUT)
             .await;
         if matches!(
             eph_res,
@@ -2142,30 +2157,35 @@ pub async fn send_user_only_html(
         return Ok(Some(sent.id));
     }
 
-    let styled_markup = markup
-        .as_ref()
-        .map(|kb| bot.inner().decorate_inline_markup(kb, true, false));
-    let ephemeral = tg_raw::EphemeralMessageParameters {
-        receiver_user_id: Some(receiver_user_id),
-        ..Default::default()
-    };
-
-    match state
-        .tg_raw
-        .send_message_html(
-            chat_id.0,
-            thread_id.map(|t| t.0.0),
+    let mut req = bot
+        .send_ephemeral_message(
+            EphemeralMessageParameters::for_user(UserId(receiver_user_id)),
             html,
-            styled_markup,
-            None,
-            Some(ephemeral),
-            EPHEMERAL_REQUEST_TIMEOUT,
         )
-        .await
-    {
+        .chat_id(chat_id)
+        .parse_mode(ParseMode::Html)
+        .link_preview_options(LinkPreviewOptions {
+            is_disabled: true,
+            url: None,
+            prefer_small_media: false,
+            prefer_large_media: false,
+            show_above_text: false,
+        })
+        .timeout(EPHEMERAL_REQUEST_TIMEOUT);
+    if let Some(tid) = thread_id {
+        req = req.message_thread_id(tid);
+    }
+    if let Some(kb) = markup.clone() {
+        req = req.reply_markup(kb);
+    }
+
+    match req.await {
         Ok(msg) => {
-            let id = MessageId(msg.message_id);
-            if !msg.is_ephemeral {
+            let id = msg
+                .ephemeral_message_id
+                .map(|eph| MessageId(eph.0))
+                .unwrap_or(msg.message_id);
+            if !msg.is_ephemeral() {
                 let _ =
                     schedule_content_message_cleanup(bot, state, chat_id, id, None, Some(id)).await;
             }

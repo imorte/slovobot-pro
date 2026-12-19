@@ -72,7 +72,7 @@ impl TestContext {
         let button_policy = Arc::new(slovobot_pro::bot::button_policy::SlovobotButtonPolicy::new(
             tg_raw::ButtonTheme::default(),
         ));
-        let bot = tg_raw::StyledBot::new(raw_bot, tg_raw.clone(), button_policy).throttle(Limits {
+        let bot = tg_raw::StyledBot::new(raw_bot, tg_raw, button_policy).throttle(Limits {
             messages_per_sec_chat: 100,
             messages_per_min_chat: 100,
             messages_per_min_channel_or_supergroup: 100,
@@ -106,7 +106,6 @@ impl TestContext {
             cfg: Arc::new(cfg),
             db,
             llm_http: http.clone(),
-            tg_raw,
             http,
             renderer: QuoteRenderer::new(1),
             metrics,

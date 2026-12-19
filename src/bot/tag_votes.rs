@@ -19,15 +19,17 @@ use teloxide::payloads::{AnswerCallbackQuerySetters, EditMessageTextSetters, Sen
 use teloxide::prelude::*;
 use teloxide::types::{
     CallbackQuery, ChatId, InlineKeyboardButton, InlineKeyboardMarkup, Message, MessageId,
-    ParseMode, ReplyParameters, ThreadId,
+    ParseMode, ReplyParameters, ThreadId, UserId,
 };
+use tg_raw::BotApi10Ext;
+use tg_raw::payloads::SetChatMemberTagSetters as _;
 use tracing::warn;
 
 use crate::bot::telegram::{is_chat_admin, send_content_html, send_user_only_html};
 use crate::bot::{AppBot, AppState};
 use crate::error::{AppError, AppResult};
 use crate::features::text::escape_html;
-pub use tg_raw::RawChatMemberInfo;
+pub use tg_raw::ChatMemberExt;
 
 const TAG_MAX_CHARS: usize = 16;
 const TAG_VOTE_EXPIRY_BATCH: i64 = 50;
@@ -78,41 +80,41 @@ fn tag_check_error(err: tg_raw::RawTelegramError, fallback: &str) -> TagCheckErr
     }
 }
 
-/// Fetch raw `ChatMember` fields (`status`, `tag`, `can_manage_tags`) directly from Bot API.
+/// Fetch `ChatMemberExt` (full `teloxide::types::ChatMember` + Bot API 9.5+ `tag` and `can_manage_tags`).
 pub async fn get_chat_member_raw(
-    _bot: &AppBot,
-    state: &AppState,
+    bot: &AppBot,
+    _state: &AppState,
     chat_id: i64,
     user_id: u64,
-) -> AppResult<RawChatMemberInfo> {
-    state
-        .tg_raw
-        .get_chat_member(chat_id, user_id, Duration::from_secs(5))
+) -> AppResult<ChatMemberExt> {
+    bot.get_chat_member_ext(ChatId(chat_id), UserId(user_id))
+        .timeout(Duration::from_secs(5))
         .await
         .map_err(|err| AppError::Telegram(err.request_error))
 }
 
 async fn set_chat_member_tag_raw(
-    state: &AppState,
+    bot: &AppBot,
     chat_id: i64,
     user_id: u64,
     tag: &str,
 ) -> Result<(), tg_raw::RawTelegramError> {
-    state
-        .tg_raw
-        .set_chat_member_tag(chat_id, user_id, tag, Duration::from_secs(10))
+    bot.set_chat_member_tag(ChatId(chat_id), UserId(user_id))
+        .tag(tag)
+        .timeout(Duration::from_secs(10))
         .await
+        .map(|_| ())
 }
 
 /// Set or clear (`tag == ""`) a regular member's tag via Telegram Bot API `setChatMemberTag`.
 pub async fn set_chat_member_tag(
-    _bot: &AppBot,
-    state: &AppState,
+    bot: &AppBot,
+    _state: &AppState,
     chat_id: i64,
     user_id: u64,
     tag: &str,
 ) -> AppResult<()> {
-    set_chat_member_tag_raw(state, chat_id, user_id, tag)
+    set_chat_member_tag_raw(bot, chat_id, user_id, tag)
         .await
         .map_err(|err| AppError::Telegram(err.request_error))
 }
@@ -173,7 +175,10 @@ pub async fn sync_toxic_member_tags(
     let Ok(member) = get_chat_member_raw(bot, state, chat_id, uid).await else {
         return;
     };
-    let fresh_prev = member.tag.filter(|t| t.trim().to_lowercase() != TOXIC_TAG);
+    let fresh_prev = member
+        .tag()
+        .map(str::to_owned)
+        .filter(|t| t.trim().to_lowercase() != TOXIC_TAG);
     match set_chat_member_tag(bot, state, chat_id, uid, TOXIC_TAG).await {
         Ok(()) => {
             if let Err(err) = crate::db::toxic::save_toxic_tag_backup(
@@ -323,10 +328,11 @@ async fn load_tag_settings(state: &AppState, chat_id: i64) -> AppResult<TagVoteS
 }
 
 async fn check_bot_and_target(
+    bot: &AppBot,
     state: &AppState,
     chat_id: i64,
     target_id: u64,
-) -> Result<RawChatMemberInfo, TagCheckError> {
+) -> Result<ChatMemberExt, TagCheckError> {
     let bot_uid = u64::try_from(state.bot_user_id).unwrap_or(0);
     if bot_uid == 0 {
         return Err(TagCheckError::Permanent(
@@ -334,9 +340,9 @@ async fn check_bot_and_target(
         ));
     }
 
-    let bot_member = state
-        .tg_raw
-        .get_chat_member(chat_id, bot_uid, Duration::from_secs(5))
+    let bot_member = bot
+        .get_chat_member_ext(ChatId(chat_id), UserId(bot_uid))
+        .timeout(Duration::from_secs(5))
         .await
         .map_err(|err| {
             warn!(chat_id, error = %err.request_error, "getChatMember failed for bot");
@@ -345,16 +351,16 @@ async fn check_bot_and_target(
                 "Не удалось проверить права бота в Telegram. Попробуйте позже.",
             )
         })?;
-    if !bot_member.can_manage_tags {
+    if !bot_member.can_manage_tags() {
         return Err(TagCheckError::Permanent(
             "У бота нет права администратора «Управление тегами» (can_manage_tags). Выдайте его в настройках группы."
                 .to_owned(),
         ));
     }
 
-    let target_member = state
-        .tg_raw
-        .get_chat_member(chat_id, target_id, Duration::from_secs(5))
+    let target_member = bot
+        .get_chat_member_ext(ChatId(chat_id), UserId(target_id))
+        .timeout(Duration::from_secs(5))
         .await
         .map_err(|err| {
             warn!(chat_id, target_id, error = %err.request_error, "getChatMember failed for target");
@@ -363,19 +369,16 @@ async fn check_bot_and_target(
                 "Не удалось проверить статус участника в Telegram. Попробуйте позже.",
             )
         })?;
-    match target_member.status.as_str() {
-        "creator" | "administrator" => {
-            return Err(TagCheckError::Permanent(
-                "Теги через голосование ставятся только обычным участникам (админские подписи не трогаем)."
-                    .to_owned(),
-            ));
-        }
-        "left" | "kicked" => {
-            return Err(TagCheckError::Permanent(
-                "Этот пользователь не состоит в группе.".to_owned(),
-            ));
-        }
-        _ => {}
+    if target_member.is_privileged() {
+        return Err(TagCheckError::Permanent(
+            "Теги через голосование ставятся только обычным участникам (админские подписи не трогаем)."
+                .to_owned(),
+        ));
+    }
+    if !target_member.is_present() {
+        return Err(TagCheckError::Permanent(
+            "Этот пользователь не состоит в группе.".to_owned(),
+        ));
     }
     Ok(target_member)
 }
@@ -597,7 +600,7 @@ pub async fn handle_tag_command(
         }
     };
 
-    let target_member = match check_bot_and_target(state, msg.chat.id.0, target.id.0).await {
+    let target_member = match check_bot_and_target(bot, state, msg.chat.id.0, target.id.0).await {
         Ok(m) => m,
         Err(err) => {
             let _ = send_user_only_html(
@@ -614,7 +617,7 @@ pub async fn handle_tag_command(
         }
     };
 
-    if target_member.tag.as_deref() == Some(proposed_tag.as_str()) {
+    if target_member.tag() == Some(proposed_tag.as_str()) {
         send_content_html(
             bot,
             state,
@@ -637,7 +640,7 @@ pub async fn handle_tag_command(
         target,
         proposer.id.0 as i64,
         proposed_tag,
-        target_member.tag,
+        target_member.tag().map(str::to_owned),
         settings,
     )
     .await
@@ -691,7 +694,7 @@ pub async fn handle_untag_command(bot: &AppBot, state: &AppState, msg: &Message)
         return Ok(());
     }
 
-    let target_member = match check_bot_and_target(state, msg.chat.id.0, target.id.0).await {
+    let target_member = match check_bot_and_target(bot, state, msg.chat.id.0, target.id.0).await {
         Ok(m) => m,
         Err(err) => {
             let _ = send_user_only_html(
@@ -708,7 +711,7 @@ pub async fn handle_untag_command(bot: &AppBot, state: &AppState, msg: &Message)
         }
     };
 
-    if target_member.tag.is_none() {
+    if target_member.tag().is_none() {
         send_content_html(
             bot,
             state,
@@ -723,7 +726,7 @@ pub async fn handle_untag_command(bot: &AppBot, state: &AppState, msg: &Message)
 
     let caller_can_manage_tags = get_chat_member_raw(bot, state, msg.chat.id.0, caller.id.0)
         .await
-        .map(|m| m.can_manage_tags)
+        .map(|m| m.can_manage_tags())
         .unwrap_or(false);
     if caller_can_manage_tags && is_chat_admin(bot, &state.metrics, msg.chat.id, caller.id).await {
         match set_chat_member_tag(bot, state, msg.chat.id.0, target.id.0, "").await {
@@ -792,7 +795,7 @@ pub async fn handle_untag_command(bot: &AppBot, state: &AppState, msg: &Message)
         target,
         caller.id.0 as i64,
         String::new(),
-        target_member.tag,
+        target_member.tag().map(str::to_owned),
         settings,
     )
     .await
@@ -864,9 +867,7 @@ pub async fn handle_tag_vote_callback(
     match action {
         "yes" | "no" => {
             let voter_member = get_chat_member_raw(bot, state, vote.chat_id, q.from.id.0).await;
-            let is_member = voter_member
-                .map(|m| !matches!(m.status.as_str(), "left" | "kicked"))
-                .unwrap_or(false);
+            let is_member = voter_member.map(|m| m.is_present()).unwrap_or(false);
             if !is_member {
                 let _ = bot
                     .answer_callback_query(q.id.clone())
@@ -1084,7 +1085,7 @@ pub async fn run_tag_votes_expiry_tick(
             let target_uid = u64::try_from(vote.target_user_id).unwrap_or(0);
             let retry_window_open = now.signed_duration_since(vote.expires_at)
                 < chrono::Duration::minutes(TAG_VOTE_APPLY_RETRY_WINDOW_MINS);
-            match check_bot_and_target(state, vote.chat_id, target_uid).await {
+            match check_bot_and_target(bot, state, vote.chat_id, target_uid).await {
                 Err(TagCheckError::Retryable(request_error)) if retry_window_open => {
                     warn!(
                         chat_id = vote.chat_id,
@@ -1104,7 +1105,7 @@ pub async fn run_tag_votes_expiry_tick(
                         escape_html(&err.user_message())
                     )
                 }
-                Ok(live_member) if live_member.tag != vote.previous_tag => {
+                Ok(live_member) if live_member.tag() != vote.previous_tag.as_deref() => {
                     let _ = sqlx::query("UPDATE tag_votes SET status = 'failed' WHERE id = $1")
                         .bind(vote.id)
                         .execute(state.db.pool())
@@ -1115,13 +1116,8 @@ pub async fn run_tag_votes_expiry_tick(
                     )
                 }
                 Ok(_) => {
-                    match set_chat_member_tag_raw(
-                        state,
-                        vote.chat_id,
-                        target_uid,
-                        &vote.proposed_tag,
-                    )
-                    .await
+                    match set_chat_member_tag_raw(bot, vote.chat_id, target_uid, &vote.proposed_tag)
+                        .await
                     {
                         Ok(()) => {
                             let _ = sqlx::query(

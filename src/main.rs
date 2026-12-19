@@ -150,7 +150,7 @@ async fn async_main(healthcheck: bool) -> Result<()> {
     }
 
     // Build HTTP/2-capable reqwest client for Telegram (with optional HTTP/HTTPS/SOCKS5 proxy).
-    // Shared between the throttled Bot and raw Bot API calls via `AppState::tg_raw`.
+    // Shared between the throttled Bot and Bot API 10.x calls via `StyledBot` / `BotApi10Ext`.
     if let Some(proxy_url) = cfg.telegram.proxy_url.as_deref() {
         info!(proxy = %redact_proxy_url(proxy_url), "configuring proxy for Telegram Bot API");
     }
@@ -173,7 +173,7 @@ async fn async_main(healthcheck: bool) -> Result<()> {
     let button_policy = Arc::new(slovobot_pro::bot::button_policy::SlovobotButtonPolicy::new(
         cfg.telegram.buttons.clone(),
     ));
-    let styled_bot = tg_raw::StyledBot::new(raw_bot, tg_raw.clone(), button_policy);
+    let styled_bot = tg_raw::StyledBot::new(raw_bot, tg_raw, button_policy);
     // teloxide's default `messages_per_min_channel_or_supergroup` is 10, half of Telegram's
     // actual 20/min supergroup limit; 18 leaves safety margin without throttling active chats early.
     let bot: AppBot = styled_bot.throttle(ThrottleLimits {
@@ -427,7 +427,6 @@ async fn async_main(healthcheck: bool) -> Result<()> {
         http,
         #[cfg(feature = "fun")]
         llm_http,
-        tg_raw,
         #[cfg(feature = "renderer")]
         renderer: QuoteRenderer::new(cfg.quotes.max_render_workers),
         #[cfg(feature = "renderer")]

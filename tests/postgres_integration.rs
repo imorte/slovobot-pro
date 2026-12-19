@@ -1746,8 +1746,7 @@ fn test_bot_state(db: &Database) -> (AppBot, AppState) {
     let button_policy = Arc::new(slovobot_pro::bot::button_policy::SlovobotButtonPolicy::new(
         cfg.telegram.buttons.clone(),
     ));
-    let bot =
-        tg_raw::StyledBot::new(raw_bot, tg_raw.clone(), button_policy).throttle(Default::default());
+    let bot = tg_raw::StyledBot::new(raw_bot, tg_raw, button_policy).throttle(Default::default());
     let shutdown = tokio_util::sync::CancellationToken::new();
     let outbound =
         slovobot_pro::bot::outbound::OutboundSender::new(Arc::clone(&metrics), shutdown.clone());
@@ -1760,7 +1759,6 @@ fn test_bot_state(db: &Database) -> (AppBot, AppState) {
         cfg,
         db: db.clone(),
         llm_http: http.clone(),
-        tg_raw,
         http,
         renderer: QuoteRenderer::new(1),
         metrics,

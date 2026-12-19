@@ -23,6 +23,10 @@ use teloxide::types::ParseMode;
 #[cfg(any(feature = "challenges", feature = "fun", feature = "stats"))]
 use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup};
 #[cfg(feature = "fun")]
+use tg_raw::payloads::SendMessageDraftSetters as _;
+#[cfg(feature = "fun")]
+use tg_raw::{BotApi10Ext, DraftId};
+#[cfg(feature = "fun")]
 use tracing::warn;
 use tracing::{Instrument, field, info_span};
 
@@ -1168,36 +1172,30 @@ async fn run_command(
                             });
                     }
                 };
-                let mut draft_params: Option<tg_raw::SendMessageDraft> =
-                    if is_private_chat && !DRAFT_UNSUPPORTED.load(Ordering::Relaxed) {
-                        let draft_id = std::num::NonZeroI64::new(i64::from(msg_id.0))
-                            .unwrap_or(std::num::NonZeroI64::MIN);
-                        let params = tg_raw::SendMessageDraft {
-                            chat_id: chat_id.0,
-                            message_thread_id: thread_id.map(|t| t.0.0),
-                            draft_id,
-                            text: Some(String::new()),
-                            parse_mode: None,
-                            can_stop: None,
-                            keep_on_stop: None,
-                        };
-                        match state_c
-                            .tg_raw
-                            .send_message_draft(&params, Duration::from_secs(4))
-                            .await
-                        {
-                            Ok(_) => Some(params),
-                            Err(err) => {
-                                if err.is_unsupported_method() {
-                                    DRAFT_UNSUPPORTED.store(true, Ordering::Relaxed);
-                                }
-                                None
+                let mut draft_req = if is_private_chat && !DRAFT_UNSUPPORTED.load(Ordering::Relaxed)
+                {
+                    let draft_id = DraftId::new(i64::from(msg_id.0))
+                        .unwrap_or(DraftId(std::num::NonZeroI64::MIN));
+                    let mut req = bot_c
+                        .send_message_draft(chat_id, draft_id)
+                        .text("")
+                        .timeout(Duration::from_secs(4));
+                    if let Some(tid) = thread_id {
+                        req = req.message_thread_id(tid);
+                    }
+                    match req.send_ref().await {
+                        Ok(_) => Some(req),
+                        Err(err) => {
+                            if err.is_unsupported_method() {
+                                DRAFT_UNSUPPORTED.store(true, Ordering::Relaxed);
                             }
+                            None
                         }
-                    } else {
-                        None
-                    };
-                if draft_params.is_none() {
+                    }
+                } else {
+                    None
+                };
+                if draft_req.is_none() {
                     send_chat_action(
                         &bot_c,
                         &state_c.metrics,
@@ -1207,7 +1205,7 @@ async fn run_command(
                     )
                     .await;
                 }
-                let (outcome, meta) = if let Some(params) = draft_params.take() {
+                let (outcome, meta) = if let Some(req) = draft_req.take() {
                     let gen_fut = jokes::generate_ai_joke_with_meta(
                         &state_c.llm_http,
                         &state_c.cfg.llm,
@@ -1228,11 +1226,7 @@ async fn run_command(
                             res = &mut gen_fut => break res,
                             _ = refresh_interval.tick(), if refreshes_left > 0 => {
                                 refreshes_left -= 1;
-                                if let Err(err) = state_c
-                                    .tg_raw
-                                    .send_message_draft(&params, Duration::from_secs(4))
-                                    .await
-                                {
+                                if let Err(err) = req.send_ref().await {
                                     if err.is_unsupported_method() {
                                         DRAFT_UNSUPPORTED.store(true, Ordering::Relaxed);
                                     }
@@ -3759,7 +3753,7 @@ async fn handle_app_command(bot: &AppBot, state: &AppState, msg: &Message) -> Ap
                 )],
                 vec![crate::bot::telegram::share_to_chat_button(&share_id)],
             ]);
-            if crate::bot::telegram::send_user_only_html(
+            if let Ok(sent_id) = crate::bot::telegram::send_user_only_html(
                 bot,
                 state,
                 chat_id,
@@ -3769,8 +3763,14 @@ async fn handle_app_command(bot: &AppBot, state: &AppState, msg: &Message) -> Ap
                 Some(kb_with_share),
             )
             .await
-            .is_ok()
             {
+                if let Some(id) = sent_id {
+                    crate::bot::telegram::set_share_snapshot_ephemeral_id(
+                        state,
+                        &share_id,
+                        tg_raw::EphemeralMessageId(id.0),
+                    );
+                }
                 let _ = crate::bot::telegram::schedule_trigger_cleanup(
                     bot,
                     state,
@@ -3890,14 +3890,26 @@ async fn handle_summary_command(bot: &AppBot, state: &AppState, msg: &Message) -
             } else {
                 None
             };
-            if crate::bot::telegram::send_user_only_html(
+            match crate::bot::telegram::send_user_only_html(
                 bot, state, chat_id, thread_id, user.id.0, chunk, chunk_kb,
             )
             .await
-            .is_err()
             {
-                all_ok = false;
-                break;
+                Ok(sent_id) => {
+                    if idx + 1 == total_chunks
+                        && let Some(id) = sent_id
+                    {
+                        crate::bot::telegram::set_share_snapshot_ephemeral_id(
+                            state,
+                            &share_id,
+                            tg_raw::EphemeralMessageId(id.0),
+                        );
+                    }
+                }
+                Err(_) => {
+                    all_ok = false;
+                    break;
+                }
             }
         }
         if all_ok {

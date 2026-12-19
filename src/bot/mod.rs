@@ -107,8 +107,6 @@ pub struct AppState {
     pub http: reqwest::Client,
     #[cfg(feature = "fun")]
     pub llm_http: reqwest::Client,
-    /// Shared raw Telegram Bot API 9.2-10.5 client (reuses `AppBot` HTTP/2 + proxy pool).
-    pub tg_raw: tg_raw::TgRaw,
     #[cfg(feature = "renderer")]
     pub renderer: QuoteRenderer,
     #[cfg(feature = "renderer")]

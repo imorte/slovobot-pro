@@ -3382,8 +3382,8 @@ dependencies = [
 
 [[package]]
 name = "tg-raw"
-version = "0.1.0"
-source = "git+https://github.com/websanya/tg-raw.git?tag=v0.1.0#1df9e73235405a6c61dca7aab6af567f0b976931"
+version = "0.2.0"
+source = "git+https://github.com/websanya/tg-raw.git?tag=v0.2.0#e1e6bd6b185aa5846d13b2ca1e8b80065f2afca0"
 dependencies = [
  "anyhow",
  "reqwest",
