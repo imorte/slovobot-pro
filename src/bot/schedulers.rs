@@ -990,6 +990,10 @@ pub async fn run_daily_summary_tick(
         };
         let ai_section = if state.cfg.summary.enabled && chat.archive_texts {
             let utc_today = now.date_naive();
+            let (stage1_model, stage1_effort) = state
+                .cfg
+                .summary
+                .select_stage1_model_and_effort(daily_msgs.max(0) as usize);
             let stage1_provider = state
                 .cfg
                 .summary
@@ -998,15 +1002,12 @@ pub async fn run_daily_summary_tick(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .filter(|_| !state.cfg.summary.api_key.trim().is_empty())
-                .map(|u| {
-                    crate::features::ai_summary::infer_summary_provider(u, &state.cfg.summary.model)
-                })
+                .map(|u| crate::features::ai_summary::infer_summary_provider(u, stage1_model))
                 .unwrap_or("openai");
-            let stage1_budget_blocked = state.ai_cost.is_budget_exceeded_for(
-                utc_today,
-                stage1_provider,
-                &state.cfg.summary.model,
-            );
+            let stage1_budget_blocked =
+                state
+                    .ai_cost
+                    .is_budget_exceeded_for(utc_today, stage1_provider, stage1_model);
             let fallback_allowed_and_unblocked = state.cfg.summary.allow_fallback_provider
                 && !state.cfg.llm.api_key.trim().is_empty()
                 && !state.ai_cost.is_budget_exceeded_for(
@@ -1041,6 +1042,9 @@ pub async fn run_daily_summary_tick(
                 let fallback_http = &reqwest::Client::new();
                 // Respect billing-aware budget gating independently for Stage 1 and Stage 2 fallback.
                 let mut effective_summary_cfg = state.cfg.summary.clone();
+                effective_summary_cfg.model = stage1_model.to_owned();
+                effective_summary_cfg.effort = stage1_effort.to_owned();
+                effective_summary_cfg.busy_model = None;
                 effective_summary_cfg.allow_fallback_provider = fallback_allowed_and_unblocked;
                 let oauth_opt = if stage1_budget_blocked {
                     effective_summary_cfg.base_url = None;
@@ -1437,6 +1441,9 @@ pub async fn regenerate_daily_summaries_silent(
 
         let ai_section = if cfg.summary.enabled && row.archive_texts {
             let utc_today = Utc::now().date_naive();
+            let (stage1_model, stage1_effort) = cfg
+                .summary
+                .select_stage1_model_and_effort(daily_msgs.max(0) as usize);
             let stage1_provider = cfg
                 .summary
                 .base_url
@@ -1444,10 +1451,10 @@ pub async fn regenerate_daily_summaries_silent(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .filter(|_| !cfg.summary.api_key.trim().is_empty())
-                .map(|u| crate::features::ai_summary::infer_summary_provider(u, &cfg.summary.model))
+                .map(|u| crate::features::ai_summary::infer_summary_provider(u, stage1_model))
                 .unwrap_or("openai");
             let stage1_budget_blocked =
-                ai_cost.is_budget_exceeded_for(utc_today, stage1_provider, &cfg.summary.model);
+                ai_cost.is_budget_exceeded_for(utc_today, stage1_provider, stage1_model);
             let fallback_allowed_and_unblocked = cfg.summary.allow_fallback_provider
                 && !cfg.llm.api_key.trim().is_empty()
                 && !ai_cost.is_budget_exceeded_for(
@@ -1474,6 +1481,9 @@ pub async fn regenerate_daily_summaries_silent(
                 None
             } else {
                 let mut effective_summary_cfg = cfg.summary.clone();
+                effective_summary_cfg.model = stage1_model.to_owned();
+                effective_summary_cfg.effort = stage1_effort.to_owned();
+                effective_summary_cfg.busy_model = None;
                 effective_summary_cfg.allow_fallback_provider = fallback_allowed_and_unblocked;
                 let oauth_opt = if stage1_budget_blocked {
                     effective_summary_cfg.base_url = None;

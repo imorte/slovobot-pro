@@ -191,6 +191,11 @@
 | `LLM_DAILY_CHAT_LIMIT` | `llm.daily_chat_limit` | `50` | Суточный лимит запросов `/ia` на один чат (`0` снимает лимит; хранится в PostgreSQL `public.ai_quota_usage`) |
 | `AI_DAILY_BUDGET_USD` | `llm.daily_budget_usd` | `0.0` | Глобальный дневной лимит расходов в USD для `metered`-моделей (`0` отключает; подписочные и бесплатные модели не блокируются) |
 | `SUMMARY_PROXY` | `summary.proxy` | не задан | Опциональный HTTP/SOCKS прокси строго для Stage 1 саммари (fail-closed при невалидном URL) |
+| `SUMMARY_BUSY_MODEL` | `summary.busy_model` | не задан | Опциональная старшая модель Stage 1 для шумных чатов (когда за день сообщений не меньше `SUMMARY_BUSY_MIN_MESSAGES`, например `gemini-4-neon`) |
+| `SUMMARY_BUSY_MIN_MESSAGES` | `summary.busy_min_messages` | `200` | Порог общего числа сообщений за день (`daily_msgs`) для переключения на `SUMMARY_BUSY_MODEL` (`1..=100000`) |
+| `SUMMARY_BUSY_EFFORT` | `summary.busy_effort` | наследует `SUMMARY_EFFORT` | Переопределение `reasoning_effort` для шумных чатов |
+| `SUMMARY_MAX_INPUT_CHARS` | `summary.max_input_chars` | `120000` | Лимит символов входного транскрипта саммари (`2000..=200000`) |
+| `SUMMARY_TIMEOUT_SECS` | `summary.timeout_secs` | `120` | Таймаут HTTP-запроса Stage 1 саммари в секундах (`10..=300`) |
 | `WEBAPP_ENABLED` | `webapp.enabled` | `false` | Включает встроенный HTTP-сервер Telegram Mini App (`/app`, `/quiz_off`) |
 | `WEBAPP_BIND` | `webapp.bind` | `0.0.0.0:8080` | Адрес прослушивания HTTP-сервера Mini App внутри контейнера |
 | `WEBAPP_HOST_PORT` | (только Compose) | `18088` | Локальный loopback-порт на хосте (`127.0.0.1:${WEBAPP_HOST_PORT}:8080`) за Nginx/Caddy |

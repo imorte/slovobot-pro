@@ -102,11 +102,15 @@ api_key = ""
 # openai_proxy = "socks5h://127.0.0.1:1080"
 model = "gemini-4-helium"
 effort = "low"
+# Optional stronger Stage 1 model for busy chats (daily messages >= busy_min_messages)
+# busy_model = "gemini-4-neon"
+busy_min_messages = 200
+# busy_effort = "high"
 fallback_model = "glm-5.3"
 daily_openai_limit = 20
-max_input_chars = 60000
+max_input_chars = 120000
 min_messages = 15
-timeout_secs = 90
+timeout_secs = 120
 
 [reputation]
 # Allowed explicit delta range: [-max_delta .. +max_delta]

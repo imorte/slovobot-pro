@@ -417,6 +417,39 @@ pub struct SummaryConfig {
     /// HTTP timeout for daily summary LLM calls in seconds.
     #[serde(default = "default_summary_timeout_secs")]
     pub timeout_secs: u64,
+    /// Busy-day model override: used when the day has at least `busy_min_messages` messages.
+    #[serde(default)]
+    pub busy_model: Option<String>,
+    /// Message count at which `busy_model`/`busy_effort` take over for Stage 1.
+    #[serde(default = "default_summary_busy_min_messages")]
+    pub busy_min_messages: usize,
+    /// Busy-day reasoning effort override (falls back to `effort` when empty).
+    #[serde(default)]
+    pub busy_effort: Option<String>,
+}
+
+impl SummaryConfig {
+    /// Picks the Stage 1 `(model, effort)` pair for the day: busy-day overrides when a
+    /// non-empty `busy_model` is set and the day is busy enough, otherwise the primary pair.
+    pub fn select_stage1_model_and_effort(&self, message_count: usize) -> (&str, &str) {
+        let busy_model = self
+            .busy_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(model) = busy_model
+            && message_count >= self.busy_min_messages
+        {
+            let effort = self
+                .busy_effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(self.effort.as_str());
+            return (model, effort);
+        }
+        (self.model.as_str(), self.effort.as_str())
+    }
 }
 
 fn default_summary_model() -> String {
@@ -432,13 +465,16 @@ const fn default_summary_daily_openai_limit() -> u32 {
     20
 }
 const fn default_summary_max_input_chars() -> usize {
-    60_000
+    120_000
 }
 const fn default_summary_min_messages() -> usize {
     15
 }
+const fn default_summary_busy_min_messages() -> usize {
+    200
+}
 const fn default_summary_timeout_secs() -> u64 {
-    90
+    120
 }
 
 impl Default for SummaryConfig {
@@ -458,6 +494,9 @@ impl Default for SummaryConfig {
             max_input_chars: default_summary_max_input_chars(),
             min_messages: default_summary_min_messages(),
             timeout_secs: default_summary_timeout_secs(),
+            busy_model: None,
+            busy_min_messages: default_summary_busy_min_messages(),
+            busy_effort: None,
         }
     }
 }
@@ -492,6 +531,9 @@ impl fmt::Debug for SummaryConfig {
             .field("max_input_chars", &self.max_input_chars)
             .field("min_messages", &self.min_messages)
             .field("timeout_secs", &self.timeout_secs)
+            .field("busy_model", &self.busy_model)
+            .field("busy_min_messages", &self.busy_min_messages)
+            .field("busy_effort", &self.busy_effort)
             .finish()
     }
 }
@@ -929,6 +971,15 @@ impl AppConfig {
         if let Some(v) = parse_env::<usize>("SUMMARY_MIN_MESSAGES")? {
             self.summary.min_messages = v.clamp(1, 500);
         }
+        if let Some(v) = non_empty_env("SUMMARY_BUSY_MODEL") {
+            self.summary.busy_model = Some(v);
+        }
+        if let Some(v) = parse_env::<usize>("SUMMARY_BUSY_MIN_MESSAGES")? {
+            self.summary.busy_min_messages = v.clamp(1, 100_000);
+        }
+        if let Some(v) = non_empty_env("SUMMARY_BUSY_EFFORT") {
+            self.summary.busy_effort = Some(v);
+        }
         if let Some(v) = parse_env::<u64>("SUMMARY_TIMEOUT_SECS")? {
             self.summary.timeout_secs = v.clamp(10, 300);
         }
@@ -1004,6 +1055,25 @@ impl AppConfig {
             summary_base_url.is_some() == has_summary_key,
             "summary.base_url and summary.api_key must either both be set or both be empty"
         );
+        anyhow::ensure!(
+            (1..=100_000).contains(&self.summary.busy_min_messages),
+            "summary.busy_min_messages must be in 1..=100000"
+        );
+        if let Some(busy_effort) = self
+            .summary
+            .busy_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            anyhow::ensure!(
+                matches!(
+                    busy_effort.to_ascii_lowercase().as_str(),
+                    "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
+                ),
+                "summary.busy_effort must be one of: none, minimal, low, medium, high, xhigh"
+            );
+        }
         if let Some(summary_url) = summary_base_url {
             validate_http_url("summary.base_url", summary_url)?;
             let parsed = reqwest::Url::parse(summary_url)
@@ -1476,5 +1546,60 @@ mod tests {
         assert!(!parsed.summary.enabled);
         assert_eq!(parsed.summary.fallback_model, "glm-5.3");
         assert!(!parsed.webapp.enabled);
+    }
+
+    #[test]
+    fn select_stage1_model_and_effort_switches_on_busy_day_threshold() {
+        let mut cfg = SummaryConfig {
+            busy_model: Some("gemini-4-neon".to_owned()),
+            busy_min_messages: 200,
+            busy_effort: Some("high".to_owned()),
+            ..SummaryConfig::default()
+        };
+
+        // Below the threshold: primary model + effort.
+        assert_eq!(
+            cfg.select_stage1_model_and_effort(199),
+            (cfg.model.as_str(), cfg.effort.as_str())
+        );
+
+        // At the threshold: busy model + busy effort.
+        assert_eq!(
+            cfg.select_stage1_model_and_effort(200),
+            ("gemini-4-neon", "high")
+        );
+        // Above the threshold: same busy pair.
+        assert_eq!(
+            cfg.select_stage1_model_and_effort(1_000),
+            ("gemini-4-neon", "high")
+        );
+
+        // Empty/whitespace busy_effort falls back to the primary effort.
+        cfg.busy_effort = Some("   ".to_owned());
+        assert_eq!(
+            cfg.select_stage1_model_and_effort(200),
+            ("gemini-4-neon", cfg.effort.as_str())
+        );
+        cfg.busy_effort = None;
+        assert_eq!(
+            cfg.select_stage1_model_and_effort(500),
+            ("gemini-4-neon", cfg.effort.as_str())
+        );
+
+        // Empty or whitespace busy_model: always the primary pair, even on busy days.
+        for busy in [Some(String::new()), Some("   ".to_owned())] {
+            cfg.busy_model = busy;
+            assert_eq!(
+                cfg.select_stage1_model_and_effort(1_000),
+                (cfg.model.as_str(), cfg.effort.as_str())
+            );
+        }
+
+        // No busy_model at all: always the primary pair.
+        cfg.busy_model = None;
+        assert_eq!(
+            cfg.select_stage1_model_and_effort(10_000),
+            (cfg.model.as_str(), cfg.effort.as_str())
+        );
     }
 }
