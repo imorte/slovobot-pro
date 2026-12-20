@@ -386,7 +386,7 @@ jobs:
         run: |
           count="$(jq '[.runs[]?.results[]?] | length' trivy-third-party-postgres.sarif)"
           if [ "${count}" -gt 0 ]; then
-            echo "::warning title=Third-party Postgres image CVEs::Found ${count} fixable HIGH/CRITICAL finding(s) in ${POSTGRES_IMAGE_REF}. See GitHub Security (Code Scanning) for details."
+            echo "::warning title=Third-party Postgres image CVEs::Found ${count} fixable HIGH/CRITICAL finding(s) in ${POSTGRES_IMAGE_REF}. See workflow summary and trivy-third-party-postgres-sarif artifact for details."
             {
               echo "### Third-party image scan: \`${POSTGRES_IMAGE_REF}\`"
               echo ""
@@ -398,9 +398,11 @@ jobs:
             echo "No fixable HIGH/CRITICAL findings in ${POSTGRES_IMAGE_REF}."
           fi
 
-      - name: Upload third-party Postgres Trivy SARIF (public repos)
-        if: always() && hashFiles('trivy-third-party-postgres.sarif') != '' && github.event.repository.private == false
-        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
+      - name: Upload third-party Postgres Trivy SARIF artifact
+        if: always() && hashFiles('trivy-third-party-postgres.sarif') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          sarif_file: trivy-third-party-postgres.sarif
-          category: trivy-third-party-postgres
+          name: trivy-third-party-postgres-sarif
+          path: trivy-third-party-postgres.sarif
+          retention-days: 14
+          if-no-files-found: warn
