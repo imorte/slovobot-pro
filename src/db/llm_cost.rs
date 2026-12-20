@@ -715,8 +715,8 @@ mod tests {
             PriceEntry::from_usd_per_mtok(LlmBilling::Subscription, 0.60, None, 2.20),
         );
 
-        let d1 = NaiveDate::from_ymd_opt(2026, 12, 19).unwrap();
-        let d2 = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+        let d1 = Utc::now().date_naive();
+        let d2 = d1.succ_opt().unwrap();
 
         tracker.add_cash_spend(d1, 10_000);
         assert!(tracker.is_budget_exceeded_for(d1, "gemini", "gemini-4-helium"));
