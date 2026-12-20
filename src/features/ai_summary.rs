@@ -1842,12 +1842,32 @@ async fn send_responses_request(
         .timeout(timeout)
         .send()
         .await
-        .map_err(|e| (0u16, format!("responses request: {e}")))?;
+        .map_err(|e| {
+            let is_timeout = e.is_timeout();
+            warn!(
+                is_timeout,
+                error = %e.without_url(),
+                "openai responses request failed"
+            );
+            (
+                0u16,
+                if is_timeout { "timeout" } else { "network" }.to_owned(),
+            )
+        })?;
 
     let is_success = resp.status().is_success();
     let status = resp.status().as_u16();
-    let Some(bytes) = read_response_bytes_limited(resp, MAX_SUMMARY_RESPONSE_BYTES).await else {
-        return Err((status, "response_too_large".to_owned()));
+    let bytes = match read_response_bytes_limited(resp, MAX_SUMMARY_RESPONSE_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            warn!(
+                status,
+                error_code = err.error_code(),
+                error = %err,
+                "openai responses body read failed"
+            );
+            return Err((status, err.error_code().to_owned()));
+        }
     };
     let text = String::from_utf8_lossy(&bytes).into_owned();
     if is_success {
@@ -1923,6 +1943,15 @@ async fn run_openai_stage(
             Err((429, _)) => return OpenAiStageOutcome::Retryable("http_429".into()),
             Err((status, _)) if status >= 500 => {
                 return OpenAiStageOutcome::Retryable("http_5xx".into());
+            }
+            Err((_, code)) if code == "timeout" => {
+                return OpenAiStageOutcome::Retryable("timeout".into());
+            }
+            Err((_, code)) if code == "network" => {
+                return OpenAiStageOutcome::Retryable("network".into());
+            }
+            Err((_, code)) if code == "response_too_large" => {
+                return OpenAiStageOutcome::Hard("response_too_large".into());
             }
             Err((0, _)) => return OpenAiStageOutcome::Retryable("network".into()),
             Err((401, _)) => return OpenAiStageOutcome::Hard("http_401".into()),
@@ -2023,8 +2052,19 @@ async fn run_openai_compatible_stage(
             OpenAiCompatErr::no_tokens(if is_timeout { "timeout" } else { "network" })
         })?;
     let status = resp.status();
-    let Some(bytes) = read_response_bytes_limited(resp, MAX_SUMMARY_RESPONSE_BYTES).await else {
-        return Err(OpenAiCompatErr::no_tokens("response_too_large"));
+    let bytes = match read_response_bytes_limited(resp, MAX_SUMMARY_RESPONSE_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            warn!(
+                provider = provider_label,
+                model,
+                status = status.as_u16(),
+                error_code = err.error_code(),
+                error = %err,
+                "openai-compatible summary body read failed"
+            );
+            return Err(OpenAiCompatErr::no_tokens(err.error_code()));
+        }
     };
     if !status.is_success() {
         warn!(
@@ -2611,6 +2651,8 @@ async fn generate_daily_ai_summary_inner(
                         "http_5xx" => "http_5xx",
                         "http_4xx" => "http_4xx",
                         "network" => "network",
+                        "timeout" => "timeout",
+                        "response_too_large" => "response_too_large",
                         "sse_error" => "sse_error",
                         "empty" => "empty",
                         "oauth_read" => "oauth_read",

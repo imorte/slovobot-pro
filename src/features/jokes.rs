@@ -16,7 +16,7 @@ use crate::config::LlmConfig;
 use crate::db::anek::{self, CachedJoke};
 use crate::error::{AppError, AppResult};
 use crate::features::text::escape_html;
-use crate::http::read_response_bytes_limited;
+use crate::http::{ReadLimitedError, read_response_bytes_limited};
 use crate::observability::{AnekdotOutcome, AnekdotSource, Metrics, record_span_error};
 
 pub const ANEKDOT_BASE_URL: &str = "https://www.anekdot.ru";
@@ -427,10 +427,8 @@ async fn fetch_anekdot_page(
         .map_err(reqwest::Error::without_url)?;
     let bytes = read_response_bytes_limited(resp, MAX_ANEKDOT_HTML_BYTES)
         .await
-        .ok_or_else(|| {
-            AppError::Other(anyhow::anyhow!(
-                "could not read anekdot.ru response within byte limit"
-            ))
+        .map_err(|err| {
+            AppError::Other(anyhow::anyhow!("could not read anekdot.ru response: {err}"))
         })?;
     tokio::task::spawn_blocking(move || {
         let html = String::from_utf8_lossy(&bytes);
@@ -766,16 +764,43 @@ async fn request_ai_joke(
             },
         );
     }
-    let Some(bytes) = read_response_bytes_limited(resp, MAX_LLM_RESPONSE_BYTES).await else {
-        return (
-            AiJokeOutcome::UpstreamError("ответ модели превышает лимит".to_owned()),
-            AiJokeMeta {
-                provider,
-                status: "too_long",
-                error_class: Some("response_too_large".to_owned()),
-                ..AiJokeMeta::default()
-            },
-        );
+    let bytes = match read_response_bytes_limited(resp, MAX_LLM_RESPONSE_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(ReadLimitedError::TooLarge) => {
+            return (
+                AiJokeOutcome::UpstreamError("ответ модели превышает лимит".to_owned()),
+                AiJokeMeta {
+                    provider,
+                    status: "too_long",
+                    error_class: Some("response_too_large".to_owned()),
+                    ..AiJokeMeta::default()
+                },
+            );
+        }
+        Err(err @ ReadLimitedError::Timeout(_)) => {
+            warn!(provider, error = %err, "llm joke response body timed out");
+            return (
+                AiJokeOutcome::UpstreamError("таймаут чтения ответа модели".to_owned()),
+                AiJokeMeta {
+                    provider,
+                    status: "error",
+                    error_class: Some("timeout".to_owned()),
+                    ..AiJokeMeta::default()
+                },
+            );
+        }
+        Err(err @ ReadLimitedError::Transport(_)) => {
+            warn!(provider, error = %err, "llm joke response body read failed");
+            return (
+                AiJokeOutcome::UpstreamError("ошибка чтения ответа модели".to_owned()),
+                AiJokeMeta {
+                    provider,
+                    status: "error",
+                    error_class: Some("http".to_owned()),
+                    ..AiJokeMeta::default()
+                },
+            );
+        }
     };
     parse_ai_joke_response(&bytes, provider)
 }

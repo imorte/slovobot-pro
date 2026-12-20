@@ -321,7 +321,7 @@ impl AssetCache {
         {
             Ok(resp) if resp.status().is_success() => {
                 match read_response_bytes_limited(resp, MAX_TWEMOJI_BYTES).await {
-                    Some(bytes) => {
+                    Ok(bytes) => {
                         let metrics_ref = self.metrics.upgrade();
                         match decode_and_cap_rgba_with_metrics(
                             bytes.clone(),
@@ -340,7 +340,10 @@ impl AssetCache {
                             }
                         }
                     }
-                    None => (None, false, TwemojiOutcome::Error),
+                    Err(err) => {
+                        debug!(hex = %hex_key, error = %err, "failed reading twemoji png body");
+                        (None, false, TwemojiOutcome::Error)
+                    }
                 }
             }
             Ok(resp)
