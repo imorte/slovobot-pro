@@ -5337,6 +5337,33 @@ async fn v1_6_miniapp_quiz_stats_auth_and_summary() {
     assert_eq!(boot["chat_id"], GROUP);
     assert_eq!(boot["tab"], "hub");
 
+    // Publishing a cached joke sends a Telegram message rather than reporting an empty cache.
+    let joke = "Анекдот для e2e-проверки публикации из Mini App";
+    slovobot_pro::db::anek::store_jokes(ctx.pool(), "random", &[(joke.to_owned(), None)])
+        .await
+        .unwrap();
+    ctx.mock.take_requests();
+    let publish = client
+        .post(format!("{base}/api/v1/chats/{GROUP}/publish"))
+        .header("Authorization", &auth_u1)
+        .json(&json!({ "action": "anek" }))
+        .send()
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM anek_cache WHERE category = 'random' AND content_hash = $1")
+        .bind(slovobot_pro::db::anek::hash_joke(joke))
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+    assert_eq!(publish.status(), 200);
+    let joke_msg = only_request(&ctx.mock, "sendMessage");
+    assert_eq!(joke_msg.fields["chat_id"], GROUP);
+    let text = joke_msg.fields["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("😂 ") && text.contains("По запросу Alice"),
+        "{text}"
+    );
+
     // 3. Full 5-question Daily Quiz lifecycle + PNG card + 50/50 hint + leaderboard
     let mut sess: Value = client
         .post(format!("{base}/api/v1/quiz/start"))

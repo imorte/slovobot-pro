@@ -494,11 +494,12 @@ async fn publish_handler(
         }
         "anek" => {
             let joke: Option<String> =
-                sqlx::query_scalar("SELECT text FROM anek_cache ORDER BY RANDOM() LIMIT 1")
+                sqlx::query_scalar("SELECT body FROM anek_cache ORDER BY RANDOM() LIMIT 1")
                     .fetch_optional(rt.state.db.pool())
                     .await
-                    .ok()
-                    .flatten();
+                    .map_err(|_| {
+                        api_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", "Ошибка БД.")
+                    })?;
             let Some(text) = joke else {
                 return Err(api_error(
                     StatusCode::NOT_FOUND,
