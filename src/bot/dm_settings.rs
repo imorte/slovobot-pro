@@ -105,10 +105,18 @@ const SET_AUTODRAW_SQL: &str =
 #[cfg(feature = "daily")]
 const SET_AUTODRAW_HOUR_SQL: &str =
     "UPDATE chats SET daily_autodraw_hour = $2, updated_at = NOW() WHERE chat_id = $1";
-const REDACT_ALL_USER_GROUP_TEXTS_SQL: &str = "UPDATE messages \
-     SET text = NULL, entities = NULL, special_payload = NULL, text_redacted = TRUE \
-     WHERE user_id = $1 AND chat_id < 0 \
-       AND (text IS NOT NULL OR entities IS NOT NULL OR special_payload IS NOT NULL)";
+const REDACT_ALL_USER_GROUP_TEXTS_SQL: &str = r#"
+    WITH cleared_summaries AS (
+        DELETE FROM public.chat_daily_summaries s
+        WHERE s.chat_id < 0 AND EXISTS (
+            SELECT 1 FROM messages m WHERE m.chat_id = s.chat_id AND m.user_id = $1
+        )
+    )
+    UPDATE messages
+    SET text = NULL, entities = NULL, special_payload = NULL, text_redacted = TRUE
+    WHERE user_id = $1 AND chat_id < 0
+      AND (text IS NOT NULL OR entities IS NOT NULL OR special_payload IS NOT NULL)
+"#;
 const SCRUB_ALL_USER_QUOTE_CONTEXTS_SQL: &str = "DELETE FROM quote_sticker_contexts q \
      WHERE q.chat_id < 0 \
        AND ( \

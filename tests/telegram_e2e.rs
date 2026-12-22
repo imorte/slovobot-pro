@@ -4563,6 +4563,27 @@ async fn welcome_promotion_edit_dm_forget_me_and_non_silent_dm_commands() {
             .unwrap();
     assert_eq!(remaining, None);
 
+    // The all-groups action also invalidates the saved summary of each affected group.
+    use slovobot_pro::features::ai_summary::{load_latest_daily_summary, save_daily_summary};
+    ctx.send(message(GROUP, 52, USER, "Еще одно сообщение в группе"))
+        .await;
+    save_daily_summary(ctx.pool(), GROUP, Utc::now().date_naive(), "Сводка группы")
+        .await
+        .unwrap();
+    ctx.callback(
+        "fm_all",
+        USER,
+        "fm:all",
+        message(USER, 60, BOT_ID, "Picker"),
+    )
+    .await;
+    assert!(
+        load_latest_daily_summary(ctx.pool(), GROUP)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
     // Previously silent group-only commands now reply clearly in DM.
     for (id, cmd) in [
         (70, "/gif"),
@@ -5566,6 +5587,37 @@ async fn v1_6_miniapp_quiz_stats_auth_and_summary() {
             .as_str()
             .unwrap()
             .contains("Итоги «Цитаты дня»")
+    );
+
+    use slovobot_pro::features::ai_summary::{load_latest_daily_summary, save_daily_summary};
+    for chat_id in [GROUP, GOLD_ONLY_GROUP] {
+        save_daily_summary(ctx.pool(), chat_id, today, "Сводка группы")
+            .await
+            .unwrap();
+    }
+    let erased = client
+        .post(format!("{base}/api/v1/chats/{GROUP}/privacy/forget-me"))
+        .header("Authorization", &auth_u1)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(erased["redacted"].as_u64().unwrap() > 0);
+    assert!(
+        load_latest_daily_summary(ctx.pool(), GROUP)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        load_latest_daily_summary(ctx.pool(), GOLD_ONLY_GROUP)
+            .await
+            .unwrap()
+            .is_some()
     );
 
     server_handle.abort();
