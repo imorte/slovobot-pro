@@ -791,16 +791,15 @@ async fn run_profanity_backfill_locked(
     min_word_len: usize,
     shutdown: Option<CancellationToken>,
 ) -> AppResult<u64> {
-    let existing: Option<(bool, i64, i32, i64)> = sqlx::query_as(
-        "SELECT completed, last_chat_id, last_message_id, processed_rows FROM backfill_progress WHERE task_name = $1",
+    let existing: Option<(bool, i64)> = sqlx::query_as(
+        "SELECT completed, processed_rows FROM backfill_progress WHERE task_name = $1",
     )
     .bind(BACKFILL_TASK_NAME)
     .fetch_optional(pool)
     .await?;
 
-    let (mut cursor_chat, mut cursor_msg, mut processed_total) = match existing {
-        Some((true, _, _, _)) => return Ok(0),
-        Some((false, c_chat, c_msg, proc_rows)) => (c_chat, c_msg, proc_rows),
+    let (was_completed, mut processed_total) = match existing {
+        Some(progress) => progress,
         None => {
             sqlx::query(
                 r#"
@@ -815,10 +814,13 @@ async fn run_profanity_backfill_locked(
             .bind(BACKFILL_FINGERPRINT)
             .execute(pool)
             .await?;
-            (i64::MIN, i32::MIN, 0_i64)
+            (false, 0)
         }
     };
 
+    // An older binary can write uncounted rows in any chat after a rollback. Start from the
+    // beginning of the uncounted index; the per-message marker excludes committed batches.
+    let (mut cursor_chat, mut cursor_msg) = (i64::MIN, i32::MIN);
     let mut total_scanned = 0_u64;
     loop {
         if shutdown
@@ -856,6 +858,9 @@ async fn run_profanity_backfill_locked(
         .await?;
 
         if rows.is_empty() {
+            if was_completed && total_scanned == 0 {
+                return Ok(0);
+            }
             sqlx::query(
                 "UPDATE backfill_progress SET completed = TRUE, updated_at = NOW() WHERE task_name = $1",
             )
