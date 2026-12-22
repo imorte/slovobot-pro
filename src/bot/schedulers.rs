@@ -27,6 +27,27 @@ const MIN_WEEKLY_DIGEST_MESSAGES: i64 = 10;
 const MIN_DAILY_SUMMARY_MESSAGES: i64 = 5;
 const SCHEDULER_BATCH_LIMIT: i64 = 100;
 
+// Quiet-chat gating must work even when the optional Stats module is disabled.
+async fn count_report_messages(
+    pool: &sqlx::PgPool,
+    chat_id: i64,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> sqlx::Result<i64> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*)
+         FROM messages m
+         JOIN users u ON u.user_id = m.user_id
+         WHERE m.chat_id = $1 AND m.created_at >= $2 AND m.created_at < $3
+           AND m.forward_origin IS NULL AND NOT m.migrated_history AND NOT u.is_bot",
+    )
+    .bind(chat_id)
+    .bind(start)
+    .bind(end)
+    .fetch_one(pool)
+    .await
+}
+
 fn home_thread(raw: Option<i64>) -> Option<ThreadId> {
     raw.and_then(|v| i32::try_from(v).ok())
         .filter(|v| *v > 0)
@@ -520,27 +541,15 @@ pub async fn run_weekly_digest_tick(
             continue;
         };
 
-        let weekly_msgs: i64 = match sqlx::query_scalar(
-            r#"
-            SELECT COUNT(*)::BIGINT
-            FROM messages
-            WHERE chat_id = $1
-              AND created_at >= $2
-              AND analytics_counted = TRUE
-            "#,
-        )
-        .bind(cand.chat_id)
-        .bind(since)
-        .fetch_one(state.db.pool())
-        .await
-        {
-            Ok(n) => n,
-            Err(err) => {
-                warn!(chat_id = cand.chat_id, error = %err, "failed counting weekly messages");
-                release_digest_claim(state.db.pool(), cand.chat_id, &cand.iso_week).await;
-                continue;
-            }
-        };
+        let weekly_msgs =
+            match count_report_messages(state.db.pool(), cand.chat_id, since, now).await {
+                Ok(n) => n,
+                Err(err) => {
+                    warn!(chat_id = cand.chat_id, error = %err, "failed counting weekly messages");
+                    release_digest_claim(state.db.pool(), cand.chat_id, &cand.iso_week).await;
+                    continue;
+                }
+            };
 
         if weekly_msgs < MIN_WEEKLY_DIGEST_MESSAGES {
             debug!(
@@ -945,20 +954,12 @@ pub async fn run_daily_summary_tick(
             continue;
         };
 
-        let daily_msgs: i64 = match sqlx::query_scalar(
-            r#"
-            SELECT COUNT(*)::BIGINT
-            FROM messages
-            WHERE chat_id = $1
-              AND created_at >= $2
-              AND created_at < $3
-              AND analytics_counted = TRUE
-            "#,
+        let daily_msgs = match count_report_messages(
+            state.db.pool(),
+            cand.chat_id,
+            cand.day_start_utc,
+            cand.day_end_utc,
         )
-        .bind(cand.chat_id)
-        .bind(cand.day_start_utc)
-        .bind(cand.day_end_utc)
-        .fetch_one(state.db.pool())
         .await
         {
             Ok(n) => n,
@@ -1401,21 +1402,8 @@ pub async fn regenerate_daily_summaries_silent(
         if row.day_start_utc > now_utc {
             continue;
         }
-        let daily_msgs: i64 = sqlx::query_scalar(
-            r#"
-            SELECT COUNT(*)::BIGINT
-            FROM messages
-            WHERE chat_id = $1
-              AND created_at >= $2
-              AND created_at < $3
-              AND analytics_counted = TRUE
-            "#,
-        )
-        .bind(row.chat_id)
-        .bind(row.day_start_utc)
-        .bind(row.day_end_utc)
-        .fetch_one(pool)
-        .await?;
+        let daily_msgs =
+            count_report_messages(pool, row.chat_id, row.day_start_utc, row.day_end_utc).await?;
 
         if daily_msgs < MIN_DAILY_SUMMARY_MESSAGES {
             continue;

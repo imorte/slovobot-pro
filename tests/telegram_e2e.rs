@@ -5099,7 +5099,16 @@ async fn v1_5_wave5_daily_buttons_schedulers_and_metrics() {
         "second autodraw tick must not re-draw ACTIVE_CHAT"
     );
 
-    // 4. Weekly Digest scheduler runs on Sunday 20:00 MSK, skips QUIET_CHAT, delivers to ACTIVE_CHAT once!
+    sqlx::query(
+        "UPDATE chats SET module_stats = FALSE, daily_summary_enabled = TRUE WHERE chat_id = $1",
+    )
+    .bind(ACTIVE_CHAT)
+    .execute(ctx.pool())
+    .await
+    .unwrap();
+    ctx.state.chat_modules.invalidate(&ACTIVE_CHAT);
+
+    // Weekly digest and daily summary should report game activity even with Stats disabled.
     // 2026-12-13 (Sunday) 17:05 UTC == 20:05 Europe/Moscow
     let sunday_evening = chrono::Utc
         .with_ymd_and_hms(2026, 12, 13, 17, 5, 0)
@@ -5152,6 +5161,18 @@ async fn v1_5_wave5_daily_buttons_schedulers_and_metrics() {
             .any(|r| r.fields["chat_id"] == ACTIVE_CHAT),
         "second digest tick in same ISO week must not resend to ACTIVE_CHAT"
     );
+
+    ctx.mock.take_requests();
+    let daily_evening = sunday_evening + chrono::Duration::hours(2);
+    slovobot_pro::bot::schedulers::run_daily_summary_tick(&ctx.bot, &ctx.state, daily_evening)
+        .await
+        .unwrap();
+    assert!(ctx.mock.requests("sendMessage").iter().any(|r| {
+        r.fields["chat_id"] == ACTIVE_CHAT
+            && r.fields["text"].as_str().is_some_and(|text| {
+                text.contains("Итоги игр дня") && !text.contains("Активность за день")
+            })
+    }));
 
     // 5. Prometheus metrics export all 5 aggregate funnel counters without PII/chat_id labels.
     let prom = ctx.state.metrics.render_prometheus(ctx.pool());
