@@ -6,12 +6,12 @@ use std::collections::HashMap;
 use std::time::Duration as StdDuration;
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
-use sqlx::{FromRow, PgPool};
+use sqlx::{Connection, FromRow, PgConnection, PgPool};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::bot::telegram::extract_profanity_skip_ranges;
-use crate::db::stats::{StatsPeriod, with_pg_retry};
+use crate::db::stats::{StatsPeriod, wait_for_pg_retry};
 use crate::error::AppResult;
 use crate::features::profanity::count_profanity;
 use crate::features::text::extract_text_stats;
@@ -778,16 +778,21 @@ pub async fn run_profanity_backfill_once(
     min_word_len: usize,
     shutdown: Option<CancellationToken>,
 ) -> AppResult<u64> {
-    let Some(lock) = ProfanityLockGuard::try_acquire(pool).await? else {
+    let Some(mut lock) = ProfanityLockGuard::try_acquire(pool).await? else {
         return Ok(0);
     };
-    let result = run_profanity_backfill_locked(pool, min_word_len, shutdown).await;
+    let result = run_profanity_backfill_locked(
+        lock.conn.as_deref_mut().expect("lock connection"),
+        min_word_len,
+        shutdown,
+    )
+    .await;
     lock.unlock().await;
     result
 }
 
 async fn run_profanity_backfill_locked(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     min_word_len: usize,
     shutdown: Option<CancellationToken>,
 ) -> AppResult<u64> {
@@ -795,7 +800,7 @@ async fn run_profanity_backfill_locked(
         "SELECT completed, last_chat_id, last_message_id, processed_rows FROM backfill_progress WHERE task_name = $1",
     )
     .bind(BACKFILL_TASK_NAME)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await?;
 
     let (mut cursor_chat, mut cursor_msg, mut processed_total) = match existing {
@@ -813,7 +818,7 @@ async fn run_profanity_backfill_locked(
             )
             .bind(BACKFILL_TASK_NAME)
             .bind(BACKFILL_FINGERPRINT)
-            .execute(pool)
+            .execute(&mut *conn)
             .await?;
             (i64::MIN, i32::MIN, 0_i64)
         }
@@ -852,7 +857,7 @@ async fn run_profanity_backfill_locked(
         .bind(cursor_chat)
         .bind(cursor_msg)
         .bind(BACKFILL_PAGE_SIZE)
-        .fetch_all(pool)
+        .fetch_all(&mut *conn)
         .await?;
 
         if rows.is_empty() {
@@ -860,7 +865,7 @@ async fn run_profanity_backfill_locked(
                 "UPDATE backfill_progress SET completed = TRUE, updated_at = NOW() WHERE task_name = $1",
             )
             .bind(BACKFILL_TASK_NAME)
-            .execute(pool)
+            .execute(&mut *conn)
             .await?;
             if total_scanned > 0 {
                 info!(scanned = total_scanned, "profanity backfill completed");
@@ -958,8 +963,8 @@ async fn run_profanity_backfill_locked(
 
         let is_last_page = (batch_len as i64) < BACKFILL_PAGE_SIZE;
 
-        with_pg_retry(|| async {
-            let mut tx = pool.begin().await?;
+        let mut persist_batch = async || -> AppResult<()> {
+            let mut tx = conn.begin().await?;
             sqlx::query("SET LOCAL lock_timeout = '2s'")
                 .execute(&mut *tx)
                 .await?;
@@ -1071,8 +1076,13 @@ async fn run_profanity_backfill_locked(
 
             tx.commit().await?;
             Ok(())
-        })
-        .await?;
+        };
+        let mut attempt = 0;
+        while let Err(err) = persist_batch().await {
+            if !wait_for_pg_retry(&err, &mut attempt).await {
+                return Err(err);
+            }
+        }
 
         if is_last_page {
             info!(scanned = total_scanned, "profanity backfill completed");
