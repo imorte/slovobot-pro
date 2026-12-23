@@ -5099,6 +5099,12 @@ async fn v1_5_wave5_daily_buttons_schedulers_and_metrics() {
         "second autodraw tick must not re-draw ACTIVE_CHAT"
     );
 
+    // 4. Weekly Digest scheduler runs on Sunday 20:00 MSK, skips QUIET_CHAT, delivers to ACTIVE_CHAT once!
+    // 2026-12-13 (Sunday) 17:05 UTC == 20:05 Europe/Moscow
+    let sunday_evening = chrono::Utc
+        .with_ymd_and_hms(2026, 12, 13, 17, 5, 0)
+        .unwrap();
+    // Turn Stats off before ingest: both reports should still include the games.
     sqlx::query(
         "UPDATE chats SET module_stats = FALSE, daily_summary_enabled = TRUE WHERE chat_id = $1",
     )
@@ -5107,12 +5113,6 @@ async fn v1_5_wave5_daily_buttons_schedulers_and_metrics() {
     .await
     .unwrap();
     ctx.state.chat_modules.invalidate(&ACTIVE_CHAT);
-
-    // Weekly digest and daily summary should report game activity even with Stats disabled.
-    // 2026-12-13 (Sunday) 17:05 UTC == 20:05 Europe/Moscow
-    let sunday_evening = chrono::Utc
-        .with_ymd_and_hms(2026, 12, 13, 17, 5, 0)
-        .unwrap();
     let msg_ts = sunday_evening.timestamp() - 3600;
     for i in 10..22 {
         let mut m = message(ACTIVE_CHAT, i, ALICE, "активное сообщение недели");
@@ -5173,6 +5173,26 @@ async fn v1_5_wave5_daily_buttons_schedulers_and_metrics() {
                 text.contains("Итоги игр дня") && !text.contains("Активность за день")
             })
     }));
+
+    // Re-enabling Stats must not retroactively count those twelve messages.
+    sqlx::query(
+        "UPDATE chats SET module_stats = TRUE, weekly_digest_last_sent_week = NULL WHERE chat_id = $1",
+    )
+    .bind(ACTIVE_CHAT)
+    .execute(ctx.pool())
+    .await
+    .unwrap();
+    ctx.state.chat_modules.invalidate(&ACTIVE_CHAT);
+    ctx.mock.take_requests();
+    slovobot_pro::bot::schedulers::run_weekly_digest_tick(&ctx.bot, &ctx.state, sunday_evening)
+        .await
+        .unwrap();
+    assert!(
+        !ctx.mock
+            .requests("sendMessage")
+            .iter()
+            .any(|r| r.fields["chat_id"] == ACTIVE_CHAT)
+    );
 
     // 5. Prometheus metrics export all 5 aggregate funnel counters without PII/chat_id labels.
     let prom = ctx.state.metrics.render_prometheus(ctx.pool());
