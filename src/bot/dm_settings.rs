@@ -105,39 +105,6 @@ const SET_AUTODRAW_SQL: &str =
 #[cfg(feature = "daily")]
 const SET_AUTODRAW_HOUR_SQL: &str =
     "UPDATE chats SET daily_autodraw_hour = $2, updated_at = NOW() WHERE chat_id = $1";
-const REDACT_ALL_USER_GROUP_TEXTS_SQL: &str = r#"
-    WITH cleared_summaries AS (
-        DELETE FROM public.chat_daily_summaries s
-        WHERE s.chat_id < 0 AND EXISTS (
-            SELECT 1 FROM messages m WHERE m.chat_id = s.chat_id AND m.user_id = $1
-        )
-    )
-    UPDATE messages
-    SET text = NULL, entities = NULL, special_payload = NULL, text_redacted = TRUE
-    WHERE user_id = $1 AND chat_id < 0
-      AND (text IS NOT NULL OR entities IS NOT NULL OR special_payload IS NOT NULL)
-"#;
-const SCRUB_ALL_USER_QUOTE_CONTEXTS_SQL: &str = "DELETE FROM quote_sticker_contexts q \
-     WHERE q.chat_id < 0 \
-       AND ( \
-           EXISTS ( \
-               SELECT 1 \
-               FROM jsonb_array_elements(COALESCE(q.payload_json->'fallback_bubbles', '[]'::jsonb)) AS b \
-               WHERE (b->>'sender_id')::BIGINT = $1 \
-           ) \
-           OR EXISTS ( \
-               SELECT 1 \
-               FROM messages m \
-               WHERE m.chat_id = q.chat_id \
-                 AND m.user_id = $1 \
-                 AND m.message_id = ANY ( \
-                     ARRAY( \
-                         SELECT (v)::INT \
-                         FROM jsonb_array_elements_text(COALESCE(q.payload_json->'message_ids', '[]'::jsonb)) AS v \
-                     ) \
-                 ) \
-           ) \
-       )";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -1150,20 +1117,7 @@ pub async fn handle_dm_forget_me_callback(
     let reply = match target {
         "cancel" => String::from("Удаление текстов отменено."),
         "all" => {
-            let cleared = sqlx::query(REDACT_ALL_USER_GROUP_TEXTS_SQL)
-                .bind(uid)
-                .execute(state.db.pool())
-                .await?
-                .rows_affected();
-            let _ = sqlx::query(SCRUB_ALL_USER_QUOTE_CONTEXTS_SQL)
-                .bind(uid)
-                .execute(state.db.pool())
-                .await;
-            let _ =
-                sqlx::query("DELETE FROM user_chat_daily_stats WHERE user_id = $1 AND chat_id < 0")
-                    .bind(uid)
-                    .execute(state.db.pool())
-                    .await;
+            let cleared = archive::redact_user_texts_in_all_groups(state.db.pool(), uid).await?;
             format!(
                 "✅ Ваши сохраненные тексты удалены во всех общих группах (обработано записей: <b>{cleared}</b>)."
             )

@@ -2869,6 +2869,7 @@ async fn generate_daily_ai_summary_inner(
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct SavedDailySummary {
     pub summary_date: NaiveDate,
+    pub created_at: DateTime<Utc>,
     pub html: String,
 }
 
@@ -2911,7 +2912,7 @@ pub async fn load_latest_daily_summary(
 ) -> sqlx::Result<Option<SavedDailySummary>> {
     sqlx::query_as::<_, SavedDailySummary>(
         r#"
-        SELECT summary_date, html
+        SELECT summary_date, created_at, html
         FROM public.chat_daily_summaries
         WHERE chat_id = $1
         ORDER BY summary_date DESC

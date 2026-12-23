@@ -1616,6 +1616,7 @@ pub struct ShareSnapshot {
     pub user_id: u64,
     pub author_label: String,
     pub html: String,
+    summary: Option<(chrono::NaiveDate, chrono::DateTime<chrono::Utc>)>,
     pub ephemeral_message_id: Option<EphemeralMessageId>,
 }
 
@@ -1644,12 +1645,14 @@ pub fn create_shareable_snapshot(
     user_id: u64,
     author_label: &str,
     html: &str,
+    summary: Option<&crate::features::ai_summary::SavedDailySummary>,
 ) -> String {
     let snapshot = ShareSnapshot {
         chat_id: chat_id.0,
         user_id,
         author_label: author_label.to_owned(),
         html: html.to_owned(),
+        summary: summary.map(|s| (s.summary_date, s.created_at)),
         ephemeral_message_id: None,
     };
     loop {
@@ -1731,8 +1734,31 @@ pub async fn handle_share_callback(
         return Ok(());
     }
 
+    // A summary can be erased or regenerated during the lifetime of the button.
+    // Only its header is cached; fetch the original revision or refuse to share.
+    let mut html = snapshot.html;
+    if let Some((date, created_at)) = snapshot.summary {
+        let saved: Option<String> = sqlx::query_scalar(
+            "SELECT html FROM public.chat_daily_summaries
+             WHERE chat_id = $1 AND summary_date = $2 AND created_at = $3",
+        )
+        .bind(snapshot.chat_id)
+        .bind(date)
+        .bind(created_at)
+        .fetch_optional(state.db.pool())
+        .await?;
+        let Some(body) = saved else {
+            let _ = bot
+                .answer_callback_query(q.id.clone())
+                .text("Сводка удалена или обновлена. Вызовите /summary ещё раз.")
+                .show_alert(true)
+                .await;
+            return Ok(());
+        };
+        html.push_str(&body);
+    }
     let author = escape_html(&snapshot.author_label);
-    let captioned = format!("{}\n\n<i>По запросу {author}</i>", snapshot.html);
+    let captioned = format!("{html}\n\n<i>По запросу {author}</i>");
     send_content_html_keep_parent(bot, state, msg.chat.id, msg.thread_id, None, &captioned).await?;
     let _ = bot
         .answer_callback_query(q.id.clone())
