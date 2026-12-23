@@ -184,18 +184,19 @@ jobs:
             exit 1
           fi
 
-          # 1. Record current running image for rollback
+          # 1. Only a successful, empty lookup means first deploy. Never stop a bot
+          # whose rollback image we could not determine.
           PREV_IMAGE=""
-          if SLOVOBOT_IMAGE="${IMAGE_REF}" docker compose -f compose.prod.yml ps -q bot </dev/null 2>/dev/null | grep -q .; then
-            PREV_IMAGE="$(docker inspect --format '{{.Config.Image}}' "$(SLOVOBOT_IMAGE="${IMAGE_REF}" docker compose -f compose.prod.yml ps -q bot </dev/null)" 2>/dev/null || true)"
-            if [ -n "${PREV_IMAGE}" ]; then
-              printf '%s\n' "${PREV_IMAGE}" > .last_good_image
-            fi
+          PREV_CID="$(SLOVOBOT_IMAGE="${IMAGE_REF}" docker compose -f compose.prod.yml ps -q bot </dev/null)"
+          if [ -n "${PREV_CID}" ]; then
+            PREV_IMAGE="$(docker inspect --format '{{.Config.Image}}' "${PREV_CID}")"
+            : "${PREV_IMAGE:?Cannot determine rollback image}"
+            printf '%s\n' "${PREV_IMAGE}" > .last_good_image
           fi
 
           # 2. Ensure Postgres is running and take pre-deploy backup
           SLOVOBOT_IMAGE="${IMAGE_REF}" docker compose -f compose.prod.yml up -d postgres </dev/null
-          COMPOSE_FILE=compose.prod.yml ./deploy/backup-postgres.sh </dev/null
+          SLOVOBOT_IMAGE="${IMAGE_REF}" COMPOSE_FILE=compose.prod.yml ./deploy/backup-postgres.sh </dev/null
 
           # 3. Pull exact immutable image digest
           SLOVOBOT_IMAGE="${IMAGE_REF}" docker compose -f compose.prod.yml pull bot </dev/null
