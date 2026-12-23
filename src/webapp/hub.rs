@@ -493,21 +493,22 @@ async fn publish_handler(
             })))
         }
         "anek" => {
-            let joke: Option<String> =
-                sqlx::query_scalar("SELECT body FROM anek_cache ORDER BY RANDOM() LIMIT 1")
-                    .fetch_optional(rt.state.db.pool())
-                    .await
-                    .map_err(|_| {
-                        api_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", "Ошибка БД.")
-                    })?;
-            let Some(text) = joke else {
+            let joke = crate::db::anek::pop_lru_joke(rt.state.db.pool(), "random")
+                .await
+                .map_err(|_| {
+                    api_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", "Ошибка БД.")
+                })?;
+            let Some(joke) = joke else {
                 return Err(api_error(
                     StatusCode::NOT_FOUND,
                     "empty_cache",
                     "В кэше пока нет анекдотов. Попробуйте /anek в чате.",
                 ));
             };
-            let html = format!("😂 {}\n\n<i>По запросу {author}</i>", escape_html(&text));
+            let html = format!(
+                "😂 {}\n\n<i>По запросу {author}</i>",
+                escape_html(&joke.body)
+            );
             send_content_html_keep_parent(&rt.bot, &rt.state, ChatId(chat_id), tid, None, &html)
                 .await
                 .map_err(|_| {
