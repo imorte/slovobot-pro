@@ -3382,10 +3382,12 @@ dependencies = [
 
 [[package]]
 name = "tg-raw"
-version = "0.3.0"
-source = "git+https://github.com/websanya/tg-raw.git?tag=v0.3.0#02100c81f261fa9dc3e0e7506e610669fcb6a1b5"
+version = "0.4.0"
+source = "git+https://github.com/websanya/tg-raw.git?tag=v0.4.0#34f5cc8e90dd7d50b41173e5c6383d500bb9eaec"
 dependencies = [
  "anyhow",
+ "bytes",
+ "futures-util",
  "reqwest",
  "serde",
  "serde_json",
