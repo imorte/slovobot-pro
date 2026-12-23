@@ -855,8 +855,45 @@ pub async fn rebuild_word_stats_from_archive(
         .unwrap_or(0))
 }
 
-struct AdvisoryLockGuard {
+pub(super) struct AdvisoryLockGuard {
     conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
+    key: i64,
+}
+
+impl AdvisoryLockGuard {
+    // Guard the session before sending the lock query: cancellation can happen
+    // after PostgreSQL granted the lock but before SQLx received its response.
+    pub(super) async fn new(pool: &PgPool, key: i64) -> AppResult<Self> {
+        Ok(Self {
+            conn: Some(pool.acquire().await?),
+            key,
+        })
+    }
+
+    pub(super) fn connection(&mut self) -> &mut PgConnection {
+        self.conn.as_deref_mut().expect("lock connection")
+    }
+
+    pub(super) async fn try_lock(&mut self) -> AppResult<bool> {
+        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(self.key)
+            .fetch_one(self.connection())
+            .await?;
+        if !locked {
+            self.conn = None;
+        }
+        Ok(locked)
+    }
+
+    pub(super) async fn unlock(mut self) {
+        if let Ok(true) = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
+            .bind(self.key)
+            .fetch_one(self.connection())
+            .await
+        {
+            self.conn = None;
+        }
+    }
 }
 
 impl Drop for AdvisoryLockGuard {
@@ -874,32 +911,14 @@ async fn rebuild_word_stats_internal(
     min_word_len: usize,
     only_if_needed: bool,
 ) -> AppResult<Option<usize>> {
-    let mut lock_conn = pool.acquire().await?;
+    let mut guard = AdvisoryLockGuard::new(pool, WORD_STATS_BACKFILL_LOCK).await?;
     sqlx::query("SELECT pg_advisory_lock($1)")
         .bind(WORD_STATS_BACKFILL_LOCK)
-        .execute(&mut *lock_conn)
+        .execute(guard.connection())
         .await?;
-    let mut guard = AdvisoryLockGuard {
-        conn: Some(lock_conn),
-    };
 
-    let result = rebuild_word_stats_locked(
-        guard.conn.as_deref_mut().expect("lock connection"),
-        min_word_len,
-        only_if_needed,
-    )
-    .await;
-
-    if let Some(mut conn) = guard.conn.take()
-        && sqlx::query("SELECT pg_advisory_unlock($1)")
-            .bind(WORD_STATS_BACKFILL_LOCK)
-            .execute(&mut *conn)
-            .await
-            .is_err()
-    {
-        let _ = conn.detach();
-    }
-
+    let result = rebuild_word_stats_locked(guard.connection(), min_word_len, only_if_needed).await;
+    guard.unlock().await;
     result
 }
 

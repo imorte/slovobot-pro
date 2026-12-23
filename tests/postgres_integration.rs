@@ -3767,9 +3767,8 @@ async fn profanity_stats_migration_0030_and_backfill_end_to_end() {
         .connect_with(pool.connect_options().as_ref().clone())
         .await
         .unwrap();
-    run_profanity_backfill_once(&single_connection_pool, 4, None)
-        .await
-        .unwrap();
+    let pool = &single_connection_pool;
+    run_profanity_backfill_once(pool, 4, None).await.unwrap();
 
     let (swear_words, swear_msgs): (i64, i64) = sqlx::query_as(
         "SELECT swear_count, swear_msg_count FROM user_chat_counters WHERE chat_id = $1 AND user_id = $2",
@@ -3785,9 +3784,7 @@ async fn profanity_stats_migration_0030_and_backfill_end_to_end() {
     );
 
     // Second run must be idempotent (swear_counted is now TRUE).
-    run_profanity_backfill_once(&single_connection_pool, 4, None)
-        .await
-        .unwrap();
+    run_profanity_backfill_once(pool, 4, None).await.unwrap();
     let swear_words_after: i64 = sqlx::query_scalar(
         "SELECT swear_count FROM user_chat_counters WHERE chat_id = $1 AND user_id = $2",
     )
