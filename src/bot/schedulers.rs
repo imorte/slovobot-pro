@@ -253,7 +253,6 @@ pub fn spawn_background_schedulers(bot: AppBot, state: AppState, shutdown: Cance
 #[derive(FromRow)]
 struct DueAutodrawChat {
     chat_id: i64,
-    home_thread_id: Option<i64>,
     local_date: NaiveDate,
     pidor_due: bool,
     human_due: bool,
@@ -279,7 +278,6 @@ pub async fn run_daily_autodraw_tick(
         localized AS (
             SELECT
                 c.chat_id,
-                c.home_thread_id,
                 c.daily_autodraw_hour,
                 c.daily_autodraw_last_attempt,
                 COALESCE(dgs.pidor_enabled, TRUE) AS pidor_enabled,
@@ -295,7 +293,8 @@ pub async fn run_daily_autodraw_tick(
         ),
         due AS (
             SELECT
-                l.chat_id, l.home_thread_id, l.local_ts::date AS local_date,
+                l.chat_id, l.local_ts::date AS local_date,
+                GREATEST(p.reveal_lease_until, h.reveal_lease_until) AS last_reveal_attempt,
                 (l.pidor_enabled AND p.chat_id IS NULL
                     AND l.daily_autodraw_last_attempt IS DISTINCT FROM l.local_ts::date) AS pidor_due,
                 (l.human_enabled AND h.chat_id IS NULL
@@ -311,10 +310,11 @@ pub async fn run_daily_autodraw_tick(
                 AND h.game_kind = 'human' AND h.roll_date = l.local_ts::date
             WHERE EXTRACT(HOUR FROM l.local_ts)::INT >= l.daily_autodraw_hour
         )
-        SELECT chat_id, home_thread_id, local_date, pidor_due, human_due, pidor_pending, human_pending
+        SELECT chat_id, local_date, pidor_due, human_due, pidor_pending, human_pending
         FROM due
         WHERE pidor_due OR human_due OR pidor_pending OR human_pending
-        ORDER BY chat_id
+        -- A full batch of failed deliveries must not starve new games or later retries.
+        ORDER BY (pidor_due OR human_due) DESC, last_reveal_attempt NULLS FIRST, chat_id
         LIMIT $2
         "#,
     )
@@ -328,15 +328,15 @@ pub async fn run_daily_autodraw_tick(
         if state.shutdown.is_cancelled() {
             break;
         }
-        // Only a new draw needs the daily claim. The existing reveal lease gates retries.
-        let claimed: Option<Option<i64>> = if chat.human_due || chat.pidor_due {
-            match sqlx::query_scalar(
+        // Recheck the live settings even for retries: earlier chats may have taken minutes.
+        // Only new draws need the daily claim. Pending winners have their own reveal lease.
+        let slot = if chat.human_due || chat.pidor_due {
+            sqlx::query_scalar(
                 r#"
                 UPDATE chats
                 SET daily_autodraw_last_attempt = $2
                 WHERE chat_id = $1
-                  AND module_daily = TRUE
-                  AND daily_autodraw_enabled = TRUE
+                  AND module_daily AND daily_autodraw_enabled
                   AND bot_status NOT IN ('left', 'kicked')
                   AND daily_autodraw_last_attempt IS DISTINCT FROM $2
                 RETURNING home_thread_id
@@ -344,26 +344,30 @@ pub async fn run_daily_autodraw_tick(
             )
             .bind(chat.chat_id)
             .bind(chat.local_date)
-            .fetch_optional(state.db.pool())
-            .await
-            {
-                Ok(v) => v,
-                Err(err) => {
-                    warn!(chat_id = chat.chat_id, error = %err, "failed claiming daily autodraw slot");
-                    continue;
-                }
-            }
         } else {
-            None
+            sqlx::query_scalar(
+                "SELECT home_thread_id FROM chats
+                 WHERE chat_id = $1 AND module_daily AND daily_autodraw_enabled
+                   AND bot_status NOT IN ('left', 'kicked')",
+            )
+            .bind(chat.chat_id)
+        };
+        let live_home_thread = match slot.fetch_optional(state.db.pool()).await {
+            Ok(Some(thread)) => thread,
+            Ok(None) => continue,
+            Err(err) => {
+                warn!(chat_id = chat.chat_id, error = %err, "failed checking daily autodraw slot");
+                continue;
+            }
         };
 
         let cid = ChatId(chat.chat_id);
-        let tid = home_thread(claimed.unwrap_or(chat.home_thread_id));
-        for (due, pending, kind) in [
-            (chat.human_due, chat.human_pending, DailyGameKind::Human),
-            (chat.pidor_due, chat.pidor_pending, DailyGameKind::Pidor),
+        let tid = home_thread(live_home_thread);
+        for (due, kind) in [
+            (chat.human_due || chat.human_pending, DailyGameKind::Human),
+            (chat.pidor_due || chat.pidor_pending, DailyGameKind::Pidor),
         ] {
-            if !(pending || due && claimed.is_some()) {
+            if !due {
                 continue;
             }
             match crate::bot::handlers::daily_games::run_scheduled_daily_roll(

@@ -5120,7 +5120,7 @@ async fn v1_5_wave5_daily_buttons_schedulers_and_metrics() {
             .any(|r| r.fields["chat_id"] == ACTIVE_CHAT)
     );
     sqlx::query(
-        "UPDATE daily_game_rolls SET reveal_lease_until = NULL
+        "UPDATE daily_game_rolls SET reveal_lease_until = NOW() - INTERVAL '1 second'
          WHERE chat_id = $1 AND roll_date = $2 AND game_kind = 'human'",
     )
     .bind(ACTIVE_CHAT)
