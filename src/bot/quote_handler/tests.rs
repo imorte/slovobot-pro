@@ -286,7 +286,8 @@ async fn animated_emoji_without_thumbnail_caches_twemoji_fallback() {
         dir.clone(),
         mock.url().join("twemoji").unwrap().to_string(),
         cemoji_test_http(),
-    );
+    )
+    .with_offline_twemoji(false);
     let bot = cemoji_test_bot(&mock);
     let metrics = Metrics::default();
     let ids = cemoji_test_ids(&["anim_ce_1"]);

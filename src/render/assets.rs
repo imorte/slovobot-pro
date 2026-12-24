@@ -238,6 +238,16 @@ impl AssetCache {
         self
     }
 
+    /// Тестовый билдер: явно переключает режим offline-twemoji вместо чтения
+    /// переменной окружения `TWEMOJI_OFFLINE` в `new`. Нужен тестам, чтобы
+    /// детерминированно ходить в локальный мок `/twemoji/...` независимо от
+    /// значения `TWEMOJI_OFFLINE` в окружении CI.
+    #[cfg(test)]
+    pub fn with_offline_twemoji(mut self, offline: bool) -> Self {
+        self.offline_twemoji = offline;
+        self
+    }
+
     pub fn ram_cache_entries(&self) -> usize {
         self.ram_images.entry_count() as usize
     }

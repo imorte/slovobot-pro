@@ -261,12 +261,14 @@ mod tests {
         buf
     }
 
-    fn temp_dir(tag: &str) -> std::path::PathBuf {
+    fn test_cache_dir(tag: &str) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("avatar_test_{tag}_{nanos}"));
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("test_avatar_{tag}_{}_{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -284,7 +286,7 @@ mod tests {
         );
         let bot: AppBot = tg_raw::StyledBot::new(raw_bot, tg, Arc::new(tg_raw::NoopButtonPolicy))
             .throttle(teloxide::adaptors::throttle::Limits::default());
-        let dir = temp_dir(tag);
+        let dir = test_cache_dir(tag);
         let assets = AssetCache::new(dir.clone(), "https://example.invalid".to_owned(), http);
         (mock, bot, assets, dir)
     }
