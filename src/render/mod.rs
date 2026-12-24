@@ -225,6 +225,15 @@ pub struct QuoteStatusEmoji {
 }
 
 #[cfg(feature = "renderer")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum QuoteMediaKind {
+    #[default]
+    Photo,
+    Sticker,
+    Gif,
+}
+
+#[cfg(feature = "renderer")]
 #[derive(Debug, Clone)]
 pub struct QuoteBubbleInput {
     pub sender_id: i64,
@@ -238,6 +247,7 @@ pub struct QuoteBubbleInput {
     pub quoted_fragment: Option<QuotedFragment>,
     pub reply: Option<QuoteReplyPreview>,
     pub media_rgba: Option<Arc<RgbaImage>>,
+    pub media_kind: QuoteMediaKind,
     pub album_media: Vec<Arc<RgbaImage>>,
     pub special: Option<QuoteSpecialCard>,
     pub custom_emojis: HashMap<String, Arc<RgbaImage>>,

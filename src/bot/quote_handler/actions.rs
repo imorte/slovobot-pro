@@ -878,6 +878,7 @@ async fn rebuild_bubbles(
                 quoted_fragment: None,
                 reply: None,
                 media_rgba: None,
+                media_kind: crate::render::QuoteMediaKind::Photo,
                 album_media: Vec::new(),
                 special: None,
                 custom_emojis: HashMap::new(),

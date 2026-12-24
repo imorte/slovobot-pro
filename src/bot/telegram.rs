@@ -3452,24 +3452,38 @@ pub fn extract_media_info(msg: &Message) -> (&'static str, Option<String>, Optio
         return ("photo", None, None);
     }
     if let Some(anim) = msg.animation() {
-        return (
-            "animation",
-            Some(anim.file.id.0.clone()),
-            Some(anim.file.unique_id.0.clone()),
-        );
+        // Quotes show only a GIF thumbnail (or a real image/gif animation);
+        // never download an undecodable MP4 payload for a quote preview.
+        let quote_fid = anim
+            .thumbnail
+            .as_ref()
+            .map(|t| t.file.id.0.clone())
+            .or_else(|| {
+                let mime = anim.mime_type.as_ref().map(|m| m.as_ref());
+                // Расширение .gif доверяем только если MIME не задан или равен
+                // application/octet-stream (как в image_document_hint): video/mp4
+                // с именем fake.gif считается видео, и file_id не отдается.
+                let gif_by_name = mime
+                    .is_none_or(|m| m.eq_ignore_ascii_case("application/octet-stream"))
+                    && anim
+                        .file_name
+                        .as_deref()
+                        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".gif"));
+                let is_gif =
+                    mime.is_some_and(|m| m.eq_ignore_ascii_case("image/gif")) || gif_by_name;
+                is_gif.then(|| anim.file.id.0.clone())
+            });
+        return ("animation", quote_fid, Some(anim.file.unique_id.0.clone()));
     }
     if let Some(sticker) = msg.sticker() {
-        // For quote rendering, prefer static thumbnail for animated/video stickers
+        // Animated/video stickers have no decodable body: quotes use only
+        // the thumbnail, never the .tgs/.webm file id.
         let fid = if sticker.is_animated() || sticker.is_video() {
-            sticker
-                .thumbnail
-                .as_ref()
-                .map(|t| t.file.id.0.clone())
-                .unwrap_or_else(|| sticker.file.id.0.clone())
+            sticker.thumbnail.as_ref().map(|t| t.file.id.0.clone())
         } else {
-            sticker.file.id.0.clone()
+            Some(sticker.file.id.0.clone())
         };
-        return ("sticker", Some(fid), Some(sticker.file.unique_id.0.clone()));
+        return ("sticker", fid, Some(sticker.file.unique_id.0.clone()));
     }
     if let Some(video) = msg.video() {
         let fid = video
@@ -3527,6 +3541,19 @@ pub fn extract_media_info(msg: &Message) -> (&'static str, Option<String>, Optio
         return ("giveaway", None, None);
     }
     ("text", None, None)
+}
+
+/// Sticker emoji metadata for quote rebuilds: .tgs/.webm stickers have no
+/// decodable preview, so the archived emoji drives the Twemoji fallback.
+pub fn extract_sticker_meta_json(msg: &Message) -> Option<serde_json::Value> {
+    let emoji = msg.sticker()?.emoji.as_deref()?.trim();
+    if emoji.is_empty() {
+        return None;
+    }
+    Some(serde_json::json!({
+        "kind": "sticker_meta",
+        "emoji": emoji,
+    }))
 }
 
 pub fn extract_forward_json(msg: &Message) -> Option<serde_json::Value> {
@@ -3888,5 +3915,198 @@ mod tests {
         assert_eq!(rows[0][3]["style"].as_str(), Some("danger"));
         assert_eq!(rows[1][0]["style"].as_str(), Some("primary"));
         assert_eq!(rows[1][1]["style"].as_str(), Some("danger"));
+    }
+
+    #[test]
+    fn extract_media_info_handles_stickers_and_animations() {
+        fn message_with(content_key: &str, content: serde_json::Value) -> teloxide::types::Message {
+            let mut base = serde_json::json!({
+                "message_id": 101,
+                "date": 1_767_225_600,
+                "chat": {"id": -1001234567890i64, "type": "supergroup", "title": "Медиа-тест"},
+            });
+            base[content_key] = content;
+            serde_json::from_value(base).unwrap()
+        }
+
+        fn assert_sticker_meta(msg: &teloxide::types::Message, emoji: &str) {
+            let parsed = extract_sticker_meta_json(msg).expect("sticker meta json");
+            assert_eq!(parsed["kind"], serde_json::json!("sticker_meta"));
+            assert_eq!(parsed["emoji"], serde_json::json!(emoji));
+        }
+
+        let msg = message_with(
+            "animation",
+            serde_json::json!({
+                "file_id": "anim_raw",
+                "file_unique_id": "u_anim",
+                "width": 480,
+                "height": 270,
+                "duration": 2,
+                "mime_type": "video/mp4",
+                "thumbnail": {
+                    "file_id": "anim_thumb",
+                    "file_unique_id": "u_anim_thumb",
+                    "width": 160,
+                    "height": 90,
+                },
+            }),
+        );
+        let (kind, file_id, unique_id) = extract_media_info(&msg);
+        assert_eq!(kind, "animation");
+        assert_eq!(file_id.as_deref(), Some("anim_thumb"));
+        assert_eq!(unique_id.as_deref(), Some("u_anim"));
+
+        let msg = message_with(
+            "animation",
+            serde_json::json!({
+                "file_id": "anim_raw2",
+                "file_unique_id": "u_anim2",
+                "width": 480,
+                "height": 270,
+                "duration": 1,
+                "mime_type": "video/mp4",
+            }),
+        );
+        let (kind, file_id, unique_id) = extract_media_info(&msg);
+        assert_eq!(kind, "animation");
+        assert!(file_id.is_none());
+        assert_eq!(unique_id.as_deref(), Some("u_anim2"));
+
+        let msg = message_with(
+            "animation",
+            serde_json::json!({
+                "file_id": "gif_anim",
+                "file_unique_id": "u_gif",
+                "width": 320,
+                "height": 320,
+                "duration": 2,
+                "mime_type": "image/gif",
+            }),
+        );
+        let (kind, file_id, unique_id) = extract_media_info(&msg);
+        assert_eq!(kind, "animation");
+        assert_eq!(file_id.as_deref(), Some("gif_anim"));
+        assert_eq!(unique_id.as_deref(), Some("u_gif"));
+
+        // video/mp4 с именем fake.gif без миниатюры: превью не скачиваем.
+        let msg = message_with(
+            "animation",
+            serde_json::json!({
+                "file_id": "fake_gif",
+                "file_unique_id": "u_fake_gif",
+                "mime_type": "video/mp4",
+                "file_name": "fake.gif",
+                "width": 480,
+                "height": 270,
+                "duration": 2,
+            }),
+        );
+        let (kind, file_id, _unique_id) = extract_media_info(&msg);
+        assert_eq!(kind, "animation");
+        assert!(
+            file_id.is_none(),
+            "video/mp4 с именем fake.gif без миниатюры должен давать file_id None"
+        );
+
+        // octet-stream с именем loop.gif: расширению .gif доверяем.
+        let msg = message_with(
+            "animation",
+            serde_json::json!({
+                "file_id": "oct_gif",
+                "file_unique_id": "u_oct_gif",
+                "mime_type": "application/octet-stream",
+                "file_name": "loop.gif",
+                "width": 320,
+                "height": 240,
+                "duration": 1,
+            }),
+        );
+        let (kind, file_id, _unique_id) = extract_media_info(&msg);
+        assert_eq!(kind, "animation");
+        assert_eq!(
+            file_id.as_deref(),
+            Some("oct_gif"),
+            "application/octet-stream с именем loop.gif должен доверять расширению .gif"
+        );
+
+        let msg = message_with(
+            "sticker",
+            serde_json::json!({
+                "file_id": "st_static",
+                "file_unique_id": "u_static",
+                "type": "regular",
+                "width": 512,
+                "height": 512,
+                "is_animated": false,
+                "is_video": false,
+                "emoji": "😎",
+            }),
+        );
+        let (kind, file_id, unique_id) = extract_media_info(&msg);
+        assert_eq!(kind, "sticker");
+        assert_eq!(file_id.as_deref(), Some("st_static"));
+        assert_eq!(unique_id.as_deref(), Some("u_static"));
+        assert_sticker_meta(&msg, "😎");
+
+        let msg = message_with(
+            "sticker",
+            serde_json::json!({
+                "file_id": "tgs_raw",
+                "file_unique_id": "u_tgs",
+                "type": "regular",
+                "width": 320,
+                "height": 320,
+                "is_animated": true,
+                "is_video": false,
+                "thumbnail": {
+                    "file_id": "tgs_thumb",
+                    "file_unique_id": "u_tgs_thumb",
+                    "width": 512,
+                    "height": 512,
+                },
+            }),
+        );
+        let (kind, file_id, unique_id) = extract_media_info(&msg);
+        assert_eq!(kind, "sticker");
+        assert_eq!(file_id.as_deref(), Some("tgs_thumb"));
+        assert_eq!(unique_id.as_deref(), Some("u_tgs"));
+
+        let msg = message_with(
+            "sticker",
+            serde_json::json!({
+                "file_id": "tgs_raw2",
+                "file_unique_id": "u_tgs2",
+                "type": "regular",
+                "width": 320,
+                "height": 320,
+                "is_animated": true,
+                "is_video": false,
+                "emoji": "🔥",
+            }),
+        );
+        let (kind, file_id, unique_id) = extract_media_info(&msg);
+        assert_eq!(kind, "sticker");
+        assert!(file_id.is_none());
+        assert_eq!(unique_id.as_deref(), Some("u_tgs2"));
+        assert_sticker_meta(&msg, "🔥");
+
+        let msg = message_with(
+            "sticker",
+            serde_json::json!({
+                "file_id": "webm_st",
+                "file_unique_id": "u_webm",
+                "type": "regular",
+                "width": 256,
+                "height": 256,
+                "is_animated": false,
+                "is_video": true,
+            }),
+        );
+        let (kind, file_id, unique_id) = extract_media_info(&msg);
+        assert_eq!(kind, "sticker");
+        assert!(file_id.is_none());
+        assert_eq!(unique_id.as_deref(), Some("u_webm"));
+        assert!(extract_sticker_meta_json(&msg).is_none());
     }
 }

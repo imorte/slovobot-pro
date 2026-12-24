@@ -7233,3 +7233,255 @@ async fn public_avatar_fallback_and_quote_emoji_status_e2e() {
         "daily sticker must contain green public photo pixels"
     );
 }
+
+#[tokio::test]
+async fn quote_renders_sticker_and_gif_previews_e2e() {
+    use image::{ImageFormat, Rgba, RgbaImage};
+    use std::io::Cursor;
+
+    const GROUP: i64 = -100_881_001;
+    const USER: i64 = 881_001;
+
+    fn png(color: [u8; 4]) -> Vec<u8> {
+        let mut buf = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(RgbaImage::from_pixel(32, 32, Rgba(color)))
+            .write_to(&mut buf, ImageFormat::Png)
+            .unwrap();
+        buf.into_inner()
+    }
+
+    fn count_px(img: &RgbaImage, f: impl Fn([u8; 4]) -> bool) -> usize {
+        img.pixels().filter(|p| f(p.0)).count()
+    }
+
+    let cyan =
+        |img: &RgbaImage| count_px(img, |[r, g, b, a]| r < 140 && g > 160 && b > 160 && a > 200);
+    let magenta =
+        |img: &RgbaImage| count_px(img, |[r, g, b, a]| r > 160 && g < 140 && b > 160 && a > 200);
+    let green =
+        |img: &RgbaImage| count_px(img, |[r, g, b, a]| r < 140 && g > 160 && b < 160 && a > 200);
+    let orange = |img: &RgbaImage| {
+        count_px(img, |[r, g, b, a]| {
+            r > 210 && g > 80 && g < 180 && b < 120 && a > 200
+        })
+    };
+    let dark_top_left = |img: &RgbaImage| {
+        let (w, h) = img.dimensions();
+        img.enumerate_pixels()
+            .filter(|(x, y, p)| {
+                let [r, g, b, a] = p.0;
+                *x < w / 2 && *y < h / 2 && a > 200 && r < 90 && g < 90 && b < 90
+            })
+            .count()
+    };
+    let file_ids = |mock: &MockTelegram| -> Vec<String> {
+        mock.requests("getFile")
+            .iter()
+            .map(|r| r.fields["file_id"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+
+    fn media_message(chat_id: i64, id: i32, from: i64, field: &str, content: Value) -> Value {
+        let mut msg = message(chat_id, id, from, "");
+        msg.as_object_mut().unwrap().remove("text");
+        msg[field] = content;
+        msg
+    }
+
+    let Some(ctx) = TestContext::new(&[GROUP], &[USER]).await else {
+        return;
+    };
+    ctx.enable_all_modules(&[GROUP]).await;
+
+    // Пре-сид Twemoji для 🔥 (U+1F525), чтобы тест проходил под TWEMOJI_OFFLINE=1.
+    let twemoji_dir = ctx.state.cfg.storage.cache_dir.join("twemoji");
+    std::fs::create_dir_all(&twemoji_dir).unwrap();
+    std::fs::write(twemoji_dir.join("1f525.png"), png([255, 110, 48, 255])).unwrap();
+
+    ctx.mock.set_file("st_static.png", png([40, 220, 220, 255]));
+    ctx.mock.set_file("tgs_thumb.png", png([230, 50, 230, 255]));
+    ctx.mock.set_file("anim_thumb.png", png([40, 220, 80, 255]));
+
+    // Кейс A: статичный .webp стикер берется из самого файла.
+    let st_static = media_message(
+        GROUP,
+        10,
+        USER,
+        "sticker",
+        json!({
+            "file_id": "st_static",
+            "file_unique_id": "u_st_static",
+            "type": "regular",
+            "width": 512,
+            "height": 512,
+            "is_animated": false,
+            "is_video": false,
+            "emoji": "😎",
+        }),
+    );
+    ctx.send(st_static.clone()).await;
+    ctx.drain().await;
+    ctx.mock.take_requests();
+    ctx.send(reply(message(GROUP, 11, USER, "/q"), st_static))
+        .await;
+    ctx.drain().await;
+
+    let ids = file_ids(&ctx.mock);
+    assert!(
+        ids.iter().any(|f| f == "st_static"),
+        "getFile st_static must be called: {ids:?}"
+    );
+    let img = image::load_from_memory(&sent_quote_sticker(&ctx.mock, GROUP))
+        .unwrap()
+        .to_rgba8();
+    assert!(cyan(&img) > 100, "quote must contain cyan sticker pixels");
+    ctx.mock.take_requests();
+
+    // Кейс B: анимированный .tgs с thumbnail берет thumbnail, а не сам tgs-файл.
+    let tgs_with_thumb = media_message(
+        GROUP,
+        20,
+        USER,
+        "sticker",
+        json!({
+            "file_id": "tgs_raw",
+            "file_unique_id": "u_tgs_raw",
+            "type": "regular",
+            "width": 320,
+            "height": 320,
+            "is_animated": true,
+            "is_video": false,
+            "emoji": "🎩",
+            "thumbnail": {
+                "file_id": "tgs_thumb",
+                "file_unique_id": "u_tgs_thumb",
+                "width": 512,
+                "height": 512,
+            },
+        }),
+    );
+    ctx.send(tgs_with_thumb.clone()).await;
+    ctx.drain().await;
+    ctx.mock.take_requests();
+    ctx.send(reply(message(GROUP, 21, USER, "/q"), tgs_with_thumb))
+        .await;
+    ctx.drain().await;
+
+    let ids = file_ids(&ctx.mock);
+    assert!(
+        ids.iter().any(|f| f == "tgs_thumb"),
+        "getFile tgs_thumb must be called: {ids:?}"
+    );
+    assert!(
+        !ids.iter().any(|f| f == "tgs_raw"),
+        "tgs_raw must not be downloaded: {ids:?}"
+    );
+    let img = image::load_from_memory(&sent_quote_sticker(&ctx.mock, GROUP))
+        .unwrap()
+        .to_rgba8();
+    assert!(
+        magenta(&img) > 100,
+        "quote must contain magenta thumbnail pixels"
+    );
+    ctx.mock.take_requests();
+
+    // Кейс C: анимированный .tgs без thumbnail дает фолбэк Twemoji 🔥.
+    let tgs_bare = media_message(
+        GROUP,
+        30,
+        USER,
+        "sticker",
+        json!({
+            "file_id": "tgs_nothumb",
+            "file_unique_id": "u_tgs_nothumb",
+            "type": "regular",
+            "width": 320,
+            "height": 320,
+            "is_animated": true,
+            "is_video": false,
+            "emoji": "🔥",
+        }),
+    );
+    ctx.send(tgs_bare.clone()).await;
+    ctx.drain().await;
+    ctx.mock.take_requests();
+    ctx.send(reply(message(GROUP, 31, USER, "/q"), tgs_bare))
+        .await;
+    ctx.drain().await;
+
+    let ids = file_ids(&ctx.mock);
+    assert!(
+        !ids.iter().any(|f| f == "tgs_nothumb"),
+        "tgs_nothumb must not be downloaded: {ids:?}"
+    );
+    let img = image::load_from_memory(&sent_quote_sticker(&ctx.mock, GROUP))
+        .unwrap()
+        .to_rgba8();
+    assert!(
+        orange(&img) > 100,
+        "quote must contain orange twemoji fallback pixels"
+    );
+    ctx.mock.take_requests();
+
+    // Кейс D: MP4-анимация с thumbnail использует thumbnail и бейдж «GIF»,
+    // при этом anim_mp4 остается проиндексированным в media_pool для /gif.
+    let anim = media_message(
+        GROUP,
+        40,
+        USER,
+        "animation",
+        json!({
+            "file_id": "anim_mp4",
+            "file_unique_id": "u_anim_mp4",
+            "width": 480,
+            "height": 270,
+            "duration": 2,
+            "mime_type": "video/mp4",
+            "thumbnail": {
+                "file_id": "anim_thumb",
+                "file_unique_id": "u_anim_thumb",
+                "width": 160,
+                "height": 90,
+            },
+        }),
+    );
+    ctx.send(anim.clone()).await;
+    ctx.drain().await;
+    ctx.mock.take_requests();
+    ctx.send(reply(message(GROUP, 41, USER, "/q"), anim)).await;
+    ctx.drain().await;
+
+    let ids = file_ids(&ctx.mock);
+    assert!(
+        ids.iter().any(|f| f == "anim_thumb"),
+        "getFile anim_thumb must be called: {ids:?}"
+    );
+    assert!(
+        !ids.iter().any(|f| f == "anim_mp4"),
+        "anim_mp4 must not be downloaded for the quote: {ids:?}"
+    );
+    let img = image::load_from_memory(&sent_quote_sticker(&ctx.mock, GROUP))
+        .unwrap()
+        .to_rgba8();
+    assert!(
+        green(&img) > 100,
+        "quote must contain green thumbnail pixels"
+    );
+    assert!(
+        dark_top_left(&img) > 10,
+        "GIF badge capsule must sit in the top-left corner"
+    );
+
+    let indexed: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM media_pool WHERE file_id = $1 AND source_chat_id = $2",
+    )
+    .bind("anim_mp4")
+    .bind(GROUP)
+    .fetch_one(ctx.pool())
+    .await
+    .unwrap();
+    assert!(
+        indexed > 0,
+        "anim_mp4 must stay indexed in media_pool for /gif"
+    );
+}

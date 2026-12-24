@@ -24,7 +24,8 @@ use crate::bot::telegram::EventNotice;
 use crate::bot::telegram::{NoticeBlock, append_rating_context};
 use crate::bot::telegram::{
     chat_type_str, extract_forward_json, extract_media_info, extract_profanity_skip_ranges,
-    extract_quote_entities, extract_special_card, is_forum_chat, is_group_chat,
+    extract_quote_entities, extract_special_card, extract_sticker_meta_json, is_forum_chat,
+    is_group_chat,
 };
 use crate::bot::{AppBot, AppState, ChatMeta, UserMeta};
 use crate::db::archive::{self, EditedMessage, NewMessage};
@@ -1064,6 +1065,7 @@ async fn persist_message(
         extract_special_card(msg)
             .and_then(sanitize_special_card_for_archive)
             .and_then(|c| serde_json::to_value(c).ok())
+            .or_else(|| extract_sticker_meta_json(msg))
     } else {
         None
     };

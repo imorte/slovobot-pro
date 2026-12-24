@@ -22,7 +22,8 @@ use tracing::warn;
 
 use crate::features::text::escape_html;
 use crate::render::{
-    QuoteBackdrop, QuoteBubbleInput, QuoteBubbleStyle, QuoteOutputFormat, QuoteRenderJob,
+    QuoteBackdrop, QuoteBubbleInput, QuoteBubbleStyle, QuoteMediaKind, QuoteOutputFormat,
+    QuoteRenderJob,
 };
 use crate::webapp::auth::{LaunchTab, hmac_sha256};
 use crate::webapp::build_direct_link;
@@ -933,6 +934,7 @@ async fn card_handler(
             quoted_fragment: None,
             reply: None,
             media_rgba: None,
+            media_kind: QuoteMediaKind::Photo,
             album_media: Vec::new(),
             special: None,
             custom_emojis: HashMap::new(),

@@ -15,8 +15,8 @@ use crate::bot::commands::{QuoteFlagOutput, parse_quote_flags};
 use crate::bot::telegram::{
     convert_message_entities, download_file_bytes, download_file_bytes_limited,
     extract_forward_json, extract_media_info, extract_quote_entities, extract_special_card,
-    is_forum_chat, is_group_chat, resolve_role_badge, send_ephemeral_html, send_png_photo,
-    send_webp_sticker,
+    extract_sticker_meta_json, is_forum_chat, is_group_chat, resolve_role_badge,
+    send_ephemeral_html, send_png_photo, send_webp_sticker,
 };
 use crate::bot::{AppBot, AppState};
 use crate::db::archive::{self, ArchivedMessage, UserRow};
@@ -30,8 +30,8 @@ use crate::render::assets::{
 };
 use crate::render::{
     PartialQuoteMode, QuoteBubbleInput, QuoteBubbleStyle, QuoteEntity, QuoteEntityKind,
-    QuoteOutputFormat, QuoteRenderJob, QuoteReplyPreview, QuoteSpecialCard, QuoteStatusEmoji,
-    QuotedFragment,
+    QuoteMediaKind, QuoteOutputFormat, QuoteRenderJob, QuoteReplyPreview, QuoteSpecialCard,
+    QuoteStatusEmoji, QuotedFragment,
 };
 
 pub(super) const QUOTE_BUSY: &str = "Бот уже готовит цитаты. Попробуйте через несколько секунд.";
@@ -42,14 +42,14 @@ const MAX_ATTACHMENT_THUMBNAIL_BYTES: usize = 1024 * 1024;
 
 fn image_document_hint(name: &str, mime: Option<&str>) -> bool {
     match mime {
-        Some("image/jpeg" | "image/png" | "image/webp") => true,
+        Some("image/jpeg" | "image/png" | "image/webp" | "image/gif") => true,
         None | Some("application/octet-stream") => Path::new(name)
             .extension()
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| {
                 matches!(
                     ext.to_ascii_lowercase().as_str(),
-                    "jpg" | "jpeg" | "png" | "webp"
+                    "jpg" | "jpeg" | "png" | "webp" | "gif"
                 )
             }),
         _ => false,
@@ -233,16 +233,28 @@ pub async fn handle_quote_command(
         }
     }
 
-    if (replied.document().is_some()
+    let refresh_special = replied.document().is_some()
         || replied.audio().is_some()
         || replied.contact().is_some()
         || replied.location().is_some()
-        || replied.venue().is_some())
+        || replied.venue().is_some();
+    let refresh_media = replied.animation().is_some() || replied.sticker().is_some();
+    if (refresh_special || refresh_media)
         && let Some(row) = archived_list
             .iter_mut()
             .find(|row| row.message_id == replied.id.0)
     {
-        row.special_payload = message_to_archived(replied).special_payload;
+        let fresh = message_to_archived(replied);
+        if refresh_special {
+            row.special_payload = fresh.special_payload;
+        } else if refresh_media {
+            // file_id обновляем всегда: если у свежего сообщения нет миниатюры,
+            // он должен стать None и стереть устаревший сырой MP4 или .tgs.
+            row.file_id = fresh.file_id;
+            if row.special_payload.is_none() {
+                row.special_payload = fresh.special_payload;
+            }
+        }
     }
 
     let partial_mode = PartialQuoteMode::from_db(&settings.partial_quote_mode);
@@ -989,12 +1001,60 @@ pub(super) async fn hydrate_bubbles_with_avatars(
             Vec::new()
         };
 
-        let media_rgba = if album_media.len() < 2 {
+        let mut media_rgba = if album_media.len() < 2 {
             primary_preview
                 .as_ref()
                 .and_then(|file| media_map.get(file).cloned())
         } else {
             None
+        };
+
+        // Sticker without a decodable preview: try the archived sticker emoji as
+        // a Twemoji fallback; otherwise the text placeholder below stays.
+        if !opts.text_only
+            && opts.include_media
+            && msg.media_type == "sticker"
+            && media_rgba.is_none()
+        {
+            let sticker_emoji = msg.special_payload.as_ref().and_then(|sp| {
+                if sp.get("kind").and_then(|v| v.as_str()) != Some("sticker_meta") {
+                    return None;
+                }
+                sp.get("emoji").and_then(|v| v.as_str())
+            });
+            let first_grapheme = sticker_emoji.and_then(|e| e.trim().graphemes(true).next());
+            if let Some(g) = first_grapheme
+                && let Some(img) = state.assets.get_twemoji(g).await
+            {
+                debug!(grapheme = %g, "quote sticker preview fell back to Twemoji");
+                media_rgba = Some(img);
+            } else {
+                debug!(
+                    chat_id = msg.chat_id,
+                    message_id = msg.message_id,
+                    "quote sticker preview unavailable; keeping text placeholder"
+                );
+            }
+        }
+
+        // Resolve the media kind BEFORE the document card may be cleared below.
+        let media_kind = if msg.media_type == "sticker" {
+            QuoteMediaKind::Sticker
+        } else if msg.media_type == "animation"
+            || (msg.media_type == "document"
+                && matches!(
+                    special.as_ref(),
+                    Some(QuoteSpecialCard::Document {
+                        file_name,
+                        mime,
+                        ..
+                    }) if mime.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("image/gif"))
+                        || file_name.to_ascii_lowercase().ends_with(".gif")
+                ))
+        {
+            QuoteMediaKind::Gif
+        } else {
+            QuoteMediaKind::Photo
         };
 
         // A picture sent as a file is already rendered as embedded media (from its
@@ -1067,6 +1127,7 @@ pub(super) async fn hydrate_bubbles_with_avatars(
             quoted_fragment,
             reply,
             media_rgba,
+            media_kind,
             album_media,
             special,
             custom_emojis,
@@ -1368,7 +1429,9 @@ pub fn message_to_archived(msg: &Message) -> ArchivedMessage {
         });
 
     let media_group_id = msg.media_group_id().map(|g| g.0.clone());
-    let special_payload = extract_special_card(msg).and_then(|c| serde_json::to_value(c).ok());
+    let special_payload = extract_special_card(msg)
+        .and_then(|c| serde_json::to_value(c).ok())
+        .or_else(|| extract_sticker_meta_json(msg));
 
     ArchivedMessage {
         id: 0,
@@ -1437,8 +1500,22 @@ mod preview_tests {
         assert!(
             decode_quote_attachment_with_metrics(bytes.into_inner(), 768, None)
                 .await
+                .is_some(),
+            "однокадровый GIF должен декодироваться как растровое превью"
+        );
+
+        let not_raster = b"%PDF-1.7\n".to_vec();
+        assert!(
+            decode_quote_attachment_with_metrics(not_raster, 768, None)
+                .await
                 .is_none()
         );
+
+        assert!(image_document_hint("loop.GIF", Some("image/gif")));
+        assert!(image_document_hint(
+            "loop.gif",
+            Some("application/octet-stream")
+        ));
         assert!(!image_document_hint("book.pdf", Some("application/pdf")));
         assert!(!image_document_hint("book.png", Some("application/pdf")));
         assert!(image_document_hint(

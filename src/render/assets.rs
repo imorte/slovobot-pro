@@ -81,7 +81,12 @@ fn decode_rgba(bytes: &[u8], raster_only: bool) -> Option<RgbaImage> {
     if raster_only
         && !matches!(
             reader.format(),
-            Some(image::ImageFormat::Jpeg | image::ImageFormat::Png | image::ImageFormat::WebP)
+            Some(
+                image::ImageFormat::Jpeg
+                    | image::ImageFormat::Png
+                    | image::ImageFormat::WebP
+                    | image::ImageFormat::Gif,
+            )
         )
     {
         return None;

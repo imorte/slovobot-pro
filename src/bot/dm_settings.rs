@@ -41,7 +41,8 @@ use crate::features::daily_games::{DailyGameKind, DailyPoolMode};
 use crate::features::text::escape_html;
 #[cfg(feature = "quotes")]
 use crate::render::{
-    QuoteBackdrop, QuoteBubbleInput, QuoteBubbleStyle, QuoteOutputFormat, QuoteRenderJob,
+    QuoteBackdrop, QuoteBubbleInput, QuoteBubbleStyle, QuoteMediaKind, QuoteOutputFormat,
+    QuoteRenderJob,
 };
 
 const CALLBACK_PREFIX: &str = "cfg:";
@@ -1659,6 +1660,7 @@ async fn send_quote_preview(
             quoted_fragment: None,
             reply: None,
             media_rgba: None,
+            media_kind: QuoteMediaKind::Photo,
             album_media: Vec::new(),
             special: None,
             custom_emojis: HashMap::new(),

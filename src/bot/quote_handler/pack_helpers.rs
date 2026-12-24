@@ -97,12 +97,24 @@ pub(super) async fn prepare_sticker_source(
     }
 
     // Fallback superset: render the replied message directly as a quote sticker at strict 512px max edge
-    let archived = match archive::get_message(state.db.pool(), chat_id.0, replied.id.0).await {
+    let mut archived = match archive::get_message(state.db.pool(), chat_id.0, replied.id.0).await {
         Ok(Some(row)) => row,
         _ => message_to_archived(replied),
     };
-    let include_media =
-        settings.include_media || replied.photo().is_some() || replied.document().is_some();
+    if replied.animation().is_some() || replied.sticker().is_some() {
+        let fresh = message_to_archived(replied);
+        // file_id присваиваем всегда: если у свежего сообщения нет миниатюры,
+        // устаревший file_id обнулится и не останется сырым MP4 или .tgs.
+        archived.file_id = fresh.file_id;
+        if archived.special_payload.is_none() {
+            archived.special_payload = fresh.special_payload;
+        }
+    }
+    let include_media = settings.include_media
+        || replied.photo().is_some()
+        || replied.document().is_some()
+        || replied.animation().is_some()
+        || replied.sticker().is_some();
     let bubbles = hydrate_bubbles(
         bot,
         state,

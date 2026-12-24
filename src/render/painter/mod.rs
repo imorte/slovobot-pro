@@ -25,7 +25,8 @@ use crate::render::cards::{compose_album_collage, paint_backdrop, rounded_rect_p
 use crate::render::encode::{pixmap_to_straight_rgba, resize_rgba, straight_rgba_to_pixmap};
 use crate::render::smart_crop::focal_crop_rect;
 use crate::render::{
-    QuoteBubbleInput, QuoteBubbleStyle, QuoteOutputFormat, QuoteRenderJob, QuoteSpecialCard,
+    QuoteBubbleInput, QuoteBubbleStyle, QuoteMediaKind, QuoteOutputFormat, QuoteRenderJob,
+    QuoteSpecialCard,
 };
 
 use self::chrome::{draw_avatar, draw_bubble_chrome, fill_clipped_accent_bar};
@@ -551,12 +552,14 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
             (None, None, 0.0)
         };
 
-        // 3b. Single embedded media (/q m) — skipped for VideoNote (which draws its own circular frame)
+        // 3b. Single embedded media (/q m), skipped for VideoNote (which draws its own circular frame)
         let (media_img, media_h) = if album_pixmap.is_none()
             && !is_video_note
             && let Some(ref raw_media) = msg.media_rgba
         {
-            let crop_rect = if job.smart_crop {
+            let is_sticker = msg.media_kind == QuoteMediaKind::Sticker;
+            // Stickers are never smart-cropped: keep the full silhouette
+            let crop_rect = if job.smart_crop && !is_sticker {
                 Some(focal_crop_rect(raw_media, 2.2))
             } else {
                 None
@@ -565,13 +568,31 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
                 Some((_, _, cw, ch)) => (cw, ch),
                 None => (raw_media.width(), raw_media.height()),
             };
-            let max_mw = max_content_w;
-            let max_mh = if job.smart_crop { 150.0 * s } else { 240.0 * s };
-            let scale_f = (max_mw / src_w.max(1) as f32)
-                .min(max_mh / src_h.max(1) as f32)
-                .min(1.0);
-            let mw = ((src_w as f32 * scale_f).round() as u32).max(1);
-            let mh = ((src_h as f32 * scale_f).round() as u32).max(1);
+            let (mw, mh) = if is_sticker {
+                // Cap the long edge at 192*s and upscale tiny fallbacks (e.g. 72x72 Twemoji)
+                let max_sticker_edge = (192.0 * s).min(max_content_w);
+                let min_upscale_edge = (128.0 * s).min(max_sticker_edge);
+                let longest = src_w.max(src_h).max(1) as f32;
+                let scale_f = if longest < min_upscale_edge {
+                    min_upscale_edge / longest
+                } else {
+                    (max_sticker_edge / longest).min(1.0)
+                };
+                (
+                    ((src_w as f32 * scale_f).round() as u32).max(1),
+                    ((src_h as f32 * scale_f).round() as u32).max(1),
+                )
+            } else {
+                let max_mw = max_content_w;
+                let max_mh = if job.smart_crop { 150.0 * s } else { 240.0 * s };
+                let scale_f = (max_mw / src_w.max(1) as f32)
+                    .min(max_mh / src_h.max(1) as f32)
+                    .min(1.0);
+                (
+                    ((src_w as f32 * scale_f).round() as u32).max(1),
+                    ((src_h as f32 * scale_f).round() as u32).max(1),
+                )
+            };
             let resized = resize_rgba(
                 raw_media,
                 crop_rect,
@@ -1092,31 +1113,107 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
         // 3e. Single embedded media (/q m)
         if let Some(ref media_rgba) = pb.media_img {
             if let Some(media_pm) = straight_rgba_to_pixmap(media_rgba) {
-                let rad = 10.0 * s;
                 let mw = media_pm.width();
                 let mh = media_pm.height();
-                if let Some(clip_path) =
-                    rounded_rect_path(0.0, 0.0, mw as f32, mh as f32, rad, rad, rad, rad)
-                    && let Some(mut local_pm) = Pixmap::new(mw, mh)
-                    && let Some(mut mask) = Mask::new(mw, mh)
-                {
-                    mask.fill_path(&clip_path, FillRule::Winding, true, Transform::identity());
-                    local_pm.draw_pixmap(
-                        0,
-                        0,
-                        media_pm.as_ref(),
-                        &PixmapPaint::default(),
-                        Transform::identity(),
-                        Some(&mask),
-                    );
+                if pb.input.media_kind == QuoteMediaKind::Sticker {
+                    // Stickers keep their silhouette and transparent corners without clipping.
                     pixmap.draw_pixmap(
                         cx.round() as i32,
                         cy.round() as i32,
-                        local_pm.as_ref(),
+                        media_pm.as_ref(),
                         &PixmapPaint::default(),
                         Transform::identity(),
                         None,
                     );
+                } else {
+                    let rad = 10.0 * s;
+                    if let Some(clip_path) =
+                        rounded_rect_path(0.0, 0.0, mw as f32, mh as f32, rad, rad, rad, rad)
+                        && let Some(mut local_pm) = Pixmap::new(mw, mh)
+                        && let Some(mut mask) = Mask::new(mw, mh)
+                    {
+                        mask.fill_path(&clip_path, FillRule::Winding, true, Transform::identity());
+                        local_pm.draw_pixmap(
+                            0,
+                            0,
+                            media_pm.as_ref(),
+                            &PixmapPaint::default(),
+                            Transform::identity(),
+                            Some(&mask),
+                        );
+                        pixmap.draw_pixmap(
+                            cx.round() as i32,
+                            cy.round() as i32,
+                            local_pm.as_ref(),
+                            &PixmapPaint::default(),
+                            Transform::identity(),
+                            None,
+                        );
+                    }
+                }
+                if pb.input.media_kind == QuoteMediaKind::Gif {
+                    let gif_font_size = 10.5 * s;
+                    let gif_line_h = 13.0 * s;
+                    let mut gif_buf =
+                        Buffer::new(font_system, Metrics::new(gif_font_size, gif_line_h));
+                    gif_buf.set_wrap(Wrap::None);
+                    gif_buf.set_size(Some(mw as f32), Some(gif_line_h * 1.2));
+                    let gif_attrs = Attrs::new()
+                        .family(Family::Name("Noto Sans"))
+                        .weight(Weight::BOLD)
+                        .color(CtColor::rgba(255, 255, 255, 245));
+                    gif_buf.set_text("GIF", &gif_attrs, Shaping::Advanced, None);
+                    gif_buf.shape_until_scroll(font_system, false);
+                    let text_w = measure_buffer_width(&gif_buf);
+                    let pill_w = text_w + 12.0 * s;
+                    let pill_h = 16.0 * s;
+                    // Капсулу рисуем только если она с отступом 7*s со всех сторон
+                    // помещается в медиа: иначе на мелких GIF бейдж переполняет кадр.
+                    if mw as f32 >= pill_w + 14.0 * s && mh as f32 >= pill_h + 14.0 * s {
+                        let px = cx + 7.0 * s;
+                        let py = cy + 7.0 * s;
+                        let rad = pill_h * 0.5;
+                        if let Some(pill_path) =
+                            rounded_rect_path(px, py, pill_w, pill_h, rad, rad, rad, rad)
+                        {
+                            let mut bg_paint = Paint::default();
+                            bg_paint.set_color_rgba8(14, 14, 22, 188);
+                            bg_paint.anti_alias = true;
+                            pixmap.fill_path(
+                                &pill_path,
+                                &bg_paint,
+                                FillRule::Winding,
+                                Transform::identity(),
+                                None,
+                            );
+                            let mut border_paint = Paint::default();
+                            border_paint.set_color_rgba8(255, 255, 255, 52);
+                            border_paint.anti_alias = true;
+                            pixmap.stroke_path(
+                                &pill_path,
+                                &border_paint,
+                                &Stroke {
+                                    width: (1.0 * s).max(1.0),
+                                    ..Stroke::default()
+                                },
+                                Transform::identity(),
+                                None,
+                            );
+                            let tx = px + (pill_w - text_w) * 0.5;
+                            let ty = py + (pill_h - gif_line_h) * 0.5;
+                            draw_text_buffer(
+                                &mut pixmap,
+                                font_system,
+                                swash_cache,
+                                &gif_buf,
+                                tx,
+                                ty,
+                                s,
+                                &[],
+                                &mut emoji_pixmap_cache,
+                            );
+                        }
+                    }
                 }
             }
             cy += pb.media_h

@@ -7,8 +7,8 @@ use image::{Rgba, RgbaImage};
 use slovobot_pro::render::painter::author_color_rgb;
 use slovobot_pro::render::{
     PollOptionCard, QuoteBackdrop, QuoteBubbleInput, QuoteBubbleStyle, QuoteEntity,
-    QuoteEntityKind, QuoteOutputFormat, QuoteRenderJob, QuoteReplyPreview, QuoteSpecialCard,
-    QuoteStatusEmoji, QuotedFragment, render_sync,
+    QuoteEntityKind, QuoteMediaKind, QuoteOutputFormat, QuoteRenderJob, QuoteReplyPreview,
+    QuoteSpecialCard, QuoteStatusEmoji, QuotedFragment, render_sync,
 };
 
 fn synthetic_avatar() -> Arc<RgbaImage> {
@@ -112,6 +112,7 @@ fn renders_rich_multi_message_quote_png_and_webp() {
                 album_media: vec![],
                 special: None,
                 custom_emojis: custom_emojis.clone(),
+                media_kind: QuoteMediaKind::Photo,
             },
             QuoteBubbleInput {
                 sender_id: 1001,
@@ -128,6 +129,7 @@ fn renders_rich_multi_message_quote_png_and_webp() {
                 album_media: vec![],
                 special: None,
                 custom_emojis: HashMap::new(),
+                media_kind: QuoteMediaKind::Photo,
             },
             QuoteBubbleInput {
                 sender_id: 2002,
@@ -148,6 +150,7 @@ fn renders_rich_multi_message_quote_png_and_webp() {
                 album_media: vec![],
                 special: None,
                 custom_emojis: HashMap::new(),
+                media_kind: QuoteMediaKind::Photo,
             },
         ],
         scale: 2.0,
@@ -244,6 +247,7 @@ fn renders_glass_partial_quote_backdrops_and_9x16_story() {
         album_media: vec![],
         special: None,
         custom_emojis: HashMap::new(),
+        media_kind: QuoteMediaKind::Photo,
     };
 
     // 1. Glass bubble on Aurora backdrop photo (/q i)
@@ -311,6 +315,7 @@ fn renders_all_special_cards_service_pill_and_album_collage() {
                 text: "📌 Вебсаня закрепил сообщение".to_owned(),
             }),
             custom_emojis: HashMap::new(),
+            media_kind: QuoteMediaKind::Photo,
         },
         QuoteBubbleInput {
             sender_id: 1001,
@@ -342,6 +347,7 @@ fn renders_all_special_cards_service_pill_and_album_collage() {
                 ],
             }),
             custom_emojis: HashMap::new(),
+            media_kind: QuoteMediaKind::Photo,
         },
         QuoteBubbleInput {
             sender_id: 2002,
@@ -361,6 +367,7 @@ fn renders_all_special_cards_service_pill_and_album_collage() {
                 seed: 987_654_321,
             }),
             custom_emojis: HashMap::new(),
+            media_kind: QuoteMediaKind::Photo,
         },
         QuoteBubbleInput {
             sender_id: 2002,
@@ -382,6 +389,7 @@ fn renders_all_special_cards_service_pill_and_album_collage() {
                 thumbnail_file_id: None,
             }),
             custom_emojis: HashMap::new(),
+            media_kind: QuoteMediaKind::Photo,
         },
         QuoteBubbleInput {
             sender_id: 3003,
@@ -398,6 +406,7 @@ fn renders_all_special_cards_service_pill_and_album_collage() {
             album_media: vec![],
             special: Some(QuoteSpecialCard::VideoNote { duration_secs: 18 }),
             custom_emojis: HashMap::new(),
+            media_kind: QuoteMediaKind::Photo,
         },
         QuoteBubbleInput {
             sender_id: 4004,
@@ -419,6 +428,7 @@ fn renders_all_special_cards_service_pill_and_album_collage() {
                 address: Some("Москва, Россия".to_owned()),
             }),
             custom_emojis: HashMap::new(),
+            media_kind: QuoteMediaKind::Photo,
         },
         QuoteBubbleInput {
             sender_id: 4004,
@@ -440,6 +450,7 @@ fn renders_all_special_cards_service_pill_and_album_collage() {
                 thumbnail_file_id: None,
             }),
             custom_emojis: HashMap::new(),
+            media_kind: QuoteMediaKind::Photo,
         },
         QuoteBubbleInput {
             sender_id: 5005,
@@ -462,6 +473,7 @@ fn renders_all_special_cards_service_pill_and_album_collage() {
             ],
             special: None,
             custom_emojis: HashMap::new(),
+            media_kind: QuoteMediaKind::Photo,
         },
     ];
 
@@ -512,6 +524,7 @@ fn golden_snapshot_determinism_and_unicode_math_symbols() {
             album_media: vec![],
             special: None,
             custom_emojis: HashMap::new(),
+            media_kind: QuoteMediaKind::Photo,
         }],
         scale: 2.0,
         style: QuoteBubbleStyle::Glass,
@@ -688,6 +701,7 @@ fn short_quote_job(emoji_status: Option<QuoteStatusEmoji>) -> QuoteRenderJob {
             album_media: vec![],
             special: None,
             custom_emojis: HashMap::new(),
+            media_kind: QuoteMediaKind::Photo,
         }],
         scale: 2.0,
         style: QuoteBubbleStyle::Glass,
@@ -699,6 +713,221 @@ fn short_quote_job(emoji_status: Option<QuoteStatusEmoji>) -> QuoteRenderJob {
         smart_crop: false,
         twemoji_map: HashMap::new(),
     }
+}
+
+#[test]
+fn renders_sticker_transparency_without_crop_and_gif_badge_overlay() {
+    fn stripe_height(img: &RgbaImage) -> u32 {
+        let mut min_y = u32::MAX;
+        let mut max_y = 0u32;
+        for (_x, y, px) in img.enumerate_pixels() {
+            let [r, g, b, a] = px.0;
+            if a > 200 && r > 220 && (60..150).contains(&g) && b < 110 {
+                if y < min_y {
+                    min_y = y;
+                }
+                if y > max_y {
+                    max_y = y;
+                }
+            }
+        }
+        if min_y == u32::MAX {
+            0
+        } else {
+            max_y - min_y + 1
+        }
+    }
+
+    let bubble = |media: Arc<RgbaImage>, kind: QuoteMediaKind| QuoteBubbleInput {
+        sender_id: 4004,
+        sender_name: "Стикер".to_owned(),
+        role_badge: None,
+        topic_name: None,
+        avatar_rgba: Some(synthetic_avatar()),
+        emoji_status: None,
+        text: String::new(),
+        entities: vec![],
+        quoted_fragment: None,
+        reply: None,
+        media_rgba: Some(media),
+        album_media: vec![],
+        special: None,
+        custom_emojis: HashMap::new(),
+        media_kind: kind,
+    };
+
+    let job_for = |media: Arc<RgbaImage>, kind: QuoteMediaKind| QuoteRenderJob {
+        messages: vec![bubble(media, kind)],
+        scale: 2.0,
+        style: QuoteBubbleStyle::Glass,
+        output_format: QuoteOutputFormat::BackdropPhoto {
+            backdrop: QuoteBackdrop::Aurora,
+        },
+        show_role_badge: true,
+        show_topic_badge: true,
+        smart_crop: true,
+        twemoji_map: HashMap::new(),
+    };
+
+    let mut tall = RgbaImage::new(200, 400);
+    for y in 0..400u32 {
+        for x in 0..200u32 {
+            let px = if (150..250).contains(&y) && (60..140).contains(&x) {
+                Rgba([255, 90, 40, 255])
+            } else {
+                Rgba([0, 0, 0, 0])
+            };
+            tall.put_pixel(x, y, px);
+        }
+    }
+    let tall = Arc::new(tall);
+
+    let sticker_out =
+        render_sync(&job_for(tall.clone(), QuoteMediaKind::Sticker)).expect("tall sticker renders");
+    let photo_out = render_sync(&job_for(tall, QuoteMediaKind::Photo)).expect("tall photo renders");
+    let sticker_img = image::load_from_memory(&sticker_out.bytes)
+        .unwrap()
+        .to_rgba8();
+    let sticker_h = stripe_height(&sticker_img);
+    assert!(sticker_h > 0, "полоса должна остаться в стикер-рендере");
+    assert!(
+        sticker_out.height > photo_out.height,
+        "высокий стикер должен давать более высокий рендер, чем умно обрезанное фото: {} против {}",
+        sticker_out.height,
+        photo_out.height
+    );
+
+    let circle = synthetic_emoji_rgba([255, 110, 48, 255]);
+    let circle_out =
+        render_sync(&job_for(circle, QuoteMediaKind::Sticker)).expect("circle sticker renders");
+    let circle_img = image::load_from_memory(&circle_out.bytes)
+        .unwrap()
+        .to_rgba8();
+    let orange = circle_img
+        .pixels()
+        .filter(|p| {
+            let [r, g, b, a] = p.0;
+            a > 200 && r > 220 && (60..170).contains(&g) && b < 120
+        })
+        .count();
+    let circle_area = (std::f32::consts::PI * 30.0f32 * 30.0) as usize;
+    assert!(
+        orange > circle_area * 2,
+        "круглый стикер должен апскейлиться: {orange} оранжевых пикселей против площади круга {circle_area}"
+    );
+
+    // Ярко-циановый квадрат 300x300 (между 256 и 384 при scale 2.0):
+    // размер медиа одинаков для Sticker и Photo, а скругление есть только у фото,
+    // поэтому у стикера строго больше циановых пикселей по углам.
+    let cyan = Arc::new(RgbaImage::from_pixel(300, 300, Rgba([40, 220, 220, 255])));
+    let mut job_sticker_sq = job_for(cyan.clone(), QuoteMediaKind::Sticker);
+    job_sticker_sq.smart_crop = false;
+    let mut job_photo_sq = job_for(cyan, QuoteMediaKind::Photo);
+    job_photo_sq.smart_crop = false;
+    let cyan_sticker_out = render_sync(&job_sticker_sq).expect("cyan sticker renders");
+    let cyan_photo_out = render_sync(&job_photo_sq).expect("cyan photo renders");
+    let cyan_sticker_img = image::load_from_memory(&cyan_sticker_out.bytes)
+        .unwrap()
+        .to_rgba8();
+    let cyan_photo_img = image::load_from_memory(&cyan_photo_out.bytes)
+        .unwrap()
+        .to_rgba8();
+    assert_eq!(cyan_sticker_img.dimensions(), cyan_photo_img.dimensions());
+
+    let bright_cyan = |img: &RgbaImage| {
+        img.pixels()
+            .filter(|p| {
+                let [r, g, b, a] = p.0;
+                a > 200 && (20..90).contains(&r) && g > 180 && b > 180
+            })
+            .count()
+    };
+    let sticker_cyan = bright_cyan(&cyan_sticker_img);
+    let photo_cyan = bright_cyan(&cyan_photo_img);
+    assert!(
+        sticker_cyan > photo_cyan,
+        "стикер не должен обрезаться скруглением: {sticker_cyan} циановых пикселей против {photo_cyan} у фото"
+    );
+
+    // Крошечный GIF 24x16: бейдж «GIF» не влезает, рендер обязан совпадать
+    // с рендером фото пиксель в пиксель.
+    let tiny = || Arc::new(RgbaImage::from_pixel(24, 16, Rgba([220, 230, 255, 255])));
+    let tiny_gif_out =
+        render_sync(&job_for(tiny(), QuoteMediaKind::Gif)).expect("tiny gif renders");
+    let tiny_photo_out =
+        render_sync(&job_for(tiny(), QuoteMediaKind::Photo)).expect("tiny photo renders");
+    let tiny_gif_img = image::load_from_memory(&tiny_gif_out.bytes)
+        .unwrap()
+        .to_rgba8();
+    let tiny_photo_img = image::load_from_memory(&tiny_photo_out.bytes)
+        .unwrap()
+        .to_rgba8();
+    assert_eq!(
+        tiny_gif_img.dimensions(),
+        tiny_photo_img.dimensions(),
+        "крошечный GIF и фото должны давать одинаковый размер холста"
+    );
+    let mut tiny_diffs = 0usize;
+    for (x, y, pa) in tiny_gif_img.enumerate_pixels() {
+        if pa.0 != tiny_photo_img.get_pixel(x, y).0 {
+            tiny_diffs += 1;
+        }
+    }
+    assert_eq!(
+        tiny_diffs, 0,
+        "крошечный GIF 24x16 не должен рисовать бейдж: расхождений с фото {tiny_diffs} px"
+    );
+
+    let solid = || Arc::new(RgbaImage::from_pixel(240, 180, Rgba([220, 230, 255, 255])));
+    let photo_solid =
+        render_sync(&job_for(solid(), QuoteMediaKind::Photo)).expect("solid photo renders");
+    let gif_solid = render_sync(&job_for(solid(), QuoteMediaKind::Gif)).expect("solid gif renders");
+    let photo_img = image::load_from_memory(&photo_solid.bytes)
+        .unwrap()
+        .to_rgba8();
+    let gif_img = image::load_from_memory(&gif_solid.bytes)
+        .unwrap()
+        .to_rgba8();
+    assert_eq!(photo_img.dimensions(), gif_img.dimensions());
+
+    let (w, h) = photo_img.dimensions();
+    let mut diffs = 0usize;
+    let mut dark = 0usize;
+    let mut white = 0usize;
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (u32::MAX, u32::MAX, 0u32, 0u32);
+    for (x, y, pa) in photo_img.enumerate_pixels() {
+        let pb = gif_img.get_pixel(x, y);
+        if pa.0 != pb.0 {
+            diffs += 1;
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+            assert!(
+                x > w / 4 && x < (w * 2) / 3 && y > h / 4 && y < (h * 2) / 3,
+                "изменения бейджа «GIF» вне левого верхнего угла медиа: пиксель ({x}, {y}) при {w}x{h}"
+            );
+            let [r, g, b, a] = pb.0;
+            if a > 200 && r < 90 && g < 90 && b < 90 {
+                dark += 1;
+            }
+            if a > 200 && r > 230 && g > 230 && b > 230 {
+                white += 1;
+            }
+        }
+    }
+    assert!(
+        diffs > 100,
+        "бейдж «GIF» должен рисовать пиксели: {diffs} px"
+    );
+    assert!(
+        max_x - min_x <= 130 && max_y - min_y <= 50,
+        "бейдж «GIF» должен быть компактной капсулой: {}x{}",
+        max_x - min_x + 1,
+        max_y - min_y + 1
+    );
+    assert!(dark > 0, "у бейджа «GIF» должна быть темная капсула");
+    assert!(white > 0, "у бейджа «GIF» должны быть белые глифы");
 }
 
 #[test]
