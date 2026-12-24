@@ -937,6 +937,7 @@ fn assert_quote_settings_buttons(request: &CapturedRequest, scope: i64, is_forum
     ];
     if scope < 0 {
         expected.push("role");
+        expected.push("close");
     }
     if is_forum {
         expected.push("topic");
@@ -5119,7 +5120,7 @@ async fn manual_delete_and_close_buttons_remove_trigger_commands_e2e() {
         .set_response("sendMessage", message(GROUP, 501, BOT_ID, "Controls"));
     ctx.send(reply(message(GROUP, 12, BOB, "/q"), src_a.clone()))
         .await;
-    ctx.drain().await;
+    ctx.drain_commands().await;
 
     let sticker_a = only_request(&ctx.mock, "sendSticker");
     assert_eq!(sticker_a.fields["reply_parameters"]["message_id"], 10);
@@ -5296,7 +5297,7 @@ async fn manual_delete_and_close_buttons_remove_trigger_commands_e2e() {
     ctx.mock
         .set_response("sendMessage", message(GROUP, 600, BOT_ID, "Help hub"));
     ctx.send(message(GROUP, 30, ALICE, "/help")).await;
-    ctx.drain().await;
+    ctx.drain_commands().await;
     let help_panel_kb = only_request(&ctx.mock, "sendMessage").fields["reply_markup"].clone();
     let close_data = find_button_data(&help_panel_kb, Some("❌ Закрыть"), None)
         .expect("/help panel must have a close button");
@@ -5350,7 +5351,7 @@ async fn manual_delete_and_close_buttons_remove_trigger_commands_e2e() {
         .set_response("sendMessage", message(GROUP, 521, BOT_ID, "Controls"));
     ctx.send(reply(message(GROUP, 41, BOB, "/q"), src_d.clone()))
         .await;
-    ctx.drain().await;
+    ctx.drain_commands().await;
 
     ctx.mock.take_requests();
     ctx.mock.set_response("deleteMessage", json!(true));
@@ -5361,7 +5362,7 @@ async fn manual_delete_and_close_buttons_remove_trigger_commands_e2e() {
         message(GROUP, 521, BOT_ID, "Controls"),
     ))
     .await;
-    ctx.drain().await;
+    ctx.drain_commands().await;
     let deleted_d: Vec<i64> = ctx
         .mock
         .requests("deleteMessage")
