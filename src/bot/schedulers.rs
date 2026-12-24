@@ -31,6 +31,41 @@ const SCHEDULER_BATCH_LIMIT: i64 = 100;
 #[cfg(feature = "daily")]
 const AUTODRAW_RETRY_COOLDOWN_SECS: i32 = 600;
 
+// Quiet-chat gating must work even when the optional Stats module is disabled.
+async fn count_report_messages(
+    pool: &sqlx::PgPool,
+    chat_id: i64,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    stats_enabled: bool,
+) -> sqlx::Result<i64> {
+    // When showing Stats, use the same population as the member ranking. In
+    // particular, don't report messages from periods when collection was off.
+    if stats_enabled && cfg!(feature = "stats") {
+        return sqlx::query_scalar(
+            "SELECT COUNT(*) FROM messages
+             WHERE chat_id = $1 AND created_at >= $2 AND created_at < $3 AND analytics_counted",
+        )
+        .bind(chat_id)
+        .bind(start)
+        .bind(end)
+        .fetch_one(pool)
+        .await;
+    }
+    sqlx::query_scalar(
+        "SELECT COUNT(*)
+         FROM messages m
+         JOIN users u ON u.user_id = m.user_id
+         WHERE m.chat_id = $1 AND m.created_at >= $2 AND m.created_at < $3
+           AND m.forward_origin IS NULL AND NOT m.migrated_history AND NOT u.is_bot",
+    )
+    .bind(chat_id)
+    .bind(start)
+    .bind(end)
+    .fetch_one(pool)
+    .await
+}
+
 fn home_thread(raw: Option<i64>) -> Option<ThreadId> {
     raw.and_then(|v| i32::try_from(v).ok())
         .filter(|v| *v > 0)
@@ -523,18 +558,13 @@ pub async fn run_weekly_digest_tick(
             continue;
         };
 
-        let weekly_msgs: i64 = match sqlx::query_scalar(
-            r#"
-            SELECT COUNT(*)::BIGINT
-            FROM messages
-            WHERE chat_id = $1
-              AND created_at >= $2
-              AND analytics_counted = TRUE
-            "#,
+        let weekly_msgs = match count_report_messages(
+            state.db.pool(),
+            cand.chat_id,
+            since,
+            now,
+            chat.module_stats,
         )
-        .bind(cand.chat_id)
-        .bind(since)
-        .fetch_one(state.db.pool())
         .await
         {
             Ok(n) => n,
@@ -570,7 +600,7 @@ pub async fn run_weekly_digest_tick(
             &chat.title,
             modules,
             weekly_msgs,
-            since,
+            since..now,
             cand.local_date,
         )
         .await
@@ -948,20 +978,13 @@ pub async fn run_daily_summary_tick(
             continue;
         };
 
-        let daily_msgs: i64 = match sqlx::query_scalar(
-            r#"
-            SELECT COUNT(*)::BIGINT
-            FROM messages
-            WHERE chat_id = $1
-              AND created_at >= $2
-              AND created_at < $3
-              AND analytics_counted = TRUE
-            "#,
+        let daily_msgs = match count_report_messages(
+            state.db.pool(),
+            cand.chat_id,
+            cand.day_start_utc,
+            cand.day_end_utc,
+            chat.module_stats,
         )
-        .bind(cand.chat_id)
-        .bind(cand.day_start_utc)
-        .bind(cand.day_end_utc)
-        .fetch_one(state.db.pool())
         .await
         {
             Ok(n) => n,
@@ -1404,20 +1427,13 @@ pub async fn regenerate_daily_summaries_silent(
         if row.day_start_utc > now_utc {
             continue;
         }
-        let daily_msgs: i64 = sqlx::query_scalar(
-            r#"
-            SELECT COUNT(*)::BIGINT
-            FROM messages
-            WHERE chat_id = $1
-              AND created_at >= $2
-              AND created_at < $3
-              AND analytics_counted = TRUE
-            "#,
+        let daily_msgs = count_report_messages(
+            pool,
+            row.chat_id,
+            row.day_start_utc,
+            row.day_end_utc,
+            row.module_stats,
         )
-        .bind(row.chat_id)
-        .bind(row.day_start_utc)
-        .bind(row.day_end_utc)
-        .fetch_one(pool)
         .await?;
 
         if daily_msgs < MIN_DAILY_SUMMARY_MESSAGES {
@@ -1873,9 +1889,10 @@ async fn build_weekly_digest_html(
     chat_title: &str,
     modules: ChatModules,
     weekly_msgs: i64,
-    since: DateTime<Utc>,
+    window: std::ops::Range<DateTime<Utc>>,
     local_date: NaiveDate,
 ) -> AppResult<Option<String>> {
+    let since = window.start;
     let mut sections: Vec<String> = Vec::new();
 
     if modules.stats && cfg!(feature = "stats") {
@@ -1892,6 +1909,7 @@ async fn build_weekly_digest_html(
             LEFT JOIN users u ON u.user_id = m.user_id
             WHERE m.chat_id = $1
               AND m.created_at >= $2
+              AND m.created_at < $3
               AND m.analytics_counted = TRUE
               AND m.user_id IS NOT NULL
             GROUP BY m.user_id, u.first_name, u.last_name, u.username
@@ -1901,6 +1919,7 @@ async fn build_weekly_digest_html(
         )
         .bind(chat_id)
         .bind(since)
+        .bind(window.end)
         .fetch_all(pool)
         .await?;
 

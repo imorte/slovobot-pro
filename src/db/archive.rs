@@ -1870,46 +1870,57 @@ pub async fn redact_user_texts_in_chat(
     chat_id: i64,
     user_id: i64,
 ) -> AppResult<u64> {
+    redact_user_texts(pool, Some(chat_id), user_id).await
+}
+
+pub(crate) async fn redact_user_texts_in_all_groups(pool: &PgPool, user_id: i64) -> AppResult<u64> {
+    redact_user_texts(pool, None, user_id).await
+}
+
+async fn redact_user_texts(pool: &PgPool, chat_id: Option<i64>, user_id: i64) -> AppResult<u64> {
     const BATCH_LIMIT: i64 = 5000;
     let mut total = 0u64;
     loop {
-        let res = sqlx::query(
+        // Invalidate only summaries of chats actually redacted in this batch.
+        // A repeat request must not remove a newer summary of other members' texts.
+        let affected: i64 = sqlx::query_scalar(
             r#"
             WITH doomed AS (
                 SELECT chat_id, message_id
                 FROM messages
-                WHERE chat_id = $1 AND user_id = $2
+                WHERE (chat_id = $1 OR ($1 IS NULL AND chat_id < 0)) AND user_id = $2
                   AND (text IS NOT NULL OR entities IS NOT NULL OR special_payload IS NOT NULL)
-                LIMIT $3
+                ORDER BY chat_id, message_id
+                LIMIT $3 FOR UPDATE
+            ), redacted AS (
+                UPDATE messages m
+                SET text = NULL, entities = NULL, special_payload = NULL, text_redacted = TRUE
+                FROM doomed d
+                WHERE m.chat_id = d.chat_id AND m.message_id = d.message_id
+                RETURNING m.chat_id
+            ), cleared AS (
+                DELETE FROM public.chat_daily_summaries
+                WHERE chat_id IN (SELECT chat_id FROM redacted)
             )
-            UPDATE messages m
-            SET text = NULL, entities = NULL, special_payload = NULL, text_redacted = TRUE
-            FROM doomed d
-            WHERE m.chat_id = d.chat_id AND m.message_id = d.message_id
+            SELECT COUNT(*) FROM redacted
             "#,
         )
         .bind(chat_id)
         .bind(user_id)
         .bind(BATCH_LIMIT)
-        .execute(pool)
+        .fetch_one(pool)
         .await?;
-        let affected = res.rows_affected();
-        total += affected;
-        if affected < BATCH_LIMIT as u64 {
+        total += affected as u64;
+        if affected < BATCH_LIMIT {
             break;
         }
         tokio::task::yield_now().await;
     }
-    // Also wipe saved daily summaries for this chat so redacted user text never lingers in /summary.
-    sqlx::query("DELETE FROM public.chat_daily_summaries WHERE chat_id = $1")
-        .bind(chat_id)
-        .execute(pool)
-        .await?;
     // Also scrub any quote sticker contexts containing this user's messages or fallback text.
-    let _ = sqlx::query(
+    sqlx::query(
         r#"
         DELETE FROM quote_sticker_contexts q
-        WHERE q.chat_id = $1
+        WHERE (q.chat_id = $1 OR ($1 IS NULL AND q.chat_id < 0))
           AND (
               EXISTS (
                   SELECT 1
@@ -1919,7 +1930,7 @@ pub async fn redact_user_texts_in_chat(
               OR EXISTS (
                   SELECT 1
                   FROM messages m
-                  WHERE m.chat_id = $1
+                  WHERE m.chat_id = q.chat_id
                     AND m.user_id = $2
                     AND m.message_id = ANY (
                         ARRAY(
@@ -1934,28 +1945,20 @@ pub async fn redact_user_texts_in_chat(
     .bind(chat_id)
     .bind(user_id)
     .execute(pool)
-    .await;
-    // Also delete per-day activity timeline rows for this user in the chat (/forget_me privacy).
-    let _ = sqlx::query("DELETE FROM user_chat_daily_stats WHERE chat_id = $1 AND user_id = $2")
-        .bind(chat_id)
-        .bind(user_id)
-        .execute(pool)
-        .await;
-    // Also scrub user's quiz sessions/scores and invalidate any daily round quoting their messages.
-    let _ = sqlx::query("DELETE FROM quote_game_sessions WHERE chat_id = $1 AND user_id = $2")
-        .bind(chat_id)
-        .bind(user_id)
-        .execute(pool)
-        .await;
-    let _ = sqlx::query("DELETE FROM quote_game_daily_scores WHERE chat_id = $1 AND user_id = $2")
-        .bind(chat_id)
-        .bind(user_id)
-        .execute(pool)
-        .await;
-    let _ = sqlx::query(
+    .await?;
+    sqlx::query(
+        "DELETE FROM user_chat_daily_stats
+         WHERE (chat_id = $1 OR ($1 IS NULL AND chat_id < 0)) AND user_id = $2",
+    )
+    .bind(chat_id)
+    .bind(user_id)
+    .execute(pool)
+    .await?;
+    // Sessions store message IDs, not text. Keep earned scores and the one-round-per-day limit.
+    sqlx::query(
         r#"
         DELETE FROM quote_game_daily_rounds r
-        WHERE r.chat_id = $1
+        WHERE (r.chat_id = $1 OR ($1 IS NULL AND r.chat_id < 0))
           AND EXISTS (
               SELECT 1 FROM jsonb_array_elements(r.questions_json) AS q
               WHERE (q->>'correct_user_id')::BIGINT = $2
@@ -1965,7 +1968,7 @@ pub async fn redact_user_texts_in_chat(
     .bind(chat_id)
     .bind(user_id)
     .execute(pool)
-    .await;
+    .await?;
     Ok(total)
 }
 

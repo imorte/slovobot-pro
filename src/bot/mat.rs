@@ -396,8 +396,14 @@ async fn handle_mat_me(bot: &AppBot, state: &AppState, msg: &Message) -> AppResu
         escape_html(&safe_author)
     );
 
-    let share_id =
-        create_shareable_snapshot(state, msg.chat.id, user.id.0, &safe_author, &public_html);
+    let share_id = create_shareable_snapshot(
+        state,
+        msg.chat.id,
+        user.id.0,
+        &safe_author,
+        &public_html,
+        None,
+    );
     let copy_line = format!(
         "Мой мат-рейтинг: {:.1}% ({} {}, {tier})",
         p.swear_pct,

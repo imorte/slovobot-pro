@@ -6,12 +6,12 @@ use std::collections::HashMap;
 use std::time::Duration as StdDuration;
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
-use sqlx::{FromRow, PgPool};
+use sqlx::{Connection, FromRow, PgConnection, PgPool};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::bot::telegram::extract_profanity_skip_ranges;
-use crate::db::stats::{StatsPeriod, with_pg_retry};
+use crate::db::stats::{AdvisoryLockGuard, StatsPeriod, wait_for_pg_retry};
 use crate::error::AppResult;
 use crate::features::profanity::count_profanity;
 use crate::features::text::extract_text_stats;
@@ -690,6 +690,7 @@ pub async fn release_weekly_mat_quiz_claim(pool: &PgPool, chat_id: i64, week_key
 struct BackfillMsgRow {
     chat_id: i64,
     message_id: i32,
+    row_version: i64,
     user_id: i64,
     text: String,
     entities: Option<serde_json::Value>,
@@ -700,50 +701,6 @@ const BACKFILL_TASK_NAME: &str = "profanity_v1_11";
 const BACKFILL_FINGERPRINT: &str = "profanity_v1_11_swear_counted";
 const BACKFILL_LOCK_KEY: i64 = 0x534C_4F56_4D41_5431;
 const BACKFILL_PAGE_SIZE: i64 = 2000;
-
-/// Drop-safe session advisory lock guard (prevents leaking the lock back to the pool on cancel).
-struct ProfanityLockGuard {
-    conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
-}
-
-impl ProfanityLockGuard {
-    async fn try_acquire(pool: &PgPool) -> AppResult<Option<Self>> {
-        let mut conn = pool.acquire().await?;
-        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
-            .bind(BACKFILL_LOCK_KEY)
-            .fetch_one(&mut *conn)
-            .await?;
-        if locked {
-            Ok(Some(Self { conn: Some(conn) }))
-        } else {
-            Ok(None)
-        }
-    }
-
-    async fn unlock(mut self) {
-        if let Some(mut conn) = self.conn.take() {
-            let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
-                .bind(BACKFILL_LOCK_KEY)
-                .execute(&mut *conn)
-                .await;
-        }
-    }
-}
-
-impl Drop for ProfanityLockGuard {
-    fn drop(&mut self) {
-        if let Some(mut conn) = self.conn.take()
-            && let Ok(handle) = tokio::runtime::Handle::try_current()
-        {
-            handle.spawn(async move {
-                let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
-                    .bind(BACKFILL_LOCK_KEY)
-                    .execute(&mut *conn)
-                    .await;
-            });
-        }
-    }
-}
 
 #[derive(Default)]
 struct DailyAgg {
@@ -767,7 +724,7 @@ struct PageAggregation {
     totals: std::collections::BTreeMap<(i64, i64), TotalAgg>,
     counted_cids: Vec<i64>,
     counted_mids: Vec<i32>,
-    scanned: u64,
+    row_versions: Vec<i64>,
 }
 
 /// Resumable, non-destructive background backfill of `user_chat_daily_stats` and
@@ -778,29 +735,29 @@ pub async fn run_profanity_backfill_once(
     min_word_len: usize,
     shutdown: Option<CancellationToken>,
 ) -> AppResult<u64> {
-    let Some(lock) = ProfanityLockGuard::try_acquire(pool).await? else {
+    let mut lock = AdvisoryLockGuard::new(pool, BACKFILL_LOCK_KEY).await?;
+    if !lock.try_lock().await? {
         return Ok(0);
-    };
-    let result = run_profanity_backfill_locked(pool, min_word_len, shutdown).await;
+    }
+    let result = run_profanity_backfill_locked(lock.connection(), min_word_len, shutdown).await;
     lock.unlock().await;
     result
 }
 
 async fn run_profanity_backfill_locked(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     min_word_len: usize,
     shutdown: Option<CancellationToken>,
 ) -> AppResult<u64> {
-    let existing: Option<(bool, i64, i32, i64)> = sqlx::query_as(
-        "SELECT completed, last_chat_id, last_message_id, processed_rows FROM backfill_progress WHERE task_name = $1",
+    let existing: Option<(bool, i64)> = sqlx::query_as(
+        "SELECT completed, processed_rows FROM backfill_progress WHERE task_name = $1",
     )
     .bind(BACKFILL_TASK_NAME)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await?;
 
-    let (mut cursor_chat, mut cursor_msg, mut processed_total) = match existing {
-        Some((true, _, _, _)) => return Ok(0),
-        Some((false, c_chat, c_msg, proc_rows)) => (c_chat, c_msg, proc_rows),
+    let (was_completed, mut processed_total) = match existing {
+        Some(progress) => progress,
         None => {
             sqlx::query(
                 r#"
@@ -813,12 +770,15 @@ async fn run_profanity_backfill_locked(
             )
             .bind(BACKFILL_TASK_NAME)
             .bind(BACKFILL_FINGERPRINT)
-            .execute(pool)
+            .execute(&mut *conn)
             .await?;
-            (i64::MIN, i32::MIN, 0_i64)
+            (false, 0)
         }
     };
 
+    // An older binary can write uncounted rows in any chat after a rollback. Start from the
+    // beginning of the uncounted index; the per-message marker excludes committed batches.
+    let (mut cursor_chat, mut cursor_msg) = (i64::MIN, i32::MIN);
     let mut total_scanned = 0_u64;
     loop {
         if shutdown
@@ -830,7 +790,8 @@ async fn run_profanity_backfill_locked(
 
         let rows: Vec<BackfillMsgRow> = sqlx::query_as(
             r#"
-            SELECT m.chat_id, m.message_id, m.user_id, m.text, m.entities, m.created_at
+            SELECT m.chat_id, m.message_id, m.user_id, m.text, m.entities, m.created_at,
+                   m.xmin::text::bigint AS row_version
             FROM messages m
             LEFT JOIN users u ON u.user_id = m.user_id
             WHERE (m.chat_id, m.message_id) > ($1, $2)
@@ -852,15 +813,18 @@ async fn run_profanity_backfill_locked(
         .bind(cursor_chat)
         .bind(cursor_msg)
         .bind(BACKFILL_PAGE_SIZE)
-        .fetch_all(pool)
+        .fetch_all(&mut *conn)
         .await?;
 
         if rows.is_empty() {
+            if was_completed && total_scanned == 0 {
+                return Ok(0);
+            }
             sqlx::query(
                 "UPDATE backfill_progress SET completed = TRUE, updated_at = NOW() WHERE task_name = $1",
             )
             .bind(BACKFILL_TASK_NAME)
-            .execute(pool)
+            .execute(&mut *conn)
             .await?;
             if total_scanned > 0 {
                 info!(scanned = total_scanned, "profanity backfill completed");
@@ -870,8 +834,8 @@ async fn run_profanity_backfill_locked(
 
         let batch_len = rows.len();
         let last = rows.last().expect("non-empty batch");
-        cursor_chat = last.chat_id;
-        cursor_msg = last.message_id;
+        let next_chat = last.chat_id;
+        let next_msg = last.message_id;
 
         // Offload CPU-bound profanity regex & entity parsing to blocking pool.
         let agg = tokio::task::spawn_blocking(move || {
@@ -880,10 +844,10 @@ async fn run_profanity_backfill_locked(
                 totals: std::collections::BTreeMap::new(),
                 counted_cids: Vec::with_capacity(rows.len()),
                 counted_mids: Vec::with_capacity(rows.len()),
-                scanned: 0,
+                row_versions: Vec::with_capacity(rows.len()),
             };
             for row in rows {
-                out.scanned += 1;
+                out.row_versions.push(row.row_version);
                 out.counted_cids.push(row.chat_id);
                 out.counted_mids.push(row.message_id);
                 if row.text.trim_start().starts_with('/') {
@@ -934,9 +898,6 @@ async fn run_profanity_backfill_locked(
         .await
         .map_err(|err| crate::error::AppError::Other(err.into()))?;
 
-        total_scanned += agg.scanned;
-        processed_total += agg.scanned as i64;
-
         // Pre-build sorted UNNEST slices; commit in strict lock order matching live ingest:
         // messages (swear_counted) -> user_chat_counters -> user_chat_daily_stats -> backfill_progress.
         let t_cids: Vec<i64> = agg.totals.keys().map(|(c, _)| *c).collect();
@@ -958,8 +919,8 @@ async fn run_profanity_backfill_locked(
 
         let is_last_page = (batch_len as i64) < BACKFILL_PAGE_SIZE;
 
-        with_pg_retry(|| async {
-            let mut tx = pool.begin().await?;
+        let mut persist_batch = async || -> AppResult<bool> {
+            let mut tx = conn.begin().await?;
             sqlx::query("SET LOCAL lock_timeout = '2s'")
                 .execute(&mut *tx)
                 .await?;
@@ -967,19 +928,26 @@ async fn run_profanity_backfill_locked(
                 .execute(&mut *tx)
                 .await?;
 
-            // 1. Mark messages swear_counted atomically inside the same tx.
-            sqlx::query(
+            // Don't hold row locks during CPU work. If an edit or /forget_me
+            // changed any input, discard the whole aggregation and read it again.
+            let marked = sqlx::query(
                 r#"
                 UPDATE messages m
                 SET swear_counted = TRUE
-                FROM UNNEST($1::bigint[], $2::integer[]) AS v(cid, mid)
+                FROM UNNEST($1::bigint[], $2::integer[], $3::bigint[]) AS v(cid, mid, version)
                 WHERE m.chat_id = v.cid AND m.message_id = v.mid AND NOT m.swear_counted
+                  AND m.xmin::text::bigint = v.version
                 "#,
             )
             .bind(&agg.counted_cids)
             .bind(&agg.counted_mids)
+            .bind(&agg.row_versions)
             .execute(&mut *tx)
             .await?;
+            if marked.rows_affected() != batch_len as u64 {
+                tx.rollback().await?;
+                return Ok(false);
+            }
 
             // 2. Counters (same lock order as ingest: messages -> user_chat_counters -> user_chat_daily_stats).
             if !t_cids.is_empty() {
@@ -1062,17 +1030,31 @@ async fn run_profanity_backfill_locked(
                 "#,
             )
             .bind(BACKFILL_TASK_NAME)
-            .bind(cursor_chat)
-            .bind(cursor_msg)
-            .bind(processed_total)
+            .bind(next_chat)
+            .bind(next_msg)
+            .bind(processed_total + batch_len as i64)
             .bind(is_last_page)
             .execute(&mut *tx)
             .await?;
 
             tx.commit().await?;
-            Ok(())
-        })
-        .await?;
+            Ok(true)
+        };
+        let mut attempt = 0;
+        let persisted = loop {
+            match persist_batch().await {
+                Ok(persisted) => break persisted,
+                Err(err) if wait_for_pg_retry(&err, &mut attempt).await => {}
+                Err(err) => return Err(err),
+            }
+        };
+        if !persisted {
+            continue;
+        }
+        cursor_chat = next_chat;
+        cursor_msg = next_msg;
+        total_scanned += batch_len as u64;
+        processed_total += batch_len as i64;
 
         if is_last_page {
             info!(scanned = total_scanned, "profanity backfill completed");

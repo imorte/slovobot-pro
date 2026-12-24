@@ -3852,6 +3852,7 @@ async fn handle_app_command(bot: &AppBot, state: &AppState, msg: &Message) -> Ap
                 user.id.0,
                 &user.first_name,
                 html,
+                None,
             );
             let kb_with_share = teloxide::types::InlineKeyboardMarkup::new(vec![
                 vec![teloxide::types::InlineKeyboardButton::url(
@@ -4001,7 +4002,8 @@ async fn handle_summary_command(bot: &AppBot, state: &AppState, msg: &Message) -
             chat_id,
             user.id.0,
             &user.first_name,
-            &full_html,
+            &header,
+            Some(&saved),
         );
         let kb = teloxide::types::InlineKeyboardMarkup::new(vec![vec![
             crate::bot::telegram::share_to_chat_button(&share_id),

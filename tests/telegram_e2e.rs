@@ -4563,6 +4563,46 @@ async fn welcome_promotion_edit_dm_forget_me_and_non_silent_dm_commands() {
             .unwrap();
     assert_eq!(remaining, None);
 
+    // The all-groups action also invalidates the saved summary of each affected group.
+    use slovobot_pro::features::ai_summary::{load_latest_daily_summary, save_daily_summary};
+    ctx.send(message(GROUP, 52, USER, "Еще одно сообщение в группе"))
+        .await;
+    save_daily_summary(ctx.pool(), GROUP, Utc::now().date_naive(), "Сводка группы")
+        .await
+        .unwrap();
+    ctx.callback(
+        "fm_all",
+        USER,
+        "fm:all",
+        message(USER, 60, BOT_ID, "Picker"),
+    )
+    .await;
+    assert!(
+        load_latest_daily_summary(ctx.pool(), GROUP)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    save_daily_summary(ctx.pool(), GROUP, Utc::now().date_naive(), "Новый выпуск")
+        .await
+        .unwrap();
+    ctx.callback(
+        "fm_repeat",
+        USER,
+        "fm:all",
+        message(USER, 60, BOT_ID, "Picker"),
+    )
+    .await;
+    assert_eq!(
+        load_latest_daily_summary(ctx.pool(), GROUP)
+            .await
+            .unwrap()
+            .unwrap()
+            .html,
+        "Новый выпуск"
+    );
+
     // Previously silent group-only commands now reply clearly in DM.
     for (id, cmd) in [
         (70, "/gif"),
@@ -5177,6 +5217,15 @@ async fn v1_5_wave5_daily_buttons_schedulers_and_metrics() {
     let sunday_evening = chrono::Utc
         .with_ymd_and_hms(2026, 12, 13, 17, 5, 0)
         .unwrap();
+    // Turn Stats off before ingest: both reports should still include the games.
+    sqlx::query(
+        "UPDATE chats SET module_stats = FALSE, daily_summary_enabled = TRUE WHERE chat_id = $1",
+    )
+    .bind(ACTIVE_CHAT)
+    .execute(ctx.pool())
+    .await
+    .unwrap();
+    ctx.state.chat_modules.invalidate(&ACTIVE_CHAT);
     let msg_ts = sunday_evening.timestamp() - 3600;
     for i in 10..22 {
         let mut m = message(ACTIVE_CHAT, i, ALICE, "активное сообщение недели");
@@ -5224,6 +5273,38 @@ async fn v1_5_wave5_daily_buttons_schedulers_and_metrics() {
             .iter()
             .any(|r| r.fields["chat_id"] == ACTIVE_CHAT),
         "second digest tick in same ISO week must not resend to ACTIVE_CHAT"
+    );
+
+    ctx.mock.take_requests();
+    let daily_evening = sunday_evening + chrono::Duration::hours(2);
+    slovobot_pro::bot::schedulers::run_daily_summary_tick(&ctx.bot, &ctx.state, daily_evening)
+        .await
+        .unwrap();
+    assert!(ctx.mock.requests("sendMessage").iter().any(|r| {
+        r.fields["chat_id"] == ACTIVE_CHAT
+            && r.fields["text"].as_str().is_some_and(|text| {
+                text.contains("Итоги игр дня") && !text.contains("Активность за день")
+            })
+    }));
+
+    // Re-enabling Stats must not retroactively count those twelve messages.
+    sqlx::query(
+        "UPDATE chats SET module_stats = TRUE, weekly_digest_last_sent_week = NULL WHERE chat_id = $1",
+    )
+    .bind(ACTIVE_CHAT)
+    .execute(ctx.pool())
+    .await
+    .unwrap();
+    ctx.state.chat_modules.invalidate(&ACTIVE_CHAT);
+    ctx.mock.take_requests();
+    slovobot_pro::bot::schedulers::run_weekly_digest_tick(&ctx.bot, &ctx.state, sunday_evening)
+        .await
+        .unwrap();
+    assert!(
+        !ctx.mock
+            .requests("sendMessage")
+            .iter()
+            .any(|r| r.fields["chat_id"] == ACTIVE_CHAT)
     );
 
     // 5. Prometheus metrics export all 5 aggregate funnel counters without PII/chat_id labels.
@@ -5337,6 +5418,25 @@ async fn v1_6_miniapp_quiz_stats_auth_and_summary() {
         .to_owned();
     assert!(opt_text.contains("исключены"), "{opt_text}");
 
+    // Isolate the global joke buffer from concurrently running Telegram command tests.
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("CREATE TEMP TABLE anek_cache (LIKE anek_cache INCLUDING ALL)")
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with(ctx.pool().connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    ctx.state.db = Database::from_pool(pool);
+    let cooldowns = &mut Arc::make_mut(&mut ctx.state.cfg).cooldowns;
+    cooldowns.user_secs = 0;
+    cooldowns.global_secs = 0;
+
     // 2. Start real Axum Mini App router on ephemeral local port
     let bot_token = ctx.state.cfg.telegram.token.clone();
     let secret = ctx.state.cfg.webapp.effective_secret(&bot_token);
@@ -5409,6 +5509,47 @@ async fn v1_6_miniapp_quiz_stats_auth_and_summary() {
         .unwrap();
     assert_eq!(boot["chat_id"], GROUP);
     assert_eq!(boot["tab"], "hub");
+
+    let publish = || {
+        client
+            .post(format!("{base}/api/v1/chats/{GROUP}/publish"))
+            .header("Authorization", &auth_u1)
+            .json(&json!({ "action": "anek" }))
+            .send()
+    };
+    use slovobot_pro::db::anek::store_jokes;
+    store_jokes(ctx.pool(), "old", &[("Архив".to_owned(), None)])
+        .await
+        .unwrap();
+    ctx.mock.take_requests();
+    assert_eq!(publish().await.unwrap().status(), 404);
+    assert!(ctx.mock.requests("sendMessage").is_empty());
+
+    store_jokes(ctx.pool(), "random", &[("Раз < два".to_owned(), None)])
+        .await
+        .unwrap();
+    assert_eq!(publish().await.unwrap().status(), 200);
+    let joke_msg = only_request(&ctx.mock, "sendMessage");
+    assert_eq!(joke_msg.fields["chat_id"], GROUP);
+    assert_eq!(
+        joke_msg.fields["text"],
+        "😂 Раз &lt; два\n\n<i>По запросу Alice</i>"
+    );
+    let served: i32 =
+        sqlx::query_scalar("SELECT serve_count FROM anek_cache WHERE category = 'random'")
+            .fetch_one(ctx.pool())
+            .await
+            .unwrap();
+    assert_eq!(served, 1);
+
+    // A broken cache isn't an empty cache. Change only the connection-local table.
+    sqlx::query("ALTER TABLE pg_temp.anek_cache RENAME COLUMN body TO unavailable")
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+    ctx.mock.take_requests();
+    assert_eq!(publish().await.unwrap().status(), 500);
+    assert!(ctx.mock.requests("sendMessage").is_empty());
 
     // 3. Full 5-question Daily Quiz lifecycle + PNG card + 50/50 hint + leaderboard
     let mut sess: Value = client
@@ -5641,6 +5782,98 @@ async fn v1_6_miniapp_quiz_stats_auth_and_summary() {
             .contains("Итоги «Цитаты дня»")
     );
 
+    use slovobot_pro::features::ai_summary::{load_latest_daily_summary, save_daily_summary};
+    for chat_id in [GROUP, GOLD_ONLY_GROUP] {
+        save_daily_summary(ctx.pool(), chat_id, today, "Сводка группы")
+            .await
+            .unwrap();
+    }
+    let saved = load_latest_daily_summary(ctx.pool(), GROUP)
+        .await
+        .unwrap()
+        .unwrap();
+    let share_id = slovobot_pro::bot::telegram::create_shareable_snapshot(
+        &ctx.state,
+        ChatId(GROUP),
+        U2 as u64,
+        "Bob",
+        "Выпуск",
+        Some(&saved),
+    );
+    let erased = client
+        .post(format!("{base}/api/v1/chats/{GROUP}/privacy/forget-me"))
+        .header("Authorization", &auth_u1)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(erased["redacted"].as_u64().unwrap() > 0);
+    assert!(
+        load_latest_daily_summary(ctx.pool(), GROUP)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        load_latest_daily_summary(ctx.pool(), GOLD_ONLY_GROUP)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    save_daily_summary(ctx.pool(), GROUP, today, "Новый выпуск")
+        .await
+        .unwrap();
+    ctx.mock.take_requests();
+    ctx.callback(
+        "share_erased",
+        U2,
+        &format!("sh:{share_id}"),
+        message(GROUP, 250, BOT_ID, "Выпуск"),
+    )
+    .await;
+    assert!(ctx.mock.requests("sendMessage").is_empty());
+    assert_eq!(
+        only_request(&ctx.mock, "answerCallbackQuery").fields["show_alert"],
+        true
+    );
+
+    let repeated: Value = client
+        .post(format!("{base}/api/v1/chats/{GROUP}/privacy/forget-me"))
+        .header("Authorization", &auth_u1)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(repeated["redacted"], 0);
+    assert_eq!(
+        load_latest_daily_summary(ctx.pool(), GROUP)
+            .await
+            .unwrap()
+            .unwrap()
+            .html,
+        "Новый выпуск"
+    );
+    let resumed: Value = client
+        .post(format!("{base}/api/v1/quiz/start"))
+        .header("Authorization", &auth_u1)
+        .json(&json!({ "chat_id": GROUP, "mode": "daily" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resumed["finished"], true);
+    assert_eq!(resumed["session_id"], sid);
+
     server_handle.abort();
 }
 
@@ -5825,6 +6058,7 @@ async fn v1_7_tag_votes_taboo_inline_and_webhook() {
 
     // 4. Webhook secret validation (403 on wrong secret, 200 on valid secret) + Mini App categories API.
     let (wh_tx, mut wh_rx) = tokio::sync::mpsc::channel(8);
+    ctx.state.metrics.set_ready(true);
     let rt = Arc::new(WebAppRuntime::new(
         ctx.bot.clone(),
         ctx.state.clone(),
@@ -5864,6 +6098,22 @@ async fn v1_7_tag_votes_taboo_inline_and_webhook() {
         .unwrap();
     assert_eq!(r_ok.status(), 200);
     assert!(wh_rx.try_recv().is_ok());
+
+    // The dispatcher may still be busy with an earlier update, with the channel open.
+    ctx.state.metrics.mark_shutting_down();
+    let mut next = sample_update.clone();
+    next["update_id"] = json!(999_002);
+    for (update, expected) in [(&sample_update, 200), (&next, 503)] {
+        let response = client
+            .post(format!("http://{addr}/telegram/webhook"))
+            .header("X-Telegram-Bot-Api-Secret-Token", "super_secret_v17")
+            .json(update)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+    assert!(wh_rx.is_empty());
 
     let bot_token = ctx.state.cfg.telegram.token.clone();
     let now_s = chrono::Utc::now().timestamp().to_string();

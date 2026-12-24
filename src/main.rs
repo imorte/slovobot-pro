@@ -915,22 +915,7 @@ async fn async_main(action: CliAction) -> Result<()> {
             );
             stop_token_for_sig.stop();
         });
-        type WebhookStream = std::pin::Pin<
-            Box<
-                dyn futures_util::Stream<
-                        Item = Result<teloxide::types::Update, std::convert::Infallible>,
-                    > + Send,
-            >,
-        >;
-        let stream: WebhookStream = Box::pin(futures_util::stream::unfold(
-            (rx, stop_flag),
-            |(mut rx, mut stop_flag)| async move {
-                tokio::select! {
-                    _ = &mut stop_flag => None,
-                    item = rx.recv() => item.map(|u| (u, (rx, stop_flag))),
-                }
-            },
-        ));
+        let stream = webhook_update_stream(rx, stop_flag);
         fn stream_ref(
             state: &mut (WebhookStream, teloxide::stop::StopToken),
         ) -> &mut WebhookStream {
@@ -1120,6 +1105,62 @@ async fn async_main(action: CliAction) -> Result<()> {
 
     info!("slovobot-pro shut down cleanly");
     dispatch_result.context("failed to initialize Telegram dispatcher")
+}
+
+#[cfg(feature = "miniapp")]
+type WebhookUpdate = Result<teloxide::types::Update, std::convert::Infallible>;
+
+#[cfg(feature = "miniapp")]
+type WebhookStream = std::pin::Pin<Box<dyn futures_util::Stream<Item = WebhookUpdate> + Send>>;
+
+#[cfg(feature = "miniapp")]
+fn webhook_update_stream(
+    rx: tokio::sync::mpsc::Receiver<WebhookUpdate>,
+    stop_flag: teloxide::stop::StopFlag,
+) -> WebhookStream {
+    Box::pin(futures_util::stream::unfold(
+        (rx, stop_flag),
+        |(mut rx, mut stop_flag)| async move {
+            if !rx.is_closed() {
+                tokio::select! {
+                    biased;
+                    // Reject new deliveries without discarding updates already acknowledged.
+                    _ = &mut stop_flag => rx.close(),
+                    item = rx.recv() => return item.map(|update| (update, (rx, stop_flag))),
+                }
+            }
+            rx.recv().await.map(|update| (update, (rx, stop_flag)))
+        },
+    ))
+}
+
+#[cfg(all(test, feature = "miniapp"))]
+#[tokio::test]
+async fn webhook_shutdown_drains_acknowledged_updates() {
+    use futures_util::StreamExt as _;
+    use teloxide::types::{Update, UpdateId, UpdateKind};
+
+    let update = |id| {
+        Ok(Update {
+            id: UpdateId(id),
+            kind: UpdateKind::Error(serde_json::Value::Null),
+        })
+    };
+    let (tx, rx) = tokio::sync::mpsc::channel(3);
+    tx.try_send(update(1)).unwrap();
+    tx.try_send(update(2)).unwrap();
+
+    let (stop, flag) = teloxide::stop::mk_stop_token();
+    let mut stream = webhook_update_stream(rx, flag);
+    stop.stop();
+
+    assert_eq!(stream.next().await.unwrap().unwrap().id, UpdateId(1));
+    assert!(matches!(
+        tx.try_send(update(3)),
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_))
+    ));
+    assert_eq!(stream.next().await.unwrap().unwrap().id, UpdateId(2));
+    assert!(stream.next().await.is_none());
 }
 
 async fn wait_for_shutdown_signal() {
