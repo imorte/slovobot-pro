@@ -64,8 +64,11 @@ impl SlovobotButtonPolicy {
             if data == "md:v:-1" {
                 return (ButtonRole::Destructive, Some("vote_no"));
             }
-            if data == "dg:reg" {
+            if data == "dg:reg" || data == "dg:eph_reg" || data.starts_with("dg:eph_reg:") {
                 return (ButtonRole::Confirm, Some("join"));
+            }
+            if data == "dg:eph_hide" || data.starts_with("dg:eph_hide:") {
+                return (ButtonRole::Neutral, None);
             }
             if data == "fm:all" {
                 return (ButtonRole::Destructive, Some("delete"));
@@ -309,5 +312,34 @@ mod tests {
             Some("5368324170671202286")
         );
         assert!(policy.icons_enabled());
+    }
+
+    #[test]
+    fn daily_ephemeral_callback_data_is_typed_by_role() {
+        let policy = SlovobotButtonPolicy::new(ButtonTheme::default());
+        assert_eq!(
+            policy
+                .button_appearance(
+                    &json!({"text": "🙋 Участвовать", "callback_data": "dg:eph_reg:12345"}),
+                    true
+                )
+                .style,
+            Some(ButtonStyle::Success)
+        );
+        assert_eq!(
+            policy
+                .button_appearance(&json!({"text": "✅", "callback_data": "md:v:1"}), true)
+                .style,
+            Some(ButtonStyle::Success)
+        );
+        assert_eq!(
+            policy
+                .button_appearance(
+                    &json!({"text": "Скрыть", "callback_data": "dg:eph_hide:12345"}),
+                    true
+                )
+                .style,
+            None
+        );
     }
 }

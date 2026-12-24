@@ -4,25 +4,30 @@ use chrono::{NaiveDate, Utc};
 use rand::RngExt;
 use rand::seq::SliceRandom;
 use teloxide::ApiError;
-use teloxide::payloads::{AnswerCallbackQuerySetters, EditMessageTextSetters, SendStickerSetters};
+use teloxide::payloads::{
+    AnswerCallbackQuerySetters, EditMessageReplyMarkupSetters, EditMessageTextSetters,
+    SendStickerSetters,
+};
 use teloxide::prelude::*;
 use teloxide::types::{
     CallbackQuery, ChatId, ChatMemberKind, InlineKeyboardButton, InlineKeyboardButtonKind,
     InlineKeyboardMarkup, InputFile, LinkPreviewOptions, Message, ParseMode, ThreadId, UserId,
 };
+use tg_raw::{BotApi10Ext, EphemeralMessageId};
 use tracing::{debug, warn};
 
 use crate::bot::avatar::fetch_user_avatar;
 use crate::bot::commands::BotCommand;
 use crate::bot::telegram::{
     is_group_chat, is_message_from_chat_admin, is_thread_not_found, schedule_chat_message_cleanup,
-    schedule_content_message_cleanup, send_content_html,
+    schedule_content_message_cleanup, send_content_html, send_content_html_with_optional_markup,
+    send_user_only_html,
 };
 use crate::bot::{AppBot, AppState};
 use crate::db::archive::UserRow;
 use crate::db::daily_games::{
-    self as db_daily, CommitRollOutcome, DailyGameSettings, DailyRollRecord, PrepareRollOutcome,
-    RegisterOutcome, RevealedRollBadge, UnregisterOutcome,
+    self as db_daily, CallerParticipation, CommitRollOutcome, DailyGameSettings, DailyRollRecord,
+    PrepareRollOutcome, RegisterOutcome, RevealedRollBadge, UnregisterOutcome,
 };
 use crate::error::{AppError, AppResult};
 use crate::features::daily_games::{
@@ -216,22 +221,17 @@ async fn run_daily_roll(
                 return Ok(());
             }
             PrepareRollOutcome::AlreadyRolled(rec) => {
-                let text = format_already_rolled(
-                    kind,
-                    &rec.winner,
-                    rec.total_wins,
-                    rec.streak_len,
-                    rec.is_combo,
-                    rec.roll_date,
-                );
-                state.outbound.enqueue_ephemeral_html(
+                announce_already_rolled(
                     bot,
                     state,
                     chat_id,
                     thread_id,
-                    Some(reply_to),
-                    text,
-                );
+                    reply_to,
+                    kind,
+                    &rec,
+                    caller_user_id,
+                )
+                .await;
                 return Ok(());
             }
             PrepareRollOutcome::InProgress => {
@@ -263,6 +263,7 @@ async fn run_daily_roll(
                     record,
                     sticker_enabled,
                     &lease_token,
+                    caller_user_id,
                 )
                 .await?;
                 return Ok(());
@@ -272,7 +273,6 @@ async fn run_daily_roll(
                 need,
                 pool_mode,
                 active_days,
-                auto_registered_caller,
                 caller_opted_out,
             } => {
                 let mut text = match pool_mode {
@@ -287,9 +287,7 @@ async fn run_daily_roll(
                         kind.title()
                     ),
                 };
-                if auto_registered_caller {
-                    text.push_str("\n\n✅ Вы автоматически добавлены в пул участников.");
-                } else if caller_opted_out {
+                if caller_opted_out {
                     text.push_str("\n\nℹ️ Вы ранее вышли из розыгрышей (/unreg). Вернуться можно кнопкой ниже.");
                 }
                 state.outbound.enqueue_ephemeral_markup_html(
@@ -375,22 +373,17 @@ async fn run_daily_roll(
                 return Ok(());
             }
             CommitRollOutcome::AlreadyRolled(rec) => {
-                let text = format_already_rolled(
-                    kind,
-                    &rec.winner,
-                    rec.total_wins,
-                    rec.streak_len,
-                    rec.is_combo,
-                    rec.roll_date,
-                );
-                state.outbound.enqueue_ephemeral_html(
+                announce_already_rolled(
                     bot,
                     state,
                     chat_id,
                     thread_id,
-                    Some(reply_to),
-                    text,
-                );
+                    reply_to,
+                    kind,
+                    &rec,
+                    caller_user_id,
+                )
+                .await;
                 return Ok(());
             }
             CommitRollOutcome::RetryNeeded if attempt == 0 => {
@@ -446,6 +439,7 @@ async fn run_daily_roll(
                     record,
                     sticker_enabled,
                     &lease_token,
+                    caller_user_id,
                 )
                 .await?;
                 return Ok(());
@@ -617,6 +611,7 @@ pub(crate) async fn run_scheduled_daily_roll(
                     record,
                     sticker_enabled,
                     &lease_token,
+                    None,
                 )
                 .await;
             }
@@ -671,6 +666,7 @@ pub(crate) async fn run_scheduled_daily_roll(
                     record,
                     sticker_enabled,
                     &lease_token,
+                    None,
                 )
                 .await;
             }
@@ -690,6 +686,7 @@ async fn deliver_roll_announcement(
     record: DailyRollRecord,
     sticker_enabled: bool,
     lease_token: &str,
+    caller_user_id: Option<i64>,
 ) -> AppResult<bool> {
     // Render the 512x512 WebP badge sticker concurrently while suspense plays out (~4.5s).
     // Tracked in `state.tasks` with `AbortOnDrop` so cancellation never leaks background work.
@@ -829,15 +826,43 @@ async fn deliver_roll_announcement(
         record.streak_len,
         record.is_combo,
     );
+    let pool_settings = db_daily::get_settings(state.db.pool(), chat_id.0)
+        .await
+        .unwrap_or_default();
+    let reg_mode = pool_settings.pool_mode == DailyPoolMode::Reg;
+    let reg_count = if reg_mode {
+        db_daily::count_registered(state.db.pool(), chat_id.0)
+            .await
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let reveal_markup = if reg_mode {
+        Some(daily_join_cta_keyboard(reg_count))
+    } else {
+        None
+    };
     // Only confirmed Telegram API delivery marks `revealed = TRUE` and unlocks the badge sticker.
     // Bounded per-attempt timeout ensures delivery cannot outlive our 30s lease.
+    let mut reveal_msg: Option<Message> = None;
     let reveal_delivered = match tokio::time::timeout(
         SEND_STEP_TIMEOUT,
-        send_content_html(bot, state, chat_id, thread_id, None, &reveal),
+        send_content_html_with_optional_markup(
+            bot,
+            state,
+            chat_id,
+            thread_id,
+            None,
+            &reveal,
+            reveal_markup.clone(),
+        ),
     )
     .await
     {
-        Ok(Ok(_)) => true,
+        Ok(Ok(m)) => {
+            reveal_msg = Some(m);
+            true
+        }
         Ok(Err(err)) => {
             state
                 .metrics
@@ -850,11 +875,22 @@ async fn deliver_roll_announcement(
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 match tokio::time::timeout(
                     SEND_STEP_TIMEOUT,
-                    send_content_html(bot, state, chat_id, thread_id, None, &reveal),
+                    send_content_html_with_optional_markup(
+                        bot,
+                        state,
+                        chat_id,
+                        thread_id,
+                        None,
+                        &reveal,
+                        reveal_markup.clone(),
+                    ),
                 )
                 .await
                 {
-                    Ok(Ok(_)) => true,
+                    Ok(Ok(m)) => {
+                        reveal_msg = Some(m);
+                        true
+                    }
                     Ok(Err(retry_err)) => {
                         state
                             .metrics
@@ -917,6 +953,46 @@ async fn deliver_roll_announcement(
             false
         }
     };
+
+    // Lease safety and a fresh participation re-check right after the reveal is confirmed:
+    // only offer the join invite while the caller is still unregistered. A DB error fails
+    // closed (no invite, no public edit), so a stale lease never re-prompts a joined user.
+    if reveal_delivered
+        && reg_mode
+        && !interrupted_by_shutdown
+        && let Some(uid) = caller_user_id
+        && matches!(
+            db_daily::get_caller_participation(state.db.pool(), chat_id.0, uid).await,
+            Ok(CallerParticipation::Unregistered)
+        )
+    {
+        let needs_fallback =
+            try_send_ephemeral_join_invite(bot, state, chat_id, thread_id, uid, kind).await;
+        if needs_fallback && let Some(msg) = reveal_msg {
+            let fresh_count = db_daily::count_registered(state.db.pool(), chat_id.0)
+                .await
+                .unwrap_or(reg_count);
+            let no_preview = LinkPreviewOptions {
+                is_disabled: true,
+                url: None,
+                prefer_small_media: false,
+                prefer_large_media: false,
+                show_above_text: false,
+            };
+            let _ = tokio::time::timeout(
+                SEND_STEP_TIMEOUT,
+                bot.edit_message_text(
+                    chat_id,
+                    msg.id,
+                    format!("{reveal}\n\n<i>Еще не в игре? Присоединиться можно кнопкой ниже.</i>"),
+                )
+                .parse_mode(ParseMode::Html)
+                .link_preview_options(no_preview)
+                .reply_markup(daily_join_cta_keyboard(fresh_count)),
+            )
+            .await;
+        }
+    }
 
     if let Some(sent) = suspense_message
         && let Err(err) = schedule_chat_message_cleanup(bot, state, &sent).await
@@ -1526,6 +1602,178 @@ fn daily_join_keyboard() -> InlineKeyboardMarkup {
     ]])
 }
 
+/// Single-button CTA with a live participant counter, pinned under reveals and "already rolled".
+fn daily_join_cta_keyboard(count: i64) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback(
+        format!("🙋 Участвовать · {count}"),
+        "dg:reg",
+    )]])
+}
+
+/// Two-button ephemeral invite shown only to the unregistered caller who triggered the roll.
+/// Callback data carries the caller's user id so the handler can reject clicks from anyone else.
+fn daily_ephemeral_invite_keyboard(caller_user_id: i64) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![vec![
+        InlineKeyboardButton::callback("🙋 Участвовать", format!("dg:eph_reg:{caller_user_id}")),
+        InlineKeyboardButton::callback("Скрыть", format!("dg:eph_hide:{caller_user_id}")),
+    ]])
+}
+
+/// Sends a private (user-only) join invite. Returns `true` only when the ephemeral send came back
+/// `Ok(None)` (ephemeral messages unavailable), meaning the caller needs the public-message hint.
+async fn try_send_ephemeral_join_invite(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: ChatId,
+    thread_id: Option<ThreadId>,
+    caller_user_id: i64,
+    kind: DailyGameKind,
+) -> bool {
+    let prompt_html = format!(
+        "🎲 Вы запустили «{}», но сами пока не в списке участников.\n\
+         Присоединиться одним тапом (это сообщение видите только вы):",
+        kind.title()
+    );
+    match send_user_only_html(
+        bot,
+        state,
+        chat_id,
+        thread_id,
+        caller_user_id as u64,
+        &prompt_html,
+        Some(daily_ephemeral_invite_keyboard(caller_user_id)),
+    )
+    .await
+    {
+        Ok(Some(_)) => false,
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
+/// Deletes an ephemeral message when the chat supports it. Only a `400` API rejection (for
+/// example unsupported ephemeral messages or `BOT_NOT_ADMIN`) combined with a markup that
+/// actually carries a `dg:eph_reg` / `dg:eph_hide` button falls back to a regular delete.
+/// Timeouts, network errors and 5xx never fall back, so arbitrary messages are not deleted.
+async fn delete_ephemeral_or_regular(bot: &AppBot, msg: &Message, user_id: i64) {
+    let chat_id = msg.chat.id;
+    let msg_id = msg.id;
+    let has_eph_button = msg.reply_markup().is_some_and(|kb| {
+        kb.inline_keyboard.iter().flatten().any(|btn| {
+            matches!(
+                &btn.kind,
+                InlineKeyboardButtonKind::CallbackData(d)
+                    if d.starts_with("dg:eph_reg") || d.starts_with("dg:eph_hide")
+            )
+        })
+    });
+    let res = bot
+        .delete_ephemeral_message(
+            chat_id,
+            UserId(user_id as u64),
+            EphemeralMessageId(msg_id.0),
+        )
+        .timeout(Duration::from_secs(5))
+        .await;
+    if let Err(err) = res
+        && has_eph_button
+        && matches!(err.request_error, teloxide::RequestError::Api(_))
+    {
+        let _ = bot.delete_message(chat_id, msg_id).await;
+    }
+}
+
+/// "Already rolled" notice: plain ephemeral in Active mode; in Reg mode adds the CTA keyboard and,
+/// for an unregistered caller whose invite could not be delivered, a fallback hint line.
+#[allow(clippy::too_many_arguments)]
+async fn announce_already_rolled(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: ChatId,
+    thread_id: Option<ThreadId>,
+    reply_to: teloxide::types::MessageId,
+    kind: DailyGameKind,
+    rec: &DailyRollRecord,
+    caller_user_id: Option<i64>,
+) {
+    let mut text = format_already_rolled(
+        kind,
+        &rec.winner,
+        rec.total_wins,
+        rec.streak_len,
+        rec.is_combo,
+        rec.roll_date,
+    );
+    let settings = match db_daily::get_settings(state.db.pool(), chat_id.0).await {
+        Ok(s) => s,
+        Err(_) => {
+            state.outbound.enqueue_ephemeral_html(
+                bot,
+                state,
+                chat_id,
+                thread_id,
+                Some(reply_to),
+                text,
+            );
+            return;
+        }
+    };
+    if settings.pool_mode != DailyPoolMode::Reg {
+        state
+            .outbound
+            .enqueue_ephemeral_html(bot, state, chat_id, thread_id, Some(reply_to), text);
+        return;
+    }
+    let count = db_daily::count_registered(state.db.pool(), chat_id.0)
+        .await
+        .unwrap_or(0);
+    if let Some(uid) = caller_user_id
+        && matches!(
+            db_daily::get_caller_participation(state.db.pool(), chat_id.0, uid).await,
+            Ok(CallerParticipation::Unregistered)
+        )
+    {
+        let needs_fallback =
+            try_send_ephemeral_join_invite(bot, state, chat_id, thread_id, uid, kind).await;
+        if needs_fallback {
+            text.push_str("\n\n<i>Еще не в игре? Присоединиться можно кнопкой ниже.</i>");
+        }
+    }
+    state.outbound.enqueue_ephemeral_markup_html(
+        bot,
+        state,
+        chat_id,
+        thread_id,
+        Some(reply_to),
+        text,
+        daily_join_cta_keyboard(count),
+    );
+}
+
+/// Parsed `dg:eph_reg` / `dg:eph_hide` ephemeral invite action.
+enum EphemeralInviteAction {
+    Register,
+    Hide,
+}
+
+/// Parses `dg:eph_reg` / `dg:eph_reg:{target_uid}` and `dg:eph_hide` /
+/// `dg:eph_hide:{target_uid}` callback data into an action plus an optional target user id.
+/// Returns `None` when the data is malformed (a suffix that is not `:{i64}`), so the caller
+/// can reject the click safely without touching the DB or the message.
+fn parse_ephemeral_invite_data(data: &str) -> Option<(EphemeralInviteAction, Option<i64>)> {
+    let (action, rest) = if let Some(rest) = data.strip_prefix("dg:eph_reg") {
+        (EphemeralInviteAction::Register, rest)
+    } else {
+        let rest = data.strip_prefix("dg:eph_hide")?;
+        (EphemeralInviteAction::Hide, rest)
+    };
+    if rest.is_empty() {
+        return Some((action, None));
+    }
+    let target = rest.strip_prefix(':')?.parse::<i64>().ok()?;
+    Some((action, Some(target)))
+}
+
 pub(crate) async fn handle_daily_reg_callback(
     bot: &AppBot,
     state: &AppState,
@@ -1561,10 +1809,61 @@ pub(crate) async fn handle_daily_reg_callback(
             let unit = plural_ru(total, "участник", "участника", "участников");
             match outcome {
                 RegisterOutcome::Registered | RegisterOutcome::Rejoined => {
+                    let is_cta = msg.reply_markup().is_some_and(|kb| {
+                        kb.inline_keyboard.len() == 1
+                            && kb.inline_keyboard[0].len() == 1
+                            && matches!(
+                                &kb.inline_keyboard[0][0].kind,
+                                InlineKeyboardButtonKind::CallbackData(d) if d == "dg:reg"
+                            )
+                    });
+                    if is_cta {
+                        let _ = bot
+                            .edit_message_reply_markup(msg.chat.id, msg.id)
+                            .reply_markup(daily_join_cta_keyboard(total))
+                            .await;
+                    }
                     format!("✅ Вы в списке участников (всего: {total} {unit})!")
                 }
                 RegisterOutcome::AlreadyRegistered => {
                     format!("ℹ️ Вы уже в списке (всего: {total} {unit}).")
+                }
+            }
+        }
+        Some(d) if d.starts_with("dg:eph_reg") || d.starts_with("dg:eph_hide") => {
+            let (action, target) = match parse_ephemeral_invite_data(d) {
+                Some(parsed) => parsed,
+                None => {
+                    let _ = bot
+                        .answer_callback_query(q.id.clone())
+                        .text("Это приглашение адресовано другому участнику.")
+                        .show_alert(true)
+                        .await;
+                    return Ok(());
+                }
+            };
+            if let Some(target) = target
+                && target != uid
+            {
+                let _ = bot
+                    .answer_callback_query(q.id.clone())
+                    .text("Это приглашение адресовано другому участнику.")
+                    .show_alert(true)
+                    .await;
+                return Ok(());
+            }
+            match action {
+                EphemeralInviteAction::Register => {
+                    db_daily::register_participant(state.db.pool(), chat_id, uid).await?;
+                    let total = db_daily::count_registered(state.db.pool(), chat_id).await?;
+                    let unit = plural_ru(total, "участник", "участника", "участников");
+                    delete_ephemeral_or_regular(bot, msg, uid).await;
+                    format!("✅ Вы в списке участников (всего: {total} {unit})!")
+                }
+                EphemeralInviteAction::Hide => {
+                    delete_ephemeral_or_regular(bot, msg, uid).await;
+                    let _ = bot.answer_callback_query(q.id.clone()).await;
+                    return Ok(());
                 }
             }
         }
@@ -2034,7 +2333,7 @@ pub(super) async fn handle_day_settings_command(
             let updated = db_daily::set_pool_mode(state.db.pool(), chat_id.0, mode, days).await?;
             let reply = match updated.pool_mode {
                 DailyPoolMode::Reg => {
-                    "✅ Режим пула: <b>регистрация (/reg)</b>. Участвуют зарегистрированные участники (новые игроки добавляются при первом запуске /pidor или /human)."
+                    "✅ Режим пула: <b>регистрация (/reg)</b>. Участвуют зарегистрированные участники (присоединиться можно кнопкой «Участвовать» или /reg)."
                         .to_owned()
                 }
                 DailyPoolMode::Active => format!(

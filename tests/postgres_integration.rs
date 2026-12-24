@@ -2906,7 +2906,8 @@ async fn verify_v1_3_0_rollback_parity_pardon_and_privacy(pool: &PgPool) {
 async fn daily_games_postgres_integration() {
     use chrono::TimeZone;
     use slovobot_pro::db::daily_games::{
-        self as db_daily, CommitRollOutcome, PrepareRollOutcome, RegisterOutcome, UnregisterOutcome,
+        self as db_daily, CallerParticipation, CommitRollOutcome, PrepareRollOutcome,
+        RegisterOutcome, UnregisterOutcome,
     };
     use slovobot_pro::features::daily_games::{DailyGameKind, DailyPoolMode, DailyStatsPeriod};
 
@@ -3005,36 +3006,73 @@ async fn daily_games_postgres_integration() {
     {
         PrepareRollOutcome::NotEnoughPlayers {
             have,
-            auto_registered_caller,
             caller_opted_out,
             ..
         } => {
             assert_eq!(have, 0);
-            assert!(!auto_registered_caller);
             assert!(caller_opted_out);
         }
         other => panic!("expected opted-out NotEnoughPlayers, got {other:?}"),
     }
+    assert_eq!(
+        db_daily::get_caller_participation(pool, old_chat_id, u1)
+            .await
+            .unwrap(),
+        CallerParticipation::OptedOut
+    );
     assert_eq!(
         db_daily::register_participant(pool, old_chat_id, u1)
             .await
             .unwrap(),
         RegisterOutcome::Rejoined
     );
-    // Newcomer u2 auto-registers during prepare_daily_roll and immediately forms a pool of 2.
+    // Newcomer u2 stays Unregistered: prepare_daily_roll must NOT auto-register.
+    assert_eq!(
+        db_daily::get_caller_participation(pool, old_chat_id, u2)
+            .await
+            .unwrap(),
+        CallerParticipation::Unregistered
+    );
     match db_daily::prepare_daily_roll(pool, old_chat_id, DailyGameKind::Pidor, Some(u2), day0)
         .await
         .unwrap()
     {
-        PrepareRollOutcome::Candidates {
-            candidates,
-            auto_registered_caller,
+        PrepareRollOutcome::NotEnoughPlayers {
+            have,
+            caller_opted_out,
             ..
         } => {
-            assert_eq!(candidates.len(), 2);
-            assert!(auto_registered_caller);
+            assert_eq!(have, 1);
+            assert!(!caller_opted_out);
         }
-        other => panic!("expected Candidates after u2 auto-reg, got {other:?}"),
+        other => panic!("expected NotEnoughPlayers for unregistered u2, got {other:?}"),
+    }
+    assert_eq!(
+        db_daily::get_caller_participation(pool, old_chat_id, u2)
+            .await
+            .unwrap(),
+        CallerParticipation::Unregistered
+    );
+    assert_eq!(
+        db_daily::register_participant(pool, old_chat_id, u2)
+            .await
+            .unwrap(),
+        RegisterOutcome::Registered
+    );
+    assert_eq!(
+        db_daily::get_caller_participation(pool, old_chat_id, u2)
+            .await
+            .unwrap(),
+        CallerParticipation::Registered
+    );
+    match db_daily::prepare_daily_roll(pool, old_chat_id, DailyGameKind::Pidor, Some(u2), day0)
+        .await
+        .unwrap()
+    {
+        PrepareRollOutcome::Candidates { candidates, .. } => {
+            assert_eq!(candidates.len(), 2);
+        }
+        other => panic!("expected Candidates after explicit u2 reg, got {other:?}"),
     }
 
     // 3. 8-way concurrent commit_daily_roll race: exactly ONE wins with an active reveal lease,

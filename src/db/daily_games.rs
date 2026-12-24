@@ -331,6 +331,32 @@ pub async fn count_registered(pool: &PgPool, chat_id: i64) -> AppResult<i64> {
     Ok(count)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallerParticipation {
+    Registered,
+    Unregistered,
+    OptedOut,
+}
+
+pub async fn get_caller_participation(
+    pool: &PgPool,
+    chat_id: i64,
+    user_id: i64,
+) -> AppResult<CallerParticipation> {
+    let row: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT registered, opted_out FROM daily_game_participants WHERE chat_id = $1 AND user_id = $2",
+    )
+    .bind(chat_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(match row {
+        Some((_, true)) => CallerParticipation::OptedOut,
+        Some((true, false)) => CallerParticipation::Registered,
+        _ => CallerParticipation::Unregistered,
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct DailyRollRecord {
     pub roll_date: NaiveDate,
@@ -359,14 +385,12 @@ pub enum PrepareRollOutcome {
         need: usize,
         pool_mode: DailyPoolMode,
         active_days: i32,
-        auto_registered_caller: bool,
         caller_opted_out: bool,
     },
     Candidates {
         settings: DailyGameSettings,
         roll_date: NaiveDate,
         candidates: Vec<UserRow>,
-        auto_registered_caller: bool,
         opposite_winner_id: Option<i64>,
     },
 }
@@ -608,9 +632,8 @@ async fn try_claim_pending_reveal(
 
 /// Phase A (no advisory lock held across Telegram network I/O):
 /// 1. Checks game enabled and whether today's (or a future TZ-shifted) roll already exists.
-/// 2. In `Reg` mode, atomically auto-registers a first-time caller (`ON CONFLICT DO NOTHING`)
-///    BEFORE counting candidates so two newcomers invoking `/pidor` sequentially form a pool,
-///    while strictly respecting any explicit `/unreg` (`opted_out = TRUE`).
+/// 2. In `Reg` mode, reads the caller's participation (never auto-registers) so a first-time
+///    caller is only counted once they explicitly join; respects `/unreg` (`opted_out = TRUE`).
 /// 3. Fetches chat-scoped eligible candidates using indexed queries (never scanning global `users`).
 pub async fn prepare_daily_roll(
     pool: &PgPool,
@@ -648,36 +671,12 @@ pub async fn prepare_daily_roll(
         return Ok(PrepareRollOutcome::InProgress);
     }
 
-    let mut auto_registered_caller = false;
     let mut caller_opted_out = false;
     if settings.pool_mode == DailyPoolMode::Reg
         && let Some(uid) = caller_user_id
     {
-        // Insert only if the user has never interacted with daily games in this chat;
-        // an explicit `/unreg` (`opted_out = TRUE`) is NEVER silently overridden.
-        let inserted = sqlx::query(
-            r#"
-            INSERT INTO daily_game_participants (chat_id, user_id, registered, opted_out, updated_at)
-            SELECT $1, $2, TRUE, FALSE, NOW()
-            WHERE EXISTS (SELECT 1 FROM users WHERE user_id = $2 AND NOT is_bot)
-            ON CONFLICT (chat_id, user_id) DO NOTHING
-            "#,
-        )
-        .bind(chat_id)
-        .bind(uid)
-        .execute(pool)
-        .await?;
-        auto_registered_caller = inserted.rows_affected() > 0;
-
-        if !auto_registered_caller {
-            caller_opted_out = sqlx::query_scalar::<_, bool>(
-                "SELECT COALESCE((SELECT opted_out FROM daily_game_participants WHERE chat_id = $1 AND user_id = $2), FALSE)",
-            )
-            .bind(chat_id)
-            .bind(uid)
-            .fetch_one(pool)
-            .await?;
-        }
+        caller_opted_out =
+            get_caller_participation(pool, chat_id, uid).await? == CallerParticipation::OptedOut;
     }
 
     let candidates = fetch_eligible_candidates(pool, chat_id, &settings, now).await?;
@@ -687,7 +686,6 @@ pub async fn prepare_daily_roll(
             need: MIN_PLAYERS,
             pool_mode: settings.pool_mode,
             active_days: settings.active_days,
-            auto_registered_caller,
             caller_opted_out,
         });
     }
@@ -710,7 +708,6 @@ pub async fn prepare_daily_roll(
         settings,
         roll_date,
         candidates,
-        auto_registered_caller,
         opposite_winner_id,
     })
 }

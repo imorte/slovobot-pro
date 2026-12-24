@@ -12,6 +12,7 @@ use teloxide::types::{ChatId, MessageId, ThreadId};
 use crate::bot::commands::BotCommand;
 use crate::bot::modules::{ChatModules, FeatureModule, sync_chat_commands};
 use crate::bot::telegram::send_content_html_keep_parent;
+use crate::db::daily_games::CallerParticipation;
 use crate::features::text::escape_html;
 use crate::webapp::middleware::{
     ApiError, VerifiedWebAppUser, WebAppRuntime, api_error, verify_chat_member,
@@ -262,14 +263,15 @@ async fn games_handler(
     let pool = rt.state.db.pool();
     let uid = user.user.id;
 
-    let registered: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM daily_game_participants WHERE chat_id = $1 AND user_id = $2)",
-    )
-    .bind(chat_id)
-    .bind(uid)
-    .fetch_one(pool)
-    .await
-    .unwrap_or(false);
+    let settings = crate::db::daily_games::get_settings(pool, chat_id)
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", "Ошибка БД."))?;
+    let participation = crate::db::daily_games::get_caller_participation(pool, chat_id, uid)
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", "Ошибка БД."))?;
+    let count = crate::db::daily_games::count_registered(pool, chat_id)
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", "Ошибка БД."))?;
 
     let nomat_active: bool = sqlx::query_scalar(
         "SELECT COALESCE(active, FALSE) FROM nofuck_challenges WHERE chat_id = $1 AND user_id = $2",
@@ -326,47 +328,75 @@ async fn games_handler(
     .unwrap_or_default();
 
     Ok(Json(json!({
-        "daily_registered": registered,
+        "daily_enabled": mods.is_enabled(FeatureModule::Daily),
+        "daily_pool_mode": settings.pool_mode.as_db(),
+        "daily_registered": participation == CallerParticipation::Registered,
+        "daily_opted_out": participation == CallerParticipation::OptedOut,
+        "daily_participants_count": count,
         "nomat_active": nomat_active,
         "nomat_top": nomat_top.into_iter().map(|r| json!({ "name": r.display_name, "secs": r.val.max(0) })).collect::<Vec<_>>(),
         "daily_top": daily_top.into_iter().map(|r| json!({ "name": r.display_name, "wins": r.val })).collect::<Vec<_>>(),
     })))
 }
 
+/// Optional explicit target state for the daily registration toggle. Without a body (or
+/// without the `registered` field) the handler flips the caller's current state.
+#[derive(Debug, Default, Deserialize)]
+struct RegTogglePayload {
+    #[serde(default)]
+    registered: Option<bool>,
+}
+
 async fn toggle_reg_handler(
     user: VerifiedWebAppUser,
     Path(chat_id): Path<i64>,
     State(rt): State<Arc<WebAppRuntime>>,
+    payload: Option<Json<RegTogglePayload>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let _access = verify_chat_member(&rt, chat_id, user.user.id).await?;
     require_module(&rt, chat_id, FeatureModule::Daily).await?;
     let pool = rt.state.db.pool();
     let uid = user.user.id;
 
-    let deleted =
-        sqlx::query("DELETE FROM daily_game_participants WHERE chat_id = $1 AND user_id = $2")
-            .bind(chat_id)
-            .bind(uid)
-            .execute(pool)
-            .await
-            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", "Ошибка БД."))?
-            .rows_affected();
+    crate::db::archive::upsert_user(
+        pool,
+        uid,
+        user.user.username.as_deref(),
+        &user.user.first_name,
+        user.user.last_name.as_deref(),
+        false,
+    )
+    .await
+    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", "Ошибка БД."))?;
 
-    let registered = if deleted > 0 {
-        false
-    } else {
-        sqlx::query(
-            "INSERT INTO daily_game_participants (chat_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-        )
-        .bind(chat_id)
-        .bind(uid)
-        .execute(pool)
+    let participation = crate::db::daily_games::get_caller_participation(pool, chat_id, uid)
         .await
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", "Ошибка БД."))?;
+
+    let want_registered = payload
+        .and_then(|Json(p)| p.registered)
+        .unwrap_or(participation != CallerParticipation::Registered);
+    let new_registered = if want_registered {
+        crate::db::daily_games::register_participant(pool, chat_id, uid)
+            .await
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", "Ошибка БД."))?;
         true
+    } else {
+        crate::db::daily_games::unregister_participant(pool, chat_id, uid)
+            .await
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", "Ошибка БД."))?;
+        false
     };
 
-    Ok(Json(json!({ "daily_registered": registered })))
+    let count = crate::db::daily_games::count_registered(pool, chat_id)
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", "Ошибка БД."))?;
+
+    Ok(Json(json!({
+        "daily_registered": new_registered,
+        "daily_opted_out": !new_registered,
+        "daily_participants_count": count,
+    })))
 }
 
 async fn nomat_handler(

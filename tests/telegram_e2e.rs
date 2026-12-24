@@ -306,6 +306,12 @@ fn chat(id: i64) -> Value {
     }
 }
 
+fn message_with_markup(chat_id: i64, id: i32, from: i64, text: &str, reply_markup: Value) -> Value {
+    let mut msg = message(chat_id, id, from, text);
+    msg["reply_markup"] = reply_markup;
+    msg
+}
+
 fn message(chat_id: i64, id: i32, from: i64, text: &str) -> Value {
     json!({
         "message_id": id, "date": 1_767_225_600, "chat": chat(chat_id),
@@ -3566,7 +3572,11 @@ async fn daily_games_full_lifecycle_e2e() {
     const OTHER_GROUP: i64 = -100_880_921;
     const ADMIN: i64 = 880_920;
     const USER_B: i64 = 880_921;
-    let Some(ctx) = TestContext::new(&[GROUP, OTHER_GROUP], &[ADMIN, USER_B]).await else {
+    const USER_C: i64 = 880_922;
+    const USER_D: i64 = 880_923;
+    let Some(mut ctx) =
+        TestContext::new(&[GROUP, OTHER_GROUP], &[ADMIN, USER_B, USER_C, USER_D]).await
+    else {
         return;
     };
     ctx.enable_all_modules(&[GROUP, OTHER_GROUP]).await;
@@ -3584,20 +3594,55 @@ async fn daily_games_full_lifecycle_e2e() {
             .contains("только в групповых")
     );
 
-    // 2. Empty chat auto-registration: ADMIN calls /pidor -> auto-registered (1/2),
-    //    then USER_B calls /pidor -> auto-registered (2/2) -> roll plays 3 suspense steps +
-    //    final reveal WITH stable tg://user?id= ping + sends 1 WebP badge sticker!
+    // 2. Empty chat, Reg mode: ADMIN calls /pidor -> caller is NOT auto-registered,
+    //    bot answers "сейчас в пуле: <b>0</b>" with dg:reg button.
     ctx.mock.take_requests();
     ctx.send(message(GROUP, 10, ADMIN, "/pidor")).await;
     ctx.drain().await;
     let first_reply = only_request(&ctx.mock, "sendMessage");
+    let first_text = first_reply.fields["text"].as_str().unwrap();
     assert!(
-        first_reply.fields["text"]
-            .as_str()
-            .unwrap()
-            .contains("автоматически добавлены")
+        first_text.contains("сейчас в пуле: <b>0</b>")
+            && !first_text.contains("автоматически добавлены"),
+        "{first_text}"
     );
+    let first_markup = first_reply.fields["reply_markup"].to_string();
+    assert!(first_markup.contains("dg:reg"), "{first_markup}");
 
+    // ADMIN and USER_B join explicitly via the dg:reg button.
+    ctx.mock.take_requests();
+    ctx.callback(
+        "join_admin",
+        ADMIN,
+        "dg:reg",
+        message(GROUP, 100, BOT_ID, "Pool"),
+    )
+    .await;
+    ctx.drain().await;
+    let admin_toast = only_request(&ctx.mock, "answerCallbackQuery").fields["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(admin_toast.contains("всего: 1"), "{admin_toast}");
+
+    ctx.mock.take_requests();
+    ctx.callback(
+        "join_user_b",
+        USER_B,
+        "dg:reg",
+        message(GROUP, 100, BOT_ID, "Pool"),
+    )
+    .await;
+    ctx.drain().await;
+    let user_b_toast = only_request(&ctx.mock, "answerCallbackQuery").fields["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(user_b_toast.contains("всего: 2"), "{user_b_toast}");
+
+    // USER_B calls /pidor -> suspense edits + final reveal WITH stable
+    // tg://user?id= ping + 1 WebP badge sticker; reveal markup carries a
+    // single "Участвовать · 2" dg:reg button (no dg:unreg).
     ctx.mock.take_requests();
     ctx.send(message(GROUP, 11, USER_B, "/pidor")).await;
     ctx.drain().await;
@@ -3626,10 +3671,18 @@ async fn daily_games_full_lifecycle_e2e() {
         "expected 2 in-place suspense edits, got {}",
         edited_msgs.len()
     );
-    let reveal_text = sent_msgs[1].fields["text"].as_str().unwrap();
+    let reveal = sent_msgs[1];
+    let reveal_text = reveal.fields["text"].as_str().unwrap();
     assert!(
         reveal_text.contains("tg://user?id=") && !reveal_text.contains('@'),
         "reveal message must ping via stable tg://user?id= without raw @username: {reveal_text}"
+    );
+    let reveal_markup = reveal.fields["reply_markup"].to_string();
+    assert!(
+        reveal_markup.contains("Участвовать · 2")
+            && reveal_markup.contains("dg:reg")
+            && !reveal_markup.contains("dg:unreg"),
+        "reveal markup must carry the single dg:reg join button: {reveal_markup}"
     );
     assert_eq!(
         sent_stickers.len(),
@@ -3657,6 +3710,274 @@ async fn daily_games_full_lifecycle_e2e() {
         !repeat_reqs
             .iter()
             .any(|r| r.method.eq_ignore_ascii_case("sendSticker"))
+    );
+
+    // Step 3b: unregistered USER_C calls /pidor on an already-rolled game:
+    // 1) ephemeral personal invite (dg:eph_reg + dg:eph_hide),
+    // 2) public AlreadyRolled with the "Участвовать · 2" dg:reg button
+    //    and WITHOUT the italic "Вы сами пока не в игре" hint.
+    ctx.mock.take_requests();
+    ctx.send(message(GROUP, 20, USER_C, "/pidor")).await;
+    ctx.drain().await;
+    let userc_reqs = ctx.mock.take_requests();
+    let userc_sent: Vec<_> = userc_reqs
+        .iter()
+        .filter(|r| r.method.eq_ignore_ascii_case("sendMessage"))
+        .collect();
+    assert_eq!(
+        userc_sent.len(),
+        2,
+        "expected ephemeral invite + AlreadyRolled, got {}",
+        userc_sent.len()
+    );
+    let eph_invite = userc_sent[0];
+    assert!(
+        eph_invite
+            .fields
+            .get("ephemeral_message_parameters")
+            .is_some(),
+        "first sendMessage must be the ephemeral invite"
+    );
+    let eph_markup = eph_invite.fields["reply_markup"].to_string();
+    assert!(
+        eph_markup.contains(&format!("dg:eph_reg:{USER_C}"))
+            && eph_markup.contains(&format!("dg:eph_hide:{USER_C}")),
+        "{eph_markup}"
+    );
+    let rolled_reply = userc_sent[1];
+    let rolled_text = rolled_reply.fields["text"].as_str().unwrap();
+    assert!(
+        !rolled_text.contains("Еще не в игре?"),
+        "no public hint when the ephemeral invite succeeded: {rolled_text}"
+    );
+    let rolled_markup = rolled_reply.fields["reply_markup"].to_string();
+    assert!(
+        rolled_markup.contains("Участвовать · 2")
+            && rolled_markup.contains("dg:reg")
+            && !rolled_markup.contains("dg:unreg"),
+        "{rolled_markup}"
+    );
+
+    // Step 3b+: cross-user spoofing - USER_D clicks dg:eph_hide:{USER_C} on the invite:
+    // an alert about another participant, zero deletions.
+    ctx.mock.take_requests();
+    ctx.callback(
+        "eph_hide_spoof_user_d",
+        USER_D,
+        &format!("dg:eph_hide:{USER_C}"),
+        message(GROUP, 25, BOT_ID, "Invite"),
+    )
+    .await;
+    ctx.drain().await;
+    let spoof_reqs = ctx.mock.take_requests();
+    let spoof_answer = spoof_reqs
+        .iter()
+        .find(|r| r.method.eq_ignore_ascii_case("answercallbackquery"))
+        .expect("spoofed click must answer the callback query");
+    assert!(
+        spoof_answer.fields["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("другому участнику"),
+        "{spoof_answer:?}"
+    );
+    assert!(
+        !spoof_reqs.iter().any(|r| {
+            let m = r.method.to_ascii_lowercase();
+            m == "deletemessage" || m == "deleteephemeralmessage"
+        }),
+        "spoofed click must not delete anything"
+    );
+
+    // Step 3b++: forged delete protection - a regular bot message WITHOUT dg:eph_* markup
+    // must never be deleted even when deleteEphemeralMessage returns 400.
+    ctx.mock.enqueue_error(
+        "deleteEphemeralMessage",
+        400,
+        "Bad Request: ephemeral messages are not supported",
+    );
+    ctx.mock.take_requests();
+    ctx.callback(
+        "eph_hide_forged",
+        USER_C,
+        &format!("dg:eph_hide:{USER_C}"),
+        message(GROUP, 26, BOT_ID, "Regular message"),
+    )
+    .await;
+    ctx.drain().await;
+    let forged_reqs = ctx.mock.take_requests();
+    assert!(
+        !forged_reqs
+            .iter()
+            .any(|r| r.method.eq_ignore_ascii_case("deletemessage")),
+        "forged dg:eph_hide on a regular message must not delete it"
+    );
+
+    // Step 3c: USER_C taps dg:eph_reg:{USER_C} on the invite -> register + ephemeral removed.
+    ctx.mock.take_requests();
+    ctx.callback(
+        "eph_reg_user_c",
+        USER_C,
+        &format!("dg:eph_reg:{USER_C}"),
+        message_with_markup(
+            GROUP,
+            21,
+            BOT_ID,
+            "Join",
+            json!({
+                "inline_keyboard": [[{
+                    "text": "🙋 Участвовать",
+                    "callback_data": format!("dg:eph_reg:{USER_C}")
+                }]]
+            }),
+        ),
+    )
+    .await;
+    ctx.drain().await;
+    let eph_reg_reqs = ctx.mock.take_requests();
+    let toast_req = eph_reg_reqs
+        .iter()
+        .find(|r| r.method.eq_ignore_ascii_case("answerCallbackQuery"))
+        .expect("answerCallbackQuery toast expected");
+    let eph_toast = toast_req.fields["text"].as_str().unwrap().to_owned();
+    assert!(eph_toast.contains("всего: 3"), "{eph_toast}");
+    assert!(
+        eph_reg_reqs.iter().any(|r| {
+            let m = r.method.to_ascii_lowercase();
+            m == "deletemessage" || m == "deleteephemeralmessage"
+        }),
+        "expected deleteMessage or deleteEphemeralMessage after dg:eph_reg"
+    );
+
+    // Step 3d: USER_C opts out via /unreg, then /pidor again:
+    // opted-out caller gets NO ephemeral invite (single sendMessage only).
+    ctx.mock.take_requests();
+    ctx.send(message(GROUP, 22, USER_C, "/unreg")).await;
+    ctx.drain().await;
+    ctx.state.command_cooldowns =
+        slovobot_pro::bot::cooldowns::CommandCooldowns::new(&ctx.state.cfg.cooldowns);
+    ctx.mock.take_requests();
+    ctx.send(message(GROUP, 23, USER_C, "/pidor")).await;
+    ctx.drain().await;
+    let opted_out_reqs = ctx.mock.take_requests();
+    let opted_out_sent: Vec<_> = opted_out_reqs
+        .iter()
+        .filter(|r| r.method.eq_ignore_ascii_case("sendMessage"))
+        .collect();
+    assert_eq!(
+        opted_out_sent.len(),
+        1,
+        "opted-out caller must not receive the ephemeral invite, got {}",
+        opted_out_sent.len()
+    );
+    assert!(
+        opted_out_sent[0]
+            .fields
+            .get("ephemeral_message_parameters")
+            .is_none(),
+        "opted-out public message must not be ephemeral"
+    );
+    assert!(
+        opted_out_sent[0].fields["text"]
+            .as_str()
+            .unwrap()
+            .contains("уже разыгран"),
+        "opted-out public message must say the roll already happened: {:?}",
+        opted_out_sent[0].fields["text"]
+    );
+
+    // Step 3e: BOT_NOT_ADMIN fallback for a fresh unregistered USER_D:
+    // the ephemeral sendMessage fails, the public AlreadyRolled message gets
+    // the neutral "Еще не в игре?" hint appended.
+    ctx.mock
+        .enqueue_error("sendMessage", 400, "Bad Request: BOT_NOT_ADMIN");
+    ctx.mock.take_requests();
+    ctx.send(message(GROUP, 24, USER_D, "/pidor")).await;
+    ctx.drain().await;
+    let userd_reqs = ctx.mock.take_requests();
+    let userd_sent: Vec<_> = userd_reqs
+        .iter()
+        .filter(|r| r.method.eq_ignore_ascii_case("sendMessage"))
+        .collect();
+    assert_eq!(
+        userd_sent.len(),
+        2,
+        "expected failed ephemeral attempt + public AlreadyRolled, got {}",
+        userd_sent.len()
+    );
+    let hinted = userd_sent
+        .iter()
+        .find(|r| {
+            r.fields["text"]
+                .as_str()
+                .map(|t| t.contains("Еще не в игре?"))
+                .unwrap_or(false)
+        })
+        .expect("public message must carry the fallback hint");
+    assert!(
+        hinted.fields["text"]
+            .as_str()
+            .unwrap()
+            .contains("<i>Еще не в игре? Присоединиться можно кнопкой ниже.</i>"),
+        "{hinted:?}"
+    );
+
+    // Step 3f: "ephemeral messages are not supported" produces the same fallback hint,
+    // and a valid dg:eph_hide:{USER_C} dismissal deletes exactly one invite message.
+    ctx.state.command_cooldowns =
+        slovobot_pro::bot::cooldowns::CommandCooldowns::new(&ctx.state.cfg.cooldowns);
+    ctx.mock.enqueue_error(
+        "sendMessage",
+        400,
+        "Bad Request: ephemeral messages are not supported",
+    );
+    ctx.mock.take_requests();
+    ctx.send(message(GROUP, 27, USER_D, "/pidor")).await;
+    ctx.drain().await;
+    let unsupported_reqs = ctx.mock.take_requests();
+    assert!(
+        unsupported_reqs.iter().any(|r| {
+            r.method.eq_ignore_ascii_case("sendMessage")
+                && r.fields["text"]
+                    .as_str()
+                    .map(|t| t.contains("<i>Еще не в игре? Присоединиться можно кнопкой ниже.</i>"))
+                    .unwrap_or(false)
+        }),
+        "step 3f: unsupported-ephemeral chat must fall back to the same neutral hint"
+    );
+
+    // Valid dismissal: USER_C hides their own invite carrying the dg:eph_hide:{USER_C} markup.
+    ctx.mock.take_requests();
+    ctx.callback(
+        "eph_hide_user_c",
+        USER_C,
+        &format!("dg:eph_hide:{USER_C}"),
+        message_with_markup(
+            GROUP,
+            28,
+            BOT_ID,
+            "Invite",
+            json!({
+                "inline_keyboard": [[{
+                    "text": "Скрыть",
+                    "callback_data": format!("dg:eph_hide:{USER_C}")
+                }]]
+            }),
+        ),
+    )
+    .await;
+    ctx.drain().await;
+    let hide_reqs = ctx.mock.take_requests();
+    let deleted = hide_reqs
+        .iter()
+        .filter(|r| {
+            let m = r.method.to_ascii_lowercase();
+            m == "deletemessage" || m == "deleteephemeralmessage"
+        })
+        .count();
+    assert_eq!(
+        deleted, 1,
+        "valid dg:eph_hide must delete exactly one invite message"
     );
 
     // 4. /human works independently on the exact same day.
@@ -5102,7 +5423,7 @@ async fn v1_5_wave5_daily_buttons_schedulers_and_metrics() {
     ctx.mock
         .set_response("getChatMember", member(ALICE, "member"));
 
-    // 1. NotEnoughPlayers includes 1-tap [🙋 Участвовать] (dg:reg) button; clicking registers BOB.
+    // 1. NotEnoughPlayers includes 1-tap [🙋 Участвовать] (dg:reg) button; clicking registers ALICE then BOB.
     ctx.mock.take_requests();
     ctx.send(message(ACTIVE_CHAT, 1, ALICE, "/human")).await;
     ctx.drain().await;
@@ -5114,12 +5435,28 @@ async fn v1_5_wave5_daily_buttons_schedulers_and_metrics() {
     );
     ctx.mock.take_requests();
     ctx.callback(
+        "join_alice",
+        ALICE,
+        "dg:reg",
+        message(ACTIVE_CHAT, 100, BOT_ID, "Need players"),
+    )
+    .await;
+    ctx.drain().await;
+    let alice_toast = only_request(&ctx.mock, "answerCallbackQuery").fields["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(alice_toast.contains("всего: 1"), "{alice_toast}");
+
+    ctx.mock.take_requests();
+    ctx.callback(
         "join_bob",
         BOB,
         "dg:reg",
         message(ACTIVE_CHAT, 100, BOT_ID, "Need players"),
     )
     .await;
+    ctx.drain().await;
     let join_toast = only_request(&ctx.mock, "answerCallbackQuery").fields["text"]
         .as_str()
         .unwrap()
@@ -5559,6 +5896,92 @@ async fn v1_6_miniapp_quiz_stats_auth_and_summary() {
         .unwrap();
     assert_eq!(boot["chat_id"], GROUP);
     assert_eq!(boot["tab"], "hub");
+
+    // Mini App REST: daily games state and reg toggle.
+    let games_path = format!("/api/v1/chats/{GROUP}/games");
+    let reg_path = format!("/api/v1/chats/{GROUP}/games/reg");
+
+    let daily0: Value = client
+        .get(format!("{base}{games_path}"))
+        .header("Authorization", &auth_u1)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(daily0["daily_enabled"], true);
+    assert_eq!(daily0["daily_pool_mode"], "reg");
+    assert_eq!(daily0["daily_registered"], false);
+    assert_eq!(daily0["daily_opted_out"], false);
+    assert_eq!(daily0["daily_participants_count"], 0);
+
+    let reg1: Value = client
+        .post(format!("{base}{reg_path}"))
+        .header("Authorization", &auth_u1)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reg1["daily_registered"], true);
+    assert_eq!(reg1["daily_opted_out"], false);
+    assert_eq!(reg1["daily_participants_count"], 1);
+
+    let reg2: Value = client
+        .post(format!("{base}{reg_path}"))
+        .header("Authorization", &auth_u1)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reg2["daily_registered"], false);
+    assert_eq!(reg2["daily_opted_out"], true);
+    assert_eq!(reg2["daily_participants_count"], 0);
+
+    let daily2: Value = client
+        .get(format!("{base}{games_path}"))
+        .header("Authorization", &auth_u1)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(daily2["daily_registered"], false);
+    assert_eq!(daily2["daily_opted_out"], true);
+    assert_eq!(daily2["daily_participants_count"], 0);
+
+    let reg3: Value = client
+        .post(format!("{base}{reg_path}"))
+        .header("Authorization", &auth_u1)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reg3["daily_registered"], true);
+    assert_eq!(reg3["daily_opted_out"], false);
+    assert_eq!(reg3["daily_participants_count"], 1);
+
+    // Duplicate POST with an explicit registered: true must stay idempotent.
+    let reg4: Value = client
+        .post(format!("{base}{reg_path}"))
+        .header("Authorization", &auth_u1)
+        .json(&json!({ "registered": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reg4["daily_registered"], true);
+    assert_eq!(reg4["daily_opted_out"], false);
+    assert_eq!(reg4["daily_participants_count"], 1);
 
     let publish = || {
         client
@@ -6769,12 +7192,15 @@ async fn public_avatar_fallback_and_quote_emoji_status_e2e() {
         "quote sticker must contain yellow status pixels"
     );
 
+    // 2) GROUP2: регистрация USER_B и USER_C до /pidor (в Reg-режиме нет автозаписи).
+    ctx.send(message(GROUP2, 1, USER_B, "/reg")).await;
+    ctx.drain().await;
+    ctx.send(message(GROUP2, 2, USER_C, "/reg")).await;
+    ctx.drain().await;
     ctx.mock.take_requests();
 
-    // 2) GROUP2: /pidor от USER_B и USER_C - публичное фото в стикере дня.
+    // 2) GROUP2: /pidor от USER_B - публичное фото в стикере дня.
     ctx.send(message(GROUP2, 3, USER_B, "/pidor")).await;
-    ctx.drain().await;
-    ctx.send(message(GROUP2, 4, USER_C, "/pidor")).await;
     ctx.drain().await;
 
     assert!(

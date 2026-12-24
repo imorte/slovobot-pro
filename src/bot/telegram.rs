@@ -862,7 +862,32 @@ pub async fn send_content_html_with_ttl(
 ) -> AppResult<Message> {
     let chunks = split_telegram_html(html, MAX_TELEGRAM_HTML_UTF16);
     send_content_html_chunks_inner(
-        bot, state, chat_id, thread_id, reply_to, reply_to, &chunks, ttl,
+        bot, state, chat_id, thread_id, reply_to, reply_to, &chunks, ttl, None,
+    )
+    .await
+}
+
+/// Sends `html` like `send_content_html` but attaches `custom_markup` to the last chunk.
+pub async fn send_content_html_with_optional_markup(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: ChatId,
+    thread_id: Option<ThreadId>,
+    reply_to: Option<MessageId>,
+    html: &str,
+    custom_markup: Option<InlineKeyboardMarkup>,
+) -> AppResult<Message> {
+    let chunks = split_telegram_html(html, MAX_TELEGRAM_HTML_UTF16);
+    send_content_html_chunks_inner(
+        bot,
+        state,
+        chat_id,
+        thread_id,
+        reply_to,
+        reply_to,
+        &chunks,
+        std::time::Duration::from_secs(CONTENT_AUTO_CLEANUP_SECS),
+        custom_markup,
     )
     .await
 }
@@ -887,6 +912,7 @@ pub async fn send_content_html_keep_parent(
         None,
         &chunks,
         std::time::Duration::from_secs(CONTENT_AUTO_CLEANUP_SECS),
+        None,
     )
     .await
 }
@@ -910,6 +936,7 @@ pub(super) async fn send_content_html_chunks(
         reply_to,
         chunks,
         std::time::Duration::from_secs(CONTENT_AUTO_CLEANUP_SECS),
+        None,
     )
     .await
 }
@@ -924,6 +951,7 @@ async fn send_content_html_chunks_inner(
     trigger_message_id: Option<MessageId>,
     chunks: &[String],
     ttl: std::time::Duration,
+    custom_markup: Option<InlineKeyboardMarkup>,
 ) -> AppResult<Message> {
     let mut group_root = trigger_message_id;
     let mut last_msg = None;
@@ -932,8 +960,12 @@ async fn send_content_html_chunks_inner(
     let attach_delete = chat_id.0 < 0 && trigger_message_id.is_some();
     for (idx, chunk) in chunks.iter().enumerate() {
         let is_last = idx + 1 == chunks.len();
-        let markup = if attach_delete && is_last {
-            Some(delete_button_markup(owner_uid.unwrap_or(0), None))
+        let markup = if is_last {
+            match &custom_markup {
+                Some(cm) => Some(cm.clone()),
+                None if attach_delete => Some(delete_button_markup(owner_uid.unwrap_or(0), None)),
+                None => None,
+            }
         } else {
             None
         };
@@ -2262,10 +2294,10 @@ pub fn style_slovobot_keyboard(kb: &InlineKeyboardMarkup) -> serde_json::Value {
 
 /// Sends a Bot API 10.2 ephemeral HTML message visible only to `receiver_user_id` in
 /// groups. In private chats sends a regular message. Rate limiting (429/`RetryAfter`)
-/// silently drops the message; only a `400` API rejection specifically indicating
-/// unsupported ephemeral messages falls back to a standard group message with 7-minute
-/// auto-cleanup. Timeouts, network errors, redirects and 5xx never fall back so private
-/// text cannot leak into the public chat.
+/// silently drops the message; a `400` API rejection for unsupported ephemeral messages
+/// or for `BOT_NOT_ADMIN` / `CHAT_ADMIN_REQUIRED` returns `Ok(None)` without sending a
+/// public group message, so callers decide their own fallback. Timeouts, network errors,
+/// redirects and 5xx never fall back so private text cannot leak into the public chat.
 #[allow(clippy::too_many_arguments)]
 pub async fn send_user_only_html(
     bot: &AppBot,

@@ -20,6 +20,7 @@ const state = {
   archiveTexts: true,
   profanityFilter: false,
   optedOut: false,
+  dailyBannerDismissed: false,
   modules: {
     stats: true,
     reputation: true,
@@ -1096,6 +1097,14 @@ function formatDurationRu(secs) {
   return `${m} мин`;
 }
 
+function pluralRu(n, one, few, many) {
+  const m = n % 10;
+  const h = n % 100;
+  if (m === 1 && h !== 11) return one;
+  if (m >= 2 && m <= 4 && (h < 10 || h >= 20)) return few;
+  return many;
+}
+
 // ============================================================================
 // TAB 1: HOME (Today HUD)
 // ============================================================================
@@ -1252,6 +1261,68 @@ async function renderReputationSubTab(gen) {
   }
 }
 
+function renderDailyJoinBanner() {
+  if (!state.modules.daily || state.dailyBannerDismissed) return;
+  const gen = state.viewGen;
+  const slot = el('div', { id: 'daily-join-banner' });
+  $content.insertBefore(slot, $content.firstChild);
+  (async () => {
+    try {
+      const data = await apiJson(`/api/v1/chats/${state.chatId}/games`);
+      if (gen !== state.viewGen || !slot.isConnected) return;
+      if (
+        data.daily_enabled &&
+        data.daily_pool_mode === 'reg' &&
+        !data.daily_registered &&
+        !data.daily_opted_out
+      ) {
+        const count = data.daily_participants_count || 0;
+        let joinBtn;
+        slot.appendChild(
+          el('div', { class: 'card' }, [
+            el('div', { class: 'card-title', text: 'Игры дня в этом чате' }),
+            el('div', {
+              class: 'muted',
+              text: `В пуле: ${count} ${pluralRu(count, 'участник', 'участника', 'участников')}. Присоединяйтесь к розыгрышам «Пидор дня» и «Человек дня».`,
+            }),
+            el('div', { class: 'btn-row' }, [
+              (joinBtn = el('button', {
+                class: 'btn',
+                type: 'button',
+                text: '🙋 Участвовать в 1 клик',
+                onClick: async () => {
+                  haptic('impact', 'light');
+                  joinBtn.disabled = true;
+                  try {
+                    const res = await apiJson(`/api/v1/chats/${state.chatId}/games/reg`, {
+                      method: 'POST',
+                      body: { registered: true },
+                    });
+                    showToast(res.daily_registered ? 'Вы добавлены в список!' : 'Вы вышли из списка.');
+                    slot.remove();
+                  } catch (e) {
+                    joinBtn.disabled = false;
+                    showToast(e.message);
+                  }
+                },
+              })),
+              el('button', {
+                class: 'btn secondary',
+                type: 'button',
+                text: 'Скрыть',
+                onClick: () => {
+                  state.dailyBannerDismissed = true;
+                  slot.remove();
+                },
+              }),
+            ]),
+          ])
+        );
+      }
+    } catch (_) {}
+  })();
+}
+
 function renderPlayHubTab() {
   const gen = ++state.viewGen;
   setSubTabs([
@@ -1285,6 +1356,7 @@ function renderPlayHubTab() {
       return;
     }
     renderQuizTab();
+    renderDailyJoinBanner();
   } else {
     clear($content);
     if (!state.modules.daily && !state.modules.challenges) {
@@ -1310,21 +1382,38 @@ async function renderGamesSubTab(gen) {
           el('div', { class: 'card-title', style: 'margin:0', text: 'Игры дня' }),
         ]),
         el('div', { style: 'display:flex;flex-direction:column;gap:8px' }, [
-          el('button', {
-            class: `btn${data.daily_registered ? ' secondary' : ''}`,
-            type: 'button',
-            text: data.daily_registered ? '✅ Вы участвуете (выйти)' : '🙋 Участвовать в играх дня',
-            onClick: async () => {
-              haptic('impact', 'light');
-              try {
-                const res = await apiJson(`/api/v1/chats/${state.chatId}/games/reg`, { method: 'POST' });
-                showToast(res.daily_registered ? 'Вы добавлены в список!' : 'Вы вышли из списка.');
-                renderPlayHubTab();
-              } catch (e) {
-                showToast(e.message);
-              }
-            },
+          el('div', {
+            class: 'muted',
+            style: 'margin-bottom:2px',
+            text: `Режим пула: ${data.daily_pool_mode === 'reg' ? 'По регистрации (/reg)' : 'Активные участники'} · Зарегистрировано: ${data.daily_participants_count || 0}`,
           }),
+          (() => {
+            const regBtn = el('button', {
+              class: `btn${data.daily_registered ? ' secondary' : ''}`,
+              type: 'button',
+              text: data.daily_registered
+                ? '✅ Вы участвуете (выйти)'
+                : data.daily_opted_out
+                  ? '🙋 Вернуться в игры дня'
+                  : '🙋 Участвовать в играх дня',
+              onClick: async () => {
+                haptic('impact', 'light');
+                regBtn.disabled = true;
+                try {
+                  const res = await apiJson(`/api/v1/chats/${state.chatId}/games/reg`, {
+                    method: 'POST',
+                    body: { registered: !data.daily_registered },
+                  });
+                  showToast(res.daily_registered ? 'Вы добавлены в список!' : 'Вы вышли из списка.');
+                  renderPlayHubTab();
+                } catch (e) {
+                  regBtn.disabled = false;
+                  showToast(e.message);
+                }
+              },
+            });
+            return regBtn;
+          })(),
           el('div', { style: 'display:grid;grid-template-columns:1fr 1fr;gap:8px' }, [
             el('button', {
               class: 'btn secondary',
