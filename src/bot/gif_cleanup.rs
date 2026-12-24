@@ -5,7 +5,7 @@ use teloxide::prelude::*;
 use teloxide::types::MessageId;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
 
-use super::{AppBot, AppState, telegram::is_chat_admin};
+use super::{AppBot, AppState, telegram::is_chat_admin_cached};
 
 #[derive(Clone, Copy)]
 enum Activity {
@@ -60,7 +60,7 @@ impl GifCleanup {
         let events = self.events.subscribe();
         let user = UserId(state.bot_user_id as u64);
         // Telegram only delivers reaction updates to administrators.
-        if !is_chat_admin(bot, &state.metrics, chat, user).await {
+        if !is_chat_admin_cached(bot, state, chat, user).await {
             return None;
         }
         Some(GifBatch {

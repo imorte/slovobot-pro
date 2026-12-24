@@ -3,9 +3,9 @@ use teloxide::prelude::*;
 use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, ParseMode};
 
 use crate::bot::telegram::{
-    delete_bot_message_group_with_trigger, fallback_reply_trigger_id, is_chat_admin, is_forum_chat,
-    is_group_chat, is_message_from_chat_admin, refresh_interactive_panel_cleanup,
-    send_ephemeral_html,
+    delete_bot_message_group_with_trigger, fallback_reply_trigger_id, is_chat_admin_cached,
+    is_forum_chat, is_group_chat, is_message_from_chat_admin_cached,
+    refresh_interactive_panel_cleanup, send_ephemeral_html,
 };
 use crate::bot::{AppBot, AppState};
 use crate::db::quotes::{self, QuoteSettings};
@@ -21,7 +21,7 @@ pub async fn handle_qsettings_command(
     let chat_id = msg.chat.id;
     let thread_id = msg.thread_id;
 
-    if !is_message_from_chat_admin(bot, &state.metrics, msg).await {
+    if !is_message_from_chat_admin_cached(bot, state, msg).await {
         send_ephemeral_html(
             bot,
             state,
@@ -96,7 +96,7 @@ pub async fn handle_qsettings_callback(
         return Ok(());
     }
 
-    if scope_id < 0 && !is_chat_admin(bot, &state.metrics, ChatId(scope_id), q.from.id).await {
+    if scope_id < 0 && !is_chat_admin_cached(bot, state, ChatId(scope_id), q.from.id).await {
         let _ = bot
             .answer_callback_query(q.id.clone())
             .text("Менять настройки цитат могут только администраторы чата.")

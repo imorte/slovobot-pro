@@ -55,6 +55,7 @@ pub struct RuntimeSnapshot {
     pub active_nofuck_participants: usize,
     pub known_chats: usize,
     pub known_users: usize,
+    pub admin_status: usize,
     pub rep_triggers: usize,
     pub chat_cooldowns: usize,
     pub rating_enabled: usize,
@@ -157,6 +158,8 @@ pub struct Metrics {
     outbound_queue_wait_ms: FixedHistogram<7>,
     telegram_send_duration_ms: FixedHistogram<8>,
     image_decode_wait_ms: FixedHistogram<6>,
+    command_e2e_duration: FixedHistogram<12>,
+    command_e2e_duration_by_name: [FixedHistogram<6>; BotCommand::ALL.len()],
     updates: [AtomicU64; UpdateKind::LABELS.len()],
     commands: [AtomicU64; BotCommand::ALL.len()],
     handler_errors: [[AtomicU64; ERROR_KINDS.len()]; HandlerKind::LABELS.len()],
@@ -261,6 +264,8 @@ impl Default for Metrics {
             summary_last_status: AtomicU64::new(0),
             job_last_success_unix: std::array::from_fn(|_| AtomicU64::new(0)),
             runtime_tick_lag_ms: FixedHistogram::default(),
+            command_e2e_duration: FixedHistogram::default(),
+            command_e2e_duration_by_name: std::array::from_fn(|_| FixedHistogram::default()),
             handler_duration_ms_sum: std::array::from_fn(|_| AtomicU64::new(0)),
             handler_duration_ms_count: std::array::from_fn(|_| AtomicU64::new(0)),
             handler_slow_total: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -394,6 +399,10 @@ impl Metrics {
     pub fn record_command_duration_for(&self, command: BotCommand, ms: u64) {
         self.command_duration.record(&COMMAND_BOUNDS, ms);
         self.command_duration_by_name[command as usize].record(&COMMAND_BY_NAME_BOUNDS, ms);
+    }
+    pub fn record_command_e2e_duration_for(&self, command: BotCommand, ms: u64) {
+        self.command_e2e_duration.record(&COMMAND_BOUNDS, ms);
+        self.command_e2e_duration_by_name[command as usize].record(&COMMAND_BY_NAME_BOUNDS, ms);
     }
     pub fn record_sticker_pack_op(&self, op: StickerPackOp, outcome: StickerPackOutcome) {
         self.sticker_ops[op as usize][outcome as usize].fetch_add(1, Ordering::Relaxed);
@@ -649,35 +658,51 @@ impl Metrics {
             "slovobot_image_decode_wait_ms",
             &IMAGE_DECODE_WAIT_BOUNDS,
         );
-        output.push_str("# TYPE slovobot_command_duration_by_name_ms histogram\n");
-        for command in BotCommand::ALL {
-            let hist = &self.command_duration_by_name[command as usize];
-            let total: u64 = hist
-                .buckets
-                .iter()
-                .map(|b| b.load(Ordering::Relaxed))
-                .sum::<u64>()
-                + hist.overflow.load(Ordering::Relaxed);
-            if total == 0 {
-                continue;
-            }
-            let mut count = 0u64;
-            let name = command.metric_name();
-            for (bound, bucket) in COMMAND_BY_NAME_BOUNDS.iter().zip(&hist.buckets) {
-                count += bucket.load(Ordering::Relaxed);
+        self.command_e2e_duration.render(
+            &mut output,
+            "slovobot_command_e2e_duration_ms",
+            &COMMAND_BOUNDS,
+        );
+        for (metric, histograms) in [
+            (
+                "slovobot_command_duration_by_name_ms",
+                &self.command_duration_by_name,
+            ),
+            (
+                "slovobot_command_e2e_duration_by_name_ms",
+                &self.command_e2e_duration_by_name,
+            ),
+        ] {
+            writeln!(output, "# TYPE {metric} histogram").unwrap();
+            for command in BotCommand::ALL {
+                let hist = &histograms[command as usize];
+                let total: u64 = hist
+                    .buckets
+                    .iter()
+                    .map(|b| b.load(Ordering::Relaxed))
+                    .sum::<u64>()
+                    + hist.overflow.load(Ordering::Relaxed);
+                if total == 0 {
+                    continue;
+                }
+                let mut count = 0u64;
+                let name = command.metric_name();
+                for (bound, bucket) in COMMAND_BY_NAME_BOUNDS.iter().zip(&hist.buckets) {
+                    count += bucket.load(Ordering::Relaxed);
+                    writeln!(
+                        output,
+                        "{metric}_bucket{{command=\"{name}\",le=\"{bound}\"}} {count}"
+                    )
+                    .unwrap();
+                }
+                count += hist.overflow.load(Ordering::Relaxed);
                 writeln!(
                     output,
-                    "slovobot_command_duration_by_name_ms_bucket{{command=\"{name}\",le=\"{bound}\"}} {count}"
+                    "{metric}_bucket{{command=\"{name}\",le=\"+Inf\"}} {count}\n{metric}_sum{{command=\"{name}\"}} {}\n{metric}_count{{command=\"{name}\"}} {count}",
+                    hist.sum.load(Ordering::Relaxed)
                 )
                 .unwrap();
             }
-            count += hist.overflow.load(Ordering::Relaxed);
-            writeln!(
-                output,
-                "slovobot_command_duration_by_name_ms_bucket{{command=\"{name}\",le=\"+Inf\"}} {count}\nslovobot_command_duration_by_name_ms_sum{{command=\"{name}\"}} {}\nslovobot_command_duration_by_name_ms_count{{command=\"{name}\"}} {count}",
-                hist.sum.load(Ordering::Relaxed)
-            )
-            .unwrap();
         }
         for (name, value) in [
             ("slovobot_uptime_seconds", self.started.elapsed().as_secs()),
@@ -783,6 +808,7 @@ impl Metrics {
         for (name, value) in [
             ("known_chats", snapshot.known_chats),
             ("known_users", snapshot.known_users),
+            ("admin_status", snapshot.admin_status),
             ("rep_triggers", snapshot.rep_triggers),
             ("chat_cooldowns", snapshot.chat_cooldowns),
             ("rating_enabled", snapshot.rating_enabled),
@@ -1058,6 +1084,7 @@ mod tests {
         metrics.record_quote_render_ms(5001);
         metrics.record_command_duration_ms(5);
         metrics.record_command_duration_ms(30001);
+        metrics.record_command_e2e_duration_for(BotCommand::ALL[0], 120);
         metrics.record_db_ingest_duration_ms(2);
         metrics.record_db_ingest_duration_ms(5001);
         assert_eq!(metrics.record_update(UpdateKind::Message), 0);
@@ -1074,12 +1101,19 @@ mod tests {
         metrics.set_runtime_probe(Arc::new(|| RuntimeSnapshot {
             in_flight_tasks: 3,
             known_chats: 4,
+            admin_status: 2,
             ram_image_cache_bytes: 5,
             ..RuntimeSnapshot::default()
         }));
-        metrics.set_runtime_probe(Arc::new(RuntimeSnapshot::default));
         let output = metrics.render_prometheus(&pool);
+        let command_e2e_by_name = format!(
+            "slovobot_command_e2e_duration_by_name_ms_bucket{{command=\"{}\",le=\"250\"}} 1",
+            BotCommand::ALL[0].metric_name()
+        );
         for expected in [
+            "slovobot_command_e2e_duration_ms_bucket{le=\"250\"} 1",
+            command_e2e_by_name.as_str(),
+            "slovobot_cache_entries{cache=\"admin_status\"} 2",
             "slovobot_quote_render_duration_ms_bucket{le=\"25\"} 0",
             "slovobot_quote_render_duration_ms_bucket{le=\"50\"} 1",
             "slovobot_quote_render_duration_ms_bucket{le=\"+Inf\"} 2",

@@ -14,7 +14,7 @@ use tg_raw::{BotApi10Ext, InputPollOptionExt, TableColumn, TableSpec};
 use tracing::warn;
 
 use crate::bot::telegram::{
-    create_shareable_snapshot, edit_table_spec_public, is_chat_admin, send_content_html,
+    create_shareable_snapshot, edit_table_spec_public, is_chat_admin_cached, send_content_html,
     send_table_spec_public, send_user_only_html, set_share_snapshot_ephemeral_id,
     share_to_chat_button,
 };
@@ -258,7 +258,7 @@ pub async fn handle_mat_command(
         .is_some_and(|t| matches!(t.to_ascii_lowercase().as_str(), "quiz" | "квиз" | "опрос"))
     {
         let caller_is_admin = match msg.from.as_ref() {
-            Some(u) => is_chat_admin(bot, &state.metrics, msg.chat.id, u.id).await,
+            Some(u) => is_chat_admin_cached(bot, state, msg.chat.id, u.id).await,
             None => false,
         };
         if !caller_is_admin {

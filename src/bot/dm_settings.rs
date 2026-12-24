@@ -23,7 +23,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::bot::modules::{ChatModules, FeatureModule, sync_chat_commands};
-use crate::bot::telegram::{is_chat_admin, send_ephemeral_html};
+use crate::bot::telegram::{is_chat_admin_cached, send_ephemeral_html};
 use crate::bot::{AppBot, AppState};
 use crate::db::archive;
 use crate::db::cooldowns as db_cooldowns;
@@ -337,7 +337,7 @@ pub async fn handle_dm_settings_entry(
         return send_chat_picker(bot, state, msg.chat.id, user, false, None).await;
     };
 
-    if !is_chat_admin(bot, &state.metrics, ChatId(chat_id), user.id).await {
+    if !is_chat_admin_cached(bot, state, ChatId(chat_id), user.id).await {
         let _ = bot
             .send_message(
                 msg.chat.id,
@@ -416,7 +416,7 @@ pub async fn handle_set_home_thread_callback(
     };
     let chat_id = msg.chat.id;
     if !(msg.chat.is_group() || msg.chat.is_supergroup())
-        || !is_chat_admin(bot, &state.metrics, chat_id, q.from.id).await
+        || !is_chat_admin_cached(bot, state, chat_id, q.from.id).await
     {
         alert(bot, state, q, "Только для администраторов чата.").await;
         return Ok(());
@@ -486,7 +486,7 @@ pub async fn handle_dm_settings_callback(
         stale_panel_alert(bot, state, q).await;
         return Ok(true);
     }
-    if !is_chat_admin(bot, &state.metrics, ChatId(chat_id), q.from.id).await {
+    if !is_chat_admin_cached(bot, state, ChatId(chat_id), q.from.id).await {
         alert(
             bot,
             state,
@@ -1756,7 +1756,7 @@ async fn send_chat_picker(
         .await?;
     let mut rows = Vec::new();
     for chat_id in chat_ids {
-        if !is_chat_admin(bot, &state.metrics, ChatId(chat_id), user.id).await {
+        if !is_chat_admin_cached(bot, state, ChatId(chat_id), user.id).await {
             continue;
         }
         let title = chat_title(bot, state, chat_id).await;

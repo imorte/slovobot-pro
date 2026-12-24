@@ -11,44 +11,14 @@ pub(crate) use lifecycle::handle_chat_migration;
 pub use lifecycle::{PendingBotMembership, handle_my_chat_member};
 
 use std::sync::Arc;
-#[cfg(any(
-    feature = "stats",
-    feature = "quotes",
-    feature = "fun",
-    feature = "daily"
-))]
 use std::time::Instant;
 
-#[cfg(any(
-    feature = "stats",
-    feature = "quotes",
-    feature = "fun",
-    feature = "daily"
-))]
 use futures_util::FutureExt;
 use teloxide::prelude::*;
-#[cfg(any(
-    feature = "stats",
-    feature = "quotes",
-    feature = "fun",
-    feature = "daily"
-))]
 use tracing::error;
-#[cfg(any(
-    feature = "stats",
-    feature = "quotes",
-    feature = "fun",
-    feature = "daily"
-))]
 use tracing::instrument::WithSubscriber;
 use tracing::{Instrument, Span, field, info_span, warn};
 
-#[cfg(any(
-    feature = "stats",
-    feature = "quotes",
-    feature = "fun",
-    feature = "daily"
-))]
 use crate::bot::commands::BotCommand;
 #[cfg(feature = "quotes")]
 use crate::bot::quote_handler::{
@@ -60,12 +30,6 @@ use crate::bot::{AppBot, AppState, dm_settings, modules};
 use crate::config::ChatCooldownSettings;
 #[cfg(feature = "reputation")]
 use crate::db::rep::ChatRepTriggers;
-#[cfg(any(
-    feature = "stats",
-    feature = "quotes",
-    feature = "fun",
-    feature = "daily"
-))]
 use crate::error::AppError;
 use crate::error::AppResult;
 use crate::observability::{HandlerKind, UpdateKind, record_span_error};
@@ -244,12 +208,6 @@ fn update_span(kind: &'static str, chat: Option<&teloxide::types::Chat>) -> Span
     )
 }
 
-#[cfg(any(
-    feature = "stats",
-    feature = "quotes",
-    feature = "fun",
-    feature = "daily"
-))]
 fn spawn_heavy_command<F>(
     state: &AppState,
     cmd: BotCommand,
@@ -266,9 +224,10 @@ fn spawn_heavy_command<F>(
         .take()
         .expect("a command dispatches at most one future");
     let metrics = Arc::clone(&state.metrics);
+    let probe = crate::bot::current_command_probe();
     state.command_tasks.spawn(
         async move {
-            async move {
+            let inner = async move {
                 let result = match std::panic::AssertUnwindSafe(fut).catch_unwind().await {
                     Ok(res) => res,
                     Err(_) => {
@@ -290,8 +249,12 @@ fn spawn_heavy_command<F>(
                     warn!(error = %err, chat_id, msg_id, "error handling offloaded command");
                 }
             }
-            .instrument(span)
-            .await;
+            .instrument(span);
+            if let Some(probe) = probe {
+                crate::bot::ACTIVE_COMMAND_PROBE.scope(probe, inner).await;
+            } else {
+                inner.await;
+            }
         }
         .with_current_subscriber(),
     );

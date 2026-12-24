@@ -25,7 +25,7 @@ use tg_raw::BotApi10Ext;
 use tg_raw::payloads::SetChatMemberTagSetters as _;
 use tracing::warn;
 
-use crate::bot::telegram::{is_chat_admin, send_content_html, send_user_only_html};
+use crate::bot::telegram::{is_chat_admin_cached, send_content_html, send_user_only_html};
 use crate::bot::{AppBot, AppState};
 use crate::error::{AppError, AppResult};
 use crate::features::text::escape_html;
@@ -733,7 +733,7 @@ pub async fn handle_untag_command(bot: &AppBot, state: &AppState, msg: &Message)
         .await
         .map(|m| m.can_manage_tags())
         .unwrap_or(false);
-    if caller_can_manage_tags && is_chat_admin(bot, &state.metrics, msg.chat.id, caller.id).await {
+    if caller_can_manage_tags && is_chat_admin_cached(bot, state, msg.chat.id, caller.id).await {
         match set_chat_member_tag(bot, state, msg.chat.id.0, target.id.0, "").await {
             Ok(()) => {
                 send_content_html(
@@ -973,7 +973,7 @@ pub async fn handle_tag_vote_callback(
                 .await;
         }
         "cancel" => {
-            if !is_chat_admin(bot, &state.metrics, msg.chat.id, q.from.id).await {
+            if !is_chat_admin_cached(bot, state, msg.chat.id, q.from.id).await {
                 let _ = bot
                     .answer_callback_query(q.id.clone())
                     .text("Отменить голосование может только администратор группы.")

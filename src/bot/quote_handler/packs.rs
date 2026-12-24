@@ -11,9 +11,10 @@ use tokio::sync::Mutex;
 use tracing::warn;
 
 use crate::bot::telegram::{
-    GROUP_ANONYMOUS_BOT_ID, cancel_message_cleanup, is_chat_admin, is_message_from_chat_admin,
-    refresh_interactive_panel_cleanup, schedule_chat_message_cleanup,
-    schedule_interactive_panel_cleanup, send_content_html, send_ephemeral_html, send_html,
+    GROUP_ANONYMOUS_BOT_ID, cancel_message_cleanup, is_chat_admin_cached,
+    is_message_from_chat_admin_cached, refresh_interactive_panel_cleanup,
+    schedule_chat_message_cleanup, schedule_interactive_panel_cleanup, send_content_html,
+    send_ephemeral_html, send_html,
 };
 use crate::bot::{AppBot, AppState};
 use crate::db::quotes::{self, LinkPackOutcome, StickerPackRow};
@@ -78,7 +79,7 @@ pub async fn handle_quote_pack_command(
         return Ok(());
     }
 
-    if !is_message_from_chat_admin(bot, &state.metrics, msg).await {
+    if !is_message_from_chat_admin_cached(bot, state, msg).await {
         send_ephemeral_html(
             bot,
             state,
@@ -972,7 +973,7 @@ pub async fn handle_qpack_callback(
     };
     let chat_id = msg.chat.id;
 
-    if chat_id.0 > 0 || !is_chat_admin(bot, &state.metrics, chat_id, q.from.id).await {
+    if chat_id.0 > 0 || !is_chat_admin_cached(bot, state, chat_id, q.from.id).await {
         let _ = bot
             .answer_callback_query(q.id.clone())
             .text("Управлять стикерпаками могут только администраторы этого чата.")

@@ -118,6 +118,8 @@ pub struct TelegramConfig {
     pub gif_batch_cleanup_secs: u64,
     #[serde(default = "default_auto_cleanup_secs")]
     pub auto_cleanup_secs: u64,
+    #[serde(default = "default_admin_cache_ttl_secs")]
+    pub admin_cache_ttl_secs: u64,
     #[serde(default = "default_collapse_max_chars")]
     pub collapse_max_chars: usize,
     #[serde(default = "default_collapse_max_lines")]
@@ -134,6 +136,10 @@ const fn default_auto_cleanup_secs() -> u64 {
     45
 }
 
+const fn default_admin_cache_ttl_secs() -> u64 {
+    180
+}
+
 impl Default for TelegramConfig {
     fn default() -> Self {
         Self {
@@ -145,6 +151,7 @@ impl Default for TelegramConfig {
             owner_user_id: None,
             gif_batch_cleanup_secs: 0,
             auto_cleanup_secs: default_auto_cleanup_secs(),
+            admin_cache_ttl_secs: default_admin_cache_ttl_secs(),
             collapse_max_chars: default_collapse_max_chars(),
             collapse_max_lines: default_collapse_max_lines(),
             buttons: tg_raw::ButtonTheme::default(),
@@ -170,9 +177,71 @@ impl fmt::Debug for TelegramConfig {
             .field("owner_user_id", &self.owner_user_id)
             .field("gif_batch_cleanup_secs", &self.gif_batch_cleanup_secs)
             .field("auto_cleanup_secs", &self.auto_cleanup_secs)
+            .field("admin_cache_ttl_secs", &self.admin_cache_ttl_secs)
             .field("collapse_max_chars", &self.collapse_max_chars)
             .field("collapse_max_lines", &self.collapse_max_lines)
             .finish()
+    }
+}
+
+impl TelegramConfig {
+    /// Resolves the Telegram webhook shared secret.
+    ///
+    /// Prefers an explicit `webhook_secret` when set. Otherwise, when `webhook_url` is
+    /// configured, derives the secret deterministically from the bot token via
+    /// RFC 2104 HMAC-SHA256 with the domain-separated key
+    /// `slovobot-telegram-webhook-secret-v1`. Returns `None` when no webhook is configured.
+    pub fn effective_webhook_secret(&self) -> Option<String> {
+        if let Some(secret) = self
+            .webhook_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(secret.to_owned());
+        }
+        if !self
+            .webhook_url
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+        {
+            return None;
+        }
+        Some(Self::hmac_sha256_hex(
+            b"slovobot-telegram-webhook-secret-v1",
+            self.token.as_bytes(),
+        ))
+    }
+
+    /// RFC 2104 HMAC-SHA256, hex-encoded. The `hmac` crate is not a dependency, so the
+    /// construction is inlined on top of `sha2`.
+    fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        const BLOCK_SIZE: usize = 64;
+        let mut key_block = [0u8; BLOCK_SIZE];
+        if key.len() > BLOCK_SIZE {
+            let hashed = Sha256::digest(key);
+            key_block[..hashed.len()].copy_from_slice(&hashed);
+        } else {
+            key_block[..key.len()].copy_from_slice(key);
+        }
+        let mut ipad = [0x36u8; BLOCK_SIZE];
+        for (b, k) in ipad.iter_mut().zip(key_block.iter()) {
+            *b ^= *k;
+        }
+        let mut inner = Sha256::new();
+        inner.update(ipad);
+        inner.update(msg);
+        let inner_digest = inner.finalize();
+        let mut opad = [0x5cu8; BLOCK_SIZE];
+        for (b, k) in opad.iter_mut().zip(key_block.iter()) {
+            *b ^= *k;
+        }
+        let mut outer = Sha256::new();
+        outer.update(opad);
+        outer.update(inner_digest);
+        hex::encode(outer.finalize())
     }
 }
 
@@ -871,6 +940,9 @@ impl AppConfig {
         if let Some(v) = parse_bool_env("TELEGRAM_RICH_MESSAGES")? {
             self.telegram.rich_messages = v;
         }
+        if let Some(v) = parse_env::<u64>("TELEGRAM_ADMIN_CACHE_TTL_SECS")? {
+            self.telegram.admin_cache_ttl_secs = v;
+        }
         if let Some(v) = non_empty_env("DATABASE_URL") {
             self.database.url = v;
         }
@@ -1027,19 +1099,19 @@ impl AppConfig {
                 parsed.scheme() == "https",
                 "telegram.webhook_url must use https://"
             );
-            let secret = self
-                .telegram
-                .webhook_secret
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("");
-            anyhow::ensure!(
-                (1..=256).contains(&secret.len())
-                    && secret
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
-                "TELEGRAM_WEBHOOK_SECRET must be 1..=256 ASCII [A-Za-z0-9_-] chars when TELEGRAM_WEBHOOK_URL is set"
-            );
+            match self.telegram.webhook_secret.as_deref().map(str::trim) {
+                Some(secret) if !secret.is_empty() => anyhow::ensure!(
+                    (1..=256).contains(&secret.len())
+                        && secret
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+                    "TELEGRAM_WEBHOOK_SECRET must be 1..=256 ASCII [A-Za-z0-9_-] chars when TELEGRAM_WEBHOOK_URL is set"
+                ),
+                _ => anyhow::ensure!(
+                    !self.telegram.token.trim().is_empty(),
+                    "TELEGRAM_WEBHOOK_SECRET or non-empty telegram token is required when TELEGRAM_WEBHOOK_URL is set"
+                ),
+            }
         }
         if let Some(anek_url) = self.storage.anekdot_base_url.as_deref() {
             validate_http_url("storage.anekdot_base_url", anek_url)?;
@@ -1535,6 +1607,61 @@ mod tests {
         let with_userinfo = format!("http://{}:{}@127.0.0.1:8081", "demo", "value");
         assert!(validate_http_url("telegram.api_url", &with_userinfo).is_err());
         assert!(validate_http_url("telegram.api_url", "not a url").is_err());
+    }
+
+    #[test]
+    fn telegram_webhook_secret_derives_from_token() {
+        let cfg = TelegramConfig {
+            token: "123456:AAValidation-token".to_owned(),
+            webhook_url: Some("https://bot.example.com/webhook".to_owned()),
+            ..TelegramConfig::default()
+        };
+        let secret = cfg
+            .effective_webhook_secret()
+            .expect("derived secret when webhook_url is set");
+        assert_eq!(secret.len(), 64, "HMAC-SHA256 hex digest is 64 chars");
+        assert!(secret.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(secret, cfg.effective_webhook_secret().unwrap());
+
+        let mut other = cfg.clone();
+        other.token = "654321:AAOther-token".to_owned();
+        assert_ne!(other.effective_webhook_secret().unwrap(), secret);
+
+        let mut no_webhook = cfg.clone();
+        no_webhook.webhook_url = None;
+        assert!(no_webhook.effective_webhook_secret().is_none());
+
+        let explicit = TelegramConfig {
+            token: "123456:AAValidation-token".to_owned(),
+            webhook_url: Some("https://bot.example.com/webhook".to_owned()),
+            webhook_secret: Some("  manual-secret  ".to_owned()),
+            ..TelegramConfig::default()
+        };
+        assert_eq!(
+            explicit.effective_webhook_secret().as_deref(),
+            Some("manual-secret")
+        );
+    }
+
+    #[test]
+    fn telegram_webhook_secret_validation() {
+        let mut cfg: AppConfig = toml::from_str(include_str!("../config.example.toml")).unwrap();
+        cfg.telegram.webhook_url = Some("https://bot.example.com/webhook".to_owned());
+        cfg.telegram.token = "123456:AAValidation-token".to_owned();
+        cfg.telegram.webhook_secret = None;
+        assert!(cfg.validate_for_runtime().is_ok());
+
+        cfg.telegram.token = String::new();
+        cfg.telegram.webhook_secret = None;
+        assert!(cfg.validate_for_runtime().is_err());
+
+        cfg.telegram.token = "123456:AAValidation-token".to_owned();
+        cfg.telegram.webhook_secret = Some("bad secret".to_owned());
+        assert!(cfg.validate_for_runtime().is_err());
+        cfg.telegram.webhook_secret = Some("bad$secret".to_owned());
+        assert!(cfg.validate_for_runtime().is_err());
+        cfg.telegram.webhook_secret = Some("ok-secret_1".to_owned());
+        assert!(cfg.validate_for_runtime().is_ok());
     }
 
     #[test]

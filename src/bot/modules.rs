@@ -14,7 +14,7 @@ use tg_raw::{BotApi10Ext, BotCommandExt};
 
 use crate::bot::commands::BotCommand;
 use crate::bot::telegram::{
-    delete_bot_message_group_with_trigger, fallback_reply_trigger_id, is_chat_admin,
+    delete_bot_message_group_with_trigger, fallback_reply_trigger_id, is_chat_admin_cached,
     refresh_notice_cleanup, replace_event_notice, schedule_interactive_panel_cleanup,
     spawn_message_cleanup,
 };
@@ -668,7 +668,7 @@ pub async fn handle_help_callback(
         if is_group {
             let is_owner = known_owner.is_some_and(|uid| uid > 0 && clicker_id == uid);
             let allowed =
-                is_owner || is_chat_admin(bot, &state.metrics, msg.chat.id, q.from.id).await;
+                is_owner || is_chat_admin_cached(bot, state, msg.chat.id, q.from.id).await;
             if !allowed {
                 bot.answer_callback_query(q.id.clone())
                     .text("Закрыть панель может автор команды или администратор чата.")
@@ -757,8 +757,7 @@ pub async fn handle_help_callback(
         },
     };
     let needs_admin = page.requires_admin();
-    if is_group && needs_admin && !is_chat_admin(bot, &state.metrics, msg.chat.id, q.from.id).await
-    {
+    if is_group && needs_admin && !is_chat_admin_cached(bot, state, msg.chat.id, q.from.id).await {
         bot.answer_callback_query(q.id.clone())
             .text("Только для администраторов чата")
             .show_alert(true)

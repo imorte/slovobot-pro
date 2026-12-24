@@ -46,8 +46,10 @@ use crate::bot::quote_handler::{
 use crate::bot::telegram::CollapseThresholds;
 use crate::bot::telegram::EventNotice;
 #[cfg(any(feature = "quotes", feature = "fun"))]
-use crate::bot::telegram::send_chat_action;
-use crate::bot::telegram::{is_chat_admin, is_group_chat, is_message_from_chat_admin};
+use crate::bot::telegram::spawn_chat_action;
+use crate::bot::telegram::{
+    is_chat_admin_cached, is_group_chat, is_message_from_chat_admin_cached,
+};
 use crate::bot::{AppBot, AppState, dm_settings, releases};
 use crate::config::{CommandCooldownOverride, MAX_CHAT_USER_COOLDOWN_OVERRIDES};
 use crate::db::archive;
@@ -88,7 +90,6 @@ use super::get_cached_chat_cooldowns;
 use super::get_cached_gif_enabled;
 #[cfg(feature = "reputation")]
 use super::get_cached_rep_triggers;
-#[cfg(any(feature = "stats", feature = "fun", feature = "quotes"))]
 use super::spawn_heavy_command;
 use super::user_display_name;
 
@@ -110,6 +111,7 @@ pub(super) async fn dispatch_command(
     cmd: BotCommand,
     args: &str,
     modules: ChatModules,
+    received_at: Instant,
 ) -> AppResult<()> {
     let feature = cmd.feature_module();
     if !feature.is_compiled() {
@@ -136,6 +138,7 @@ pub(super) async fn dispatch_command(
     }
 
     let mut started = Some(Instant::now());
+    let probe = Arc::new(crate::bot::CommandDeliveryProbe::new(cmd, received_at));
     state.metrics.record_command(&cmd);
     let span = info_span!(
         "tg.command",
@@ -144,43 +147,47 @@ pub(super) async fn dispatch_command(
         slovobot.offloaded = false,
         error.kind = field::Empty,
     );
-    async {
-        let result = Box::pin(run_command(
-            bot,
-            state,
-            msg,
-            cmd,
-            args,
-            modules,
-            &mut started,
-        ))
-        .await;
-        // The offloaded future owns the start time once it has been dispatched.
-        if let Some(started) = started {
-            let elapsed_ms = started.elapsed().as_millis() as u64;
-            state.metrics.record_command_duration_for(cmd, elapsed_ms);
-            state
-                .metrics
-                .record_handler_op_ms(crate::observability::HandlerOp::Command, elapsed_ms);
-        }
-        let ok = result.is_ok();
-        let pool_ev = state.db.pool().clone();
-        let day_ev = chrono::Utc::now().date_naive();
-        let cid_ev = msg.chat.id.0;
-        let feat_ev = cmd.metric_name();
-        tokio::spawn(async move {
-            let _ = crate::features::ai_summary::record_feature_event(
-                &pool_ev, day_ev, cid_ev, feat_ev, "command", ok,
-            )
-            .await;
-        });
-        if let Err(err) = &result {
-            record_span_error(err);
-        }
-        result
-    }
-    .instrument(span)
-    .await
+    crate::bot::ACTIVE_COMMAND_PROBE
+        .scope(
+            probe,
+            async {
+                let result = Box::pin(run_command(
+                    bot,
+                    state,
+                    msg,
+                    cmd,
+                    args,
+                    modules,
+                    &mut started,
+                ))
+                .await;
+                // The offloaded future owns the start time once it has been dispatched.
+                if let Some(started) = started {
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    state.metrics.record_command_duration_for(cmd, elapsed_ms);
+                    state
+                        .metrics
+                        .record_handler_op_ms(crate::observability::HandlerOp::Command, elapsed_ms);
+                }
+                let ok = result.is_ok();
+                let pool_ev = state.db.pool().clone();
+                let day_ev = chrono::Utc::now().date_naive();
+                let cid_ev = msg.chat.id.0;
+                let feat_ev = cmd.metric_name();
+                tokio::spawn(async move {
+                    let _ = crate::features::ai_summary::record_feature_event(
+                        &pool_ev, day_ev, cid_ev, feat_ev, "command", ok,
+                    )
+                    .await;
+                });
+                if let Err(err) = &result {
+                    record_span_error(err);
+                }
+                result
+            }
+            .instrument(span),
+        )
+        .await
 }
 
 async fn run_command(
@@ -215,7 +222,7 @@ async fn run_command(
                 .unwrap_or(false);
                 if !bot_is_admin
                     && let Ok(bot_uid) = u64::try_from(state.bot_user_id)
-                    && is_chat_admin(bot, &state.metrics, chat_id, UserId(bot_uid)).await
+                    && is_chat_admin_cached(bot, state, chat_id, UserId(bot_uid)).await
                 {
                     bot_is_admin = true;
                     let _ = sqlx::query("UPDATE chats SET bot_is_admin = TRUE WHERE chat_id = $1")
@@ -270,7 +277,7 @@ async fn run_command(
                 if !is_group {
                     return dm_settings::handle_dm_settings_entry(bot, state, msg, None).await;
                 }
-                if !is_message_from_chat_admin(bot, &state.metrics, msg).await {
+                if !is_message_from_chat_admin_cached(bot, state, msg).await {
                     state.outbound.enqueue_ephemeral_html(
                         bot,
                         state,
@@ -284,16 +291,22 @@ async fn run_command(
                 if !acquire_command_cooldown(bot, state, msg, cmd).await? {
                     return Ok(());
                 }
-                if !messages.uses_default_group_service() {
-                    state.outbound.enqueue_ephemeral_html(
-                        bot,
-                        state,
-                        chat_id,
-                        thread_id,
-                        Some(msg.id),
-                        &messages.group_service,
-                    );
-                } else {
+                let (task_bot, task_state, task_msg) = (bot.clone(), state.clone(), msg.clone());
+                spawn_heavy_command(state, cmd, chat_id.0, msg.id.0, started, async move {
+                    let (bot, state, msg) = (&task_bot, &task_state, &task_msg);
+                    let messages = &state.cfg.messages;
+                    if !messages.uses_default_group_service() {
+                        state.outbound.enqueue_ephemeral_html(
+                            bot,
+                            state,
+                            chat_id,
+                            thread_id,
+                            Some(msg.id),
+                            &messages.group_service,
+                        );
+                        return Ok(());
+                    }
+
                     #[cfg(feature = "miniapp")]
                     if state.cfg.webapp.enabled
                         && let Some(uid) = msg.from.as_ref().map(|u| u.id.0)
@@ -361,7 +374,8 @@ async fn run_command(
                         text,
                         markup,
                     );
-                }
+                    Ok(())
+                });
                 return Ok(());
             }
 
@@ -370,7 +384,7 @@ async fn run_command(
             if is_group
                 && custom_text.is_none()
                 && page.requires_admin()
-                && !is_message_from_chat_admin(bot, &state.metrics, msg).await
+                && !is_message_from_chat_admin_cached(bot, state, msg).await
             {
                 state.outbound.enqueue_ephemeral_html(
                     bot,
@@ -434,10 +448,18 @@ async fn run_command(
             handle_cleanup_command(bot, state, msg, args).await?;
         }
         BotCommand::App => {
-            handle_app_command(bot, state, msg).await?;
+            let (task_bot, task_state, task_msg) = (bot.clone(), state.clone(), msg.clone());
+            spawn_heavy_command(state, cmd, chat_id.0, msg.id.0, started, async move {
+                handle_app_command(&task_bot, &task_state, &task_msg).await?;
+                Ok(())
+            });
         }
         BotCommand::Summary => {
-            handle_summary_command(bot, state, msg).await?;
+            let (task_bot, task_state, task_msg) = (bot.clone(), state.clone(), msg.clone());
+            spawn_heavy_command(state, cmd, chat_id.0, msg.id.0, started, async move {
+                handle_summary_command(&task_bot, &task_state, &task_msg).await?;
+                Ok(())
+            });
         }
         BotCommand::QuizOff => {
             handle_quiz_off_command(bot, state, msg).await?;
@@ -452,7 +474,20 @@ async fn run_command(
         }
         BotCommand::WordsTop => {
             #[cfg(feature = "challenges")]
-            crate::bot::taboo::handle_words_top_command(bot, state, msg, args).await?;
+            {
+                let (task_bot, task_state, task_msg) = (bot.clone(), state.clone(), msg.clone());
+                let args = args.to_owned();
+                spawn_heavy_command(state, cmd, chat_id.0, msg.id.0, started, async move {
+                    crate::bot::taboo::handle_words_top_command(
+                        &task_bot,
+                        &task_state,
+                        &task_msg,
+                        &args,
+                    )
+                    .await?;
+                    Ok(())
+                });
+            }
         }
         BotCommand::WordsDict => {
             #[cfg(feature = "challenges")]
@@ -470,7 +505,7 @@ async fn run_command(
                     true => state.cfg.messages.release_enabled.as_str(),
                     false => state.cfg.messages.release_disabled.as_str(),
                 }
-            } else if !is_message_from_chat_admin(bot, &state.metrics, msg).await {
+            } else if !is_message_from_chat_admin_cached(bot, state, msg).await {
                 state.cfg.messages.release_admin_only.as_str()
             } else if !args.is_empty() {
                 state.cfg.messages.release_usage.as_str()
@@ -542,60 +577,76 @@ async fn run_command(
         }
         #[cfg(feature = "stats")]
         BotCommand::Me => {
-            handle_me_command(bot, state, msg).await?;
+            let (task_bot, task_state, task_msg) = (bot.clone(), state.clone(), msg.clone());
+            spawn_heavy_command(state, cmd, chat_id.0, msg.id.0, started, async move {
+                handle_me_command(&task_bot, &task_state, &task_msg).await?;
+                Ok(())
+            });
         }
         #[cfg(feature = "stats")]
         BotCommand::Mat => {
             if !acquire_command_cooldown(bot, state, msg, cmd).await? {
                 return Ok(());
             }
-            crate::bot::mat::handle_mat_command(bot, state, msg, args).await?;
+            let (task_bot, task_state, task_msg) = (bot.clone(), state.clone(), msg.clone());
+            let args = args.to_owned();
+            spawn_heavy_command(state, cmd, chat_id.0, msg.id.0, started, async move {
+                crate::bot::mat::handle_mat_command(&task_bot, &task_state, &task_msg, &args)
+                    .await?;
+                Ok(())
+            });
         }
         #[cfg(feature = "stats")]
         BotCommand::Top => {
-            if is_group {
-                if !acquire_command_cooldown(bot, state, msg, cmd).await? {
-                    return Ok(());
-                }
-                let words = db_stats::get_chat_top_words(state.db.pool(), chat_id.0, 20).await?;
-                let title = format!("Топ-20 слов чата {}", msg.chat.title().unwrap_or(""));
-                let html = format_top_words_for_period(&title, StatsPeriod::All, &words, true);
-                if words.is_empty() {
-                    state.outbound.enqueue_ephemeral_html(
-                        bot,
-                        state,
-                        chat_id,
-                        thread_id,
-                        Some(msg.id),
-                        html,
-                    );
-                } else {
-                    state.outbound.enqueue_panel_markup_html(
-                        bot,
-                        state,
-                        chat_id,
-                        thread_id,
-                        Some(msg.id),
-                        html,
-                        top_words_keyboard(StatsPeriod::All),
-                        "panel:top",
-                    );
-                }
-            } else if let Some(user) = msg.from.as_ref() {
-                if !acquire_command_cooldown(bot, state, msg, cmd).await? {
-                    return Ok(());
-                }
-                let words =
-                    db_stats::get_user_top_words(state.db.pool(), user.id.0 as i64, 20).await?;
-                state.outbound.enqueue_html(
-                    bot,
-                    state,
-                    chat_id,
-                    None,
-                    Some(msg.id),
-                    format_top_words("Топ-20 ваших самых частых слов", &words),
-                );
+            if !is_group && msg.from.is_none() {
+                return Ok(());
             }
+            if !acquire_command_cooldown(bot, state, msg, cmd).await? {
+                return Ok(());
+            }
+            let (task_bot, task_state, task_msg) = (bot.clone(), state.clone(), msg.clone());
+            spawn_heavy_command(state, cmd, chat_id.0, msg.id.0, started, async move {
+                let (bot, state, msg) = (&task_bot, &task_state, &task_msg);
+                if is_group {
+                    let words =
+                        db_stats::get_chat_top_words(state.db.pool(), chat_id.0, 20).await?;
+                    let title = format!("Топ-20 слов чата {}", msg.chat.title().unwrap_or(""));
+                    let html = format_top_words_for_period(&title, StatsPeriod::All, &words, true);
+                    if words.is_empty() {
+                        state.outbound.enqueue_ephemeral_html(
+                            bot,
+                            state,
+                            chat_id,
+                            thread_id,
+                            Some(msg.id),
+                            html,
+                        );
+                    } else {
+                        state.outbound.enqueue_panel_markup_html(
+                            bot,
+                            state,
+                            chat_id,
+                            thread_id,
+                            Some(msg.id),
+                            html,
+                            top_words_keyboard(StatsPeriod::All),
+                            "panel:top",
+                        );
+                    }
+                } else if let Some(user) = msg.from.as_ref() {
+                    let words =
+                        db_stats::get_user_top_words(state.db.pool(), user.id.0 as i64, 20).await?;
+                    state.outbound.enqueue_html(
+                        bot,
+                        state,
+                        chat_id,
+                        None,
+                        Some(msg.id),
+                        format_top_words("Топ-20 ваших самых частых слов", &words),
+                    );
+                }
+                Ok(())
+            });
         }
         #[cfg(feature = "challenges")]
         BotCommand::Toxic => {
@@ -613,64 +664,68 @@ async fn run_command(
             if !acquire_command_cooldown(bot, state, msg, cmd).await? {
                 return Ok(());
             }
-            // If used as a reply, treat `/toxic` reply as nomination just like "Токсик."
-            if let (Some(actor), Some(replied)) = (msg.from.as_ref(), msg.reply_to_message())
-                && !(msg.is_topic_message && Some(replied.id.0) == msg.thread_id.map(|t| t.0.0))
-                && let Some(target) = replied.from.as_ref()
-                && !target.is_bot
-            {
-                return handle_toxic_nomination(bot, state, msg, actor, target).await;
-            }
-            let curr = toxic::get_toxic_state(state.db.pool(), chat_id.0).await?;
-            let holder = curr.as_ref().and_then(|s| s.current_user_id);
-            let assigned_at = curr.as_ref().and_then(|s| s.assigned_at);
-            state.toxic_holders.insert(chat_id.0, holder);
-            let mut reply = match holder {
-                Some(uid) => {
-                    let mention = match archive::get_user(state.db.pool(), uid).await? {
-                        Some(u) => u.safe_display_name(),
-                        None => format!("id:{uid}"),
-                    };
-                    let held = assigned_at
-                        .map(|at| {
-                            let secs = (Utc::now() - at).num_seconds().max(0);
-                            format!(" (держит уже {})", format_ru_duration(secs))
-                        })
-                        .unwrap_or_default();
-                    format!("Токсик чата: <b>{}</b> 🙊{held}", escape_html(&mention))
+            let (task_bot, task_state, task_msg) = (bot.clone(), state.clone(), msg.clone());
+            spawn_heavy_command(state, cmd, chat_id.0, msg.id.0, started, async move {
+                let (bot, state, msg) = (&task_bot, &task_state, &task_msg);
+                if let (Some(actor), Some(replied)) = (msg.from.as_ref(), msg.reply_to_message())
+                    && !(msg.is_topic_message && Some(replied.id.0) == msg.thread_id.map(|t| t.0.0))
+                    && let Some(target) = replied.from.as_ref()
+                    && !target.is_bot
+                {
+                    return handle_toxic_nomination(bot, state, msg, actor, target).await;
                 }
-                None => {
-                    "Сейчас в чате нет токсика 😇\nОтветьте словом «Токсик» или командой /toxic на сообщение участника, чтобы вручить корону."
-                        .to_owned()
-                }
-            };
-            let hof = toxic::get_toxic_hall_of_fame(state.db.pool(), chat_id.0, 5).await?;
-            if !hof.is_empty() {
-                reply.push_str("\n\n<b>🏆 Зал славы токсиков</b>");
-                for (idx, entry) in hof.iter().enumerate() {
-                    let mut extra = Vec::new();
-                    if entry.steals > 0 {
-                        extra.push(format!("краж: {}", entry.steals));
+                let curr = toxic::get_toxic_state(state.db.pool(), chat_id.0).await?;
+                let holder = curr.as_ref().and_then(|s| s.current_user_id);
+                let assigned_at = curr.as_ref().and_then(|s| s.assigned_at);
+                state.toxic_holders.insert(chat_id.0, holder);
+                let mut reply = match holder {
+                    Some(uid) => {
+                        let mention = match archive::get_user(state.db.pool(), uid).await? {
+                            Some(u) => u.safe_display_name(),
+                            None => format!("id:{uid}"),
+                        };
+                        let held = assigned_at
+                            .map(|at| {
+                                let secs = (Utc::now() - at).num_seconds().max(0);
+                                format!(" (держит уже {})", format_ru_duration(secs))
+                            })
+                            .unwrap_or_default();
+                        format!("Токсик чата: <b>{}</b> 🙊{held}", escape_html(&mention))
                     }
-                    if entry.backfires > 0 {
-                        extra.push(format!("обраток: {}", entry.backfires));
+                    None => {
+                        "Сейчас в чате нет токсика 😇\nОтветьте словом «Токсик» или командой /toxic на сообщение участника, чтобы вручить корону."
+                            .to_owned()
                     }
-                    let extra_str = if extra.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" ({})", extra.join(", "))
-                    };
-                    reply.push_str(&format!(
-                        "\n{}. {} · корон: {}{extra_str}",
-                        idx + 1,
-                        escape_html(&entry.display_name()),
-                        entry.times_crowned,
-                    ));
+                };
+                let hof = toxic::get_toxic_hall_of_fame(state.db.pool(), chat_id.0, 5).await?;
+                if !hof.is_empty() {
+                    reply.push_str("\n\n<b>🏆 Зал славы токсиков</b>");
+                    for (idx, entry) in hof.iter().enumerate() {
+                        let mut extra = Vec::new();
+                        if entry.steals > 0 {
+                            extra.push(format!("краж: {}", entry.steals));
+                        }
+                        if entry.backfires > 0 {
+                            extra.push(format!("обраток: {}", entry.backfires));
+                        }
+                        let extra_str = if extra.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({})", extra.join(", "))
+                        };
+                        reply.push_str(&format!(
+                            "\n{}. {} · корон: {}{extra_str}",
+                            idx + 1,
+                            escape_html(&entry.display_name()),
+                            entry.times_crowned,
+                        ));
+                    }
                 }
-            }
-            state
-                .outbound
-                .enqueue_html(bot, state, chat_id, thread_id, Some(msg.id), reply);
+                state
+                    .outbound
+                    .enqueue_html(bot, state, chat_id, thread_id, Some(msg.id), reply);
+                Ok(())
+            });
         }
         #[cfg(feature = "challenges")]
         BotCommand::Nomat => {
@@ -692,47 +747,52 @@ async fn run_command(
                 return Ok(());
             }
             let uid = user.id.0 as i64;
-            let now = Utc::now();
-            let outcome = nofuck::start_or_status(state.db.pool(), chat_id.0, uid, now).await?;
-            state.active_nofuck.insert((chat_id.0, uid));
-            let board = nofuck::get_leaderboard(state.db.pool(), chat_id.0, 15).await?;
-            let header = match outcome {
-                ChallengeStartOutcome::Started { best_secs, .. } => {
-                    if best_secs > 0 {
+            let (task_bot, task_state, task_msg) = (bot.clone(), state.clone(), msg.clone());
+            spawn_heavy_command(state, cmd, chat_id.0, msg.id.0, started, async move {
+                let (bot, state, msg) = (&task_bot, &task_state, &task_msg);
+                let now = Utc::now();
+                let outcome = nofuck::start_or_status(state.db.pool(), chat_id.0, uid, now).await?;
+                state.active_nofuck.insert((chat_id.0, uid));
+                let board = nofuck::get_leaderboard(state.db.pool(), chat_id.0, 15).await?;
+                let header = match outcome {
+                    ChallengeStartOutcome::Started { best_secs, .. } => {
+                        if best_secs > 0 {
+                            format!(
+                                "Вы начали новую серию в вызове «Без мата» 👮‍♂️\n\
+                                 Ваш лучший результат: {}.\n\
+                                 Удачи 😉",
+                                format_ru_duration(best_secs)
+                            )
+                        } else {
+                            "Вы начали новую серию в вызове «Без мата» 👮‍♂️\nУдачи 😉".to_owned()
+                        }
+                    }
+                    ChallengeStartOutcome::AlreadyActive {
+                        current_secs,
+                        best_secs,
+                    } => {
                         format!(
-                            "Вы начали новую серию в вызове «Без мата» 👮‍♂️\n\
-                             Ваш лучший результат: {}.\n\
-                             Удачи 😉",
+                            "Ваш вызов «Без мата» активен 👮‍♂️\n\
+                             Текущая серия: {}\n\
+                             Лучший результат: {}",
+                            format_ru_duration(current_secs),
                             format_ru_duration(best_secs)
                         )
-                    } else {
-                        "Вы начали новую серию в вызове «Без мата» 👮‍♂️\nУдачи 😉".to_owned()
                     }
-                }
-                ChallengeStartOutcome::AlreadyActive {
-                    current_secs,
-                    best_secs,
-                } => {
-                    format!(
-                        "Ваш вызов «Без мата» активен 👮‍♂️\n\
-                         Текущая серия: {}\n\
-                         Лучший результат: {}",
-                        format_ru_duration(current_secs),
-                        format_ru_duration(best_secs)
-                    )
-                }
-            };
-            let text = render_nomat_board(Some(&header), &board, now);
-            state.outbound.enqueue_panel_markup_html(
-                bot,
-                state,
-                chat_id,
-                thread_id,
-                Some(msg.id),
-                text,
-                nomat_keyboard(),
-                "panel:nomat",
-            );
+                };
+                let text = render_nomat_board(Some(&header), &board, now);
+                state.outbound.enqueue_panel_markup_html(
+                    bot,
+                    state,
+                    chat_id,
+                    thread_id,
+                    Some(msg.id),
+                    text,
+                    nomat_keyboard(),
+                    "panel:nomat",
+                );
+                Ok(())
+            });
         }
         #[cfg(feature = "challenges")]
         BotCommand::Pardon => {
@@ -754,27 +814,32 @@ async fn run_command(
             if !acquire_command_cooldown(bot, state, msg, cmd).await? {
                 return Ok(());
             }
-            let entries = rep::get_rating_leaderboard(state.db.pool(), chat_id.0, 25).await?;
-            let title = msg.chat.title().unwrap_or("чата");
-            if entries.is_empty() {
-                state.outbound.enqueue_ephemeral_html(
-                    bot,
-                    state,
-                    chat_id,
-                    thread_id,
-                    Some(msg.id),
-                    format_leaderboard(title, &entries),
-                );
-            } else {
-                state.outbound.enqueue_html(
-                    bot,
-                    state,
-                    chat_id,
-                    thread_id,
-                    Some(msg.id),
-                    format_leaderboard(title, &entries),
-                );
-            }
+            let (task_bot, task_state, task_msg) = (bot.clone(), state.clone(), msg.clone());
+            spawn_heavy_command(state, cmd, chat_id.0, msg.id.0, started, async move {
+                let (bot, state, msg) = (&task_bot, &task_state, &task_msg);
+                let entries = rep::get_rating_leaderboard(state.db.pool(), chat_id.0, 25).await?;
+                let title = msg.chat.title().unwrap_or("чата");
+                if entries.is_empty() {
+                    state.outbound.enqueue_ephemeral_html(
+                        bot,
+                        state,
+                        chat_id,
+                        thread_id,
+                        Some(msg.id),
+                        format_leaderboard(title, &entries),
+                    );
+                } else {
+                    state.outbound.enqueue_html(
+                        bot,
+                        state,
+                        chat_id,
+                        thread_id,
+                        Some(msg.id),
+                        format_leaderboard(title, &entries),
+                    );
+                }
+                Ok(())
+            });
         }
         #[cfg(feature = "reputation")]
         BotCommand::RatingSwitch => {
@@ -789,7 +854,7 @@ async fn run_command(
                 );
                 return Ok(());
             }
-            if !is_message_from_chat_admin(bot, &state.metrics, msg).await {
+            if !is_message_from_chat_admin_cached(bot, state, msg).await {
                 state.outbound.enqueue_ephemeral_html(
                     bot,
                     state,
@@ -829,7 +894,7 @@ async fn run_command(
                 );
                 return Ok(());
             }
-            if !is_message_from_chat_admin(bot, &state.metrics, msg).await {
+            if !is_message_from_chat_admin_cached(bot, state, msg).await {
                 state.outbound.enqueue_ephemeral_html(
                     bot,
                     state,
@@ -904,7 +969,7 @@ async fn run_command(
                     op,
                     items,
                 } => {
-                    if !is_message_from_chat_admin(bot, &state.metrics, msg).await {
+                    if !is_message_from_chat_admin_cached(bot, state, msg).await {
                         state.outbound.enqueue_ephemeral_html(
                             bot,
                             state,
@@ -937,7 +1002,7 @@ async fn run_command(
                     );
                 }
                 RatingCommandsAction::Reset { delta } => {
-                    if !is_message_from_chat_admin(bot, &state.metrics, msg).await {
+                    if !is_message_from_chat_admin_cached(bot, state, msg).await {
                         state.outbound.enqueue_ephemeral_html(
                             bot,
                             state,
@@ -985,14 +1050,7 @@ async fn run_command(
             let state_c = state.clone();
             let msg_id = msg.id;
             spawn_heavy_command(state, cmd, chat_id.0, msg_id.0, started, async move {
-                send_chat_action(
-                    &bot_c,
-                    &state_c.metrics,
-                    chat_id,
-                    thread_id,
-                    ChatAction::Typing,
-                )
-                .await;
+                spawn_chat_action(&bot_c, &state_c, chat_id, thread_id, ChatAction::Typing);
                 let is_search = matches!(request, AnekRequest::Search(_));
                 let result = jokes::get_anekdot(
                     state_c.db.pool(),
@@ -1239,14 +1297,7 @@ async fn run_command(
                     None
                 };
                 if draft_req.is_none() {
-                    send_chat_action(
-                        &bot_c,
-                        &state_c.metrics,
-                        chat_id,
-                        thread_id,
-                        ChatAction::Typing,
-                    )
-                    .await;
+                    spawn_chat_action(&bot_c, &state_c, chat_id, thread_id, ChatAction::Typing);
                 }
                 let (outcome, meta) = if let Some(req) = draft_req.take() {
                     let gen_fut = jokes::generate_ai_joke_with_meta(
@@ -1503,7 +1554,7 @@ async fn run_command(
                 );
                 return Ok(());
             }
-            if !is_message_from_chat_admin(bot, &state.metrics, msg).await {
+            if !is_message_from_chat_admin_cached(bot, state, msg).await {
                 state.outbound.enqueue_ephemeral_html(
                     bot,
                     state,
@@ -1578,14 +1629,13 @@ async fn run_command(
             let args_c = args.to_owned();
             spawn_heavy_command(state, cmd, chat_id.0, msg.id.0, started, async move {
                 if has_real_reply {
-                    send_chat_action(
+                    spawn_chat_action(
                         &bot_c,
-                        &state_c.metrics,
+                        &state_c,
                         chat_id,
                         thread_id,
                         ChatAction::UploadPhoto,
-                    )
-                    .await;
+                    );
                 }
                 handle_quote_command(&bot_c, &state_c, &msg_c, &args_c).await
             });
@@ -1598,14 +1648,13 @@ async fn run_command(
             let args_c = args.to_owned();
             spawn_heavy_command(state, cmd, chat_id.0, msg.id.0, started, async move {
                 if msg_c.reply_to_message().is_some() {
-                    send_chat_action(
+                    spawn_chat_action(
                         &bot_c,
-                        &state_c.metrics,
+                        &state_c,
                         chat_id,
                         thread_id,
                         ChatAction::UploadPhoto,
-                    )
-                    .await;
+                    );
                 }
                 handle_quote_save(&bot_c, &state_c, &msg_c, &args_c).await
             });
@@ -1671,7 +1720,11 @@ async fn run_command(
             handle_forget_me_command(bot, state, msg).await?;
         }
         BotCommand::Delete => {
-            handle_delete_command(bot, state, msg).await?;
+            let (task_bot, task_state, task_msg) = (bot.clone(), state.clone(), msg.clone());
+            spawn_heavy_command(state, cmd, chat_id.0, msg.id.0, started, async move {
+                handle_delete_command(&task_bot, &task_state, &task_msg).await?;
+                Ok(())
+            });
         }
         #[cfg(feature = "daily")]
         BotCommand::Pidor => {
@@ -1722,8 +1775,19 @@ async fn run_command(
                     args.to_owned(),
                 ),
             };
-            super::daily_games::handle_daily_stats_command(bot, state, msg, cmd, kind, &rest_args)
+            let (task_bot, task_state, task_msg) = (bot.clone(), state.clone(), msg.clone());
+            spawn_heavy_command(state, cmd, chat_id.0, msg.id.0, started, async move {
+                super::daily_games::handle_daily_stats_command(
+                    &task_bot,
+                    &task_state,
+                    &task_msg,
+                    cmd,
+                    kind,
+                    &rest_args,
+                )
                 .await?;
+                Ok(())
+            });
         }
         #[cfg(feature = "daily")]
         BotCommand::DaySettings => {
@@ -1788,7 +1852,7 @@ async fn handle_cleanup_command(
     let settings = state.chat_settings();
     let trimmed = args.trim();
     if !trimmed.is_empty() {
-        if !is_message_from_chat_admin(bot, &state.metrics, msg).await {
+        if !is_message_from_chat_admin_cached(bot, state, msg).await {
             reply("Настраивать автоочистку могут только администраторы чата.".to_owned());
             return Ok(());
         }
@@ -1946,7 +2010,7 @@ async fn handle_cooldown_command(
             );
         }
         CooldownCommandAction::UnsupportedReplyTarget => {
-            if !is_message_from_chat_admin(bot, &state.metrics, msg).await {
+            if !is_message_from_chat_admin_cached(bot, state, msg).await {
                 state.outbound.enqueue_ephemeral_html(
                     bot,
                     state,
@@ -1983,7 +2047,7 @@ async fn handle_cooldown_command(
             );
         }
         edit_action => {
-            if !is_message_from_chat_admin(bot, &state.metrics, msg).await {
+            if !is_message_from_chat_admin_cached(bot, state, msg).await {
                 state.outbound.enqueue_ephemeral_html(
                     bot,
                     state,
@@ -2165,7 +2229,7 @@ async fn handle_nofuck_pardon_command(
         );
         return Ok(());
     }
-    if !is_message_from_chat_admin(bot, &state.metrics, msg).await {
+    if !is_message_from_chat_admin_cached(bot, state, msg).await {
         state.outbound.enqueue_ephemeral_html(
             bot,
             state,
@@ -2391,7 +2455,7 @@ async fn handle_privacy_command(
         return Ok(());
     }
 
-    if !is_message_from_chat_admin(bot, &state.metrics, msg).await {
+    if !is_message_from_chat_admin_cached(bot, state, msg).await {
         state.outbound.enqueue_ephemeral_html(
             bot,
             state,
@@ -2561,7 +2625,7 @@ async fn handle_delete_command(bot: &AppBot, state: &AppState, msg: &Message) ->
             .get(&(chat_id.0, replied.id.0))
             .or_else(|| crate::bot::telegram::extract_delete_owner(replied));
         let is_owner = caller_id.is_some() && known_owner == caller_id;
-        let allowed = is_owner || is_message_from_chat_admin(bot, &state.metrics, msg).await;
+        let allowed = is_owner || is_message_from_chat_admin_cached(bot, state, msg).await;
         if !allowed {
             state.outbound.enqueue_ephemeral_html(
                 bot,
@@ -3439,7 +3503,7 @@ pub(super) async fn handle_help_launcher_callback(
         ChatModules::all_compiled()
     };
     let _ = bot.answer_callback_query(q.id.clone()).await;
-    dispatch_command(bot, state, &synthetic, cmd, "", modules).await
+    dispatch_command(bot, state, &synthetic, cmd, "", modules, Instant::now()).await
 }
 
 #[cfg(feature = "stats")]

@@ -7,7 +7,7 @@ use teloxide::types::{
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
-use crate::bot::telegram::{is_message_from_chat_admin, send_ephemeral_html};
+use crate::bot::telegram::{is_message_from_chat_admin_cached, send_ephemeral_html};
 use crate::bot::{AppBot, AppState};
 use crate::db::quotes;
 use crate::error::AppResult;
@@ -53,7 +53,7 @@ pub async fn handle_quote_save(
         return Ok(());
     }
 
-    if !is_message_from_chat_admin(bot, &state.metrics, msg).await {
+    if !is_message_from_chat_admin_cached(bot, state, msg).await {
         send_ephemeral_html(
             bot,
             state,
@@ -666,7 +666,7 @@ pub async fn handle_quote_delete(bot: &AppBot, state: &AppState, msg: &Message) 
         return Ok(());
     }
 
-    if !is_message_from_chat_admin(bot, &state.metrics, msg).await {
+    if !is_message_from_chat_admin_cached(bot, state, msg).await {
         send_ephemeral_html(
             bot,
             state,
@@ -862,7 +862,7 @@ pub async fn handle_quote_position(
         return Ok(());
     }
 
-    if !is_message_from_chat_admin(bot, &state.metrics, msg).await {
+    if !is_message_from_chat_admin_cached(bot, state, msg).await {
         send_ephemeral_html(
             bot,
             state,

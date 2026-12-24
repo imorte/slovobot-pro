@@ -8,6 +8,12 @@ token = "<telegram-bot-token>"
 # api_url = "http://127.0.0.1:8081"
 # Optional: proxy URL for Telegram Bot API (supports http://, https://, socks5://, socks5h://)
 # proxy_url = "socks5h://127.0.0.1:1080"
+# Optional: Telegram Webhook mode (env: TELEGRAM_WEBHOOK_URL). Requires WEBAPP_ENABLED=true
+# and an HTTPS reverse proxy. With a webhook URL and no explicit secret, the secret is
+# auto-derived from the bot token via HMAC-SHA256.
+# webhook_url = "https://bot.example.com/webhook"
+# Optional: explicit webhook secret, 1..=256 ASCII [A-Za-z0-9_-] chars (env: TELEGRAM_WEBHOOK_SECRET).
+# webhook_secret = "change-me"
 # Optional: fallback Telegram user ID owning created sticker packs (used only for chat admins or owner)
 # owner_user_id = 0
 # Remove unengaged GIFs after a batch. 0 disables cleanup, 60 waits one minute.

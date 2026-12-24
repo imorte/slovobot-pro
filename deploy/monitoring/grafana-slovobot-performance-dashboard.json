@@ -1046,6 +1046,47 @@
         "overrides": []
       },
       "description": "Абсолютный Unix timestamp (секунды) истечения OAuth access-токена. Для алерта в Zabbix: value > 0 и value - now() < 3600."
+    },
+    {
+      "type": "timeseries",
+      "id": 24,
+      "title": "Сквозная доставка команд e2e (sum & count)",
+      "datasource": {
+        "type": "alexanderzobnin-zabbix-app",
+        "uid": "${DS_ZABBIX}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 71
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "alexanderzobnin-zabbix-app",
+            "uid": "${DS_ZABBIX}"
+          },
+          "group": "/.*/",
+          "host": "/.*/",
+          "item": "/slovobot_command_e2e_duration_ms_(sum|count)/",
+          "units": "short"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 12,
+            "lineWidth": 2,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "description": "Сквозное время от прихода апдейта в handle_message (до db.ingest) до завершения первого HTTP-ответа Telegram."
     }
   ]
 }

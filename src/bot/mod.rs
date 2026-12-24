@@ -141,6 +141,8 @@ pub struct AppState {
     pub chat_modules: SyncCache<i64, modules::ChatModules>,
     pub delete_trigger_commands: SyncCache<i64, bool>,
     pub synced_chat_commands: SyncCache<i64, modules::ChatModules>,
+    pub syncing_chat_commands: Arc<DashSet<i64>>,
+    pub admin_status_cache: SyncCache<(i64, u64), bool>,
     pub auto_cleanup_secs: SyncCache<i64, u64>,
     #[cfg(feature = "daily")]
     pub daystats_debounce: SyncCache<(i64, i32, &'static str, &'static str), Instant>,
@@ -172,6 +174,51 @@ pub struct AppState {
     pub openai_oauth: Option<Arc<crate::features::ai_summary::OpenAiOAuthStore>>,
 }
 
+pub struct CommandDeliveryProbe {
+    command: commands::BotCommand,
+    started: Instant,
+    recorded: std::sync::atomic::AtomicBool,
+}
+
+impl CommandDeliveryProbe {
+    pub fn new(command: commands::BotCommand, started: Instant) -> Self {
+        Self {
+            command,
+            started,
+            recorded: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub fn mark_delivered(&self, metrics: &Metrics) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+
+        if self
+            .recorded
+            .compare_exchange(false, true, AcqRel, Acquire)
+            .is_ok()
+        {
+            metrics.record_command_e2e_duration_for(
+                self.command,
+                self.started.elapsed().as_millis() as u64,
+            );
+        }
+    }
+}
+
+tokio::task_local! {
+    pub static ACTIVE_COMMAND_PROBE: Arc<CommandDeliveryProbe>;
+}
+
+pub fn current_command_probe() -> Option<Arc<CommandDeliveryProbe>> {
+    ACTIVE_COMMAND_PROBE.try_with(Arc::clone).ok()
+}
+
+pub fn mark_active_command_delivered(metrics: &Metrics) {
+    if let Some(probe) = current_command_probe() {
+        probe.mark_delivered(metrics);
+    }
+}
+
 impl AppState {
     pub fn chat_settings(&self) -> services::ChatSettingsService<'_> {
         services::ChatSettingsService::new(self)
@@ -200,6 +247,7 @@ impl AppState {
             active_nofuck_participants: self.active_nofuck.len(),
             known_chats: self.known_chats.entry_count() as usize,
             known_users: self.known_users.entry_count() as usize,
+            admin_status: self.admin_status_cache.entry_count() as usize,
             rep_triggers: self.rep_triggers.entry_count() as usize,
             chat_cooldowns: self.chat_cooldowns.entry_count() as usize,
             rating_enabled: self.rating_enabled.entry_count() as usize,

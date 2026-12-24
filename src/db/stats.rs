@@ -1873,18 +1873,23 @@ pub async fn get_chat_top_words_for_period(
     .fetch_all(pool)
     .await?;
 
-    let mut counts: HashMap<String, i64> = HashMap::new();
-    for text in texts {
-        let (tokens, ..) = extract_text_stats(Some(&text), min_word_len);
-        for (word, cnt) in tokens {
-            *counts.entry(word).or_insert(0) += cnt;
+    let ranked = tokio::task::spawn_blocking(move || {
+        let mut counts: HashMap<String, i64> = HashMap::new();
+        for text in texts {
+            let (tokens, ..) = extract_text_stats(Some(&text), min_word_len);
+            for (word, cnt) in tokens {
+                *counts.entry(word).or_insert(0) += cnt;
+            }
         }
-    }
-    let mut ranked: Vec<WordCount> = counts
-        .into_iter()
-        .map(|(word, cnt)| WordCount { word, cnt })
-        .collect();
-    ranked.sort_by(|a, b| b.cnt.cmp(&a.cnt).then_with(|| a.word.cmp(&b.word)));
-    ranked.truncate(limit);
+        let mut ranked: Vec<WordCount> = counts
+            .into_iter()
+            .map(|(word, cnt)| WordCount { word, cnt })
+            .collect();
+        ranked.sort_by(|a, b| b.cnt.cmp(&a.cnt).then_with(|| a.word.cmp(&b.word)));
+        ranked.truncate(limit);
+        ranked
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("top words tokenization task failed: {e}"))?;
     Ok(ranked)
 }

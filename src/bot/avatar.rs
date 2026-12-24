@@ -476,4 +476,40 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn persistent_negative_avatar_marker_survives_fresh_asset_cache() {
+        let (mock, bot, assets, dir) = fixture("persist_neg").await;
+        let metrics = Metrics::default();
+        mock.set_response(
+            "getuserprofilephotos",
+            json!({"total_count": 0, "photos": []}),
+        );
+        mock.enqueue_error("getchat", 400, "Bad Request: chat not found");
+
+        assert!(
+            fetch_user_avatar_with(&bot, &assets, &metrics, 42)
+                .await
+                .is_none()
+        );
+        assert!(dir.join("avatars").join("42.none").exists());
+
+        let photos_calls = mock.requests("getuserprofilephotos").len();
+        let chat_calls = mock.requests("getchat").len();
+        let assets2 = AssetCache::new(
+            dir.clone(),
+            "https://example.invalid".to_owned(),
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+        );
+
+        assert!(
+            fetch_user_avatar_with(&bot, &assets2, &metrics, 42)
+                .await
+                .is_none()
+        );
+        assert_eq!(mock.requests("getuserprofilephotos").len(), photos_calls);
+        assert_eq!(mock.requests("getchat").len(), chat_calls);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

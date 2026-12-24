@@ -1786,6 +1786,11 @@ fn test_bot_state(db: &Database) -> (AppBot, AppState) {
         chat_modules: Cache::new(10),
         delete_trigger_commands: Cache::new(10),
         synced_chat_commands: Cache::new(10),
+        syncing_chat_commands: Default::default(),
+        admin_status_cache: Cache::builder()
+            .max_capacity(10)
+            .support_invalidation_closures()
+            .build(),
         daystats_debounce: Cache::new(10),
         pending_bot_memberships: Default::default(),
         known_chats: Cache::new(10),
@@ -2432,20 +2437,18 @@ async fn verify_message_edits(bot: &AppBot, state: &AppState, chat_id: i64, user
     );
 }
 
-async fn edit_analytics_snapshot(pool: &PgPool, chat_id: i64, user_id: i64) -> Value {
+async fn edit_analytics_snapshot(pool: &PgPool, chat_id: i64, _user_id: i64) -> Value {
     sqlx::query_scalar(
         r#"
         SELECT jsonb_build_object(
             'user_chat_counters', (SELECT jsonb_agg(c ORDER BY user_id) FROM user_chat_counters c WHERE chat_id = $1),
             'word_stats', (SELECT jsonb_agg(w ORDER BY user_id, word) FROM word_stats w WHERE chat_id = $1),
             'chat_word_stats', (SELECT jsonb_agg(w ORDER BY word) FROM chat_word_stats w WHERE chat_id = $1),
-            'user_word_stats', (SELECT jsonb_agg(w ORDER BY word) FROM user_word_stats w WHERE user_id = $2),
             'media_pool', (SELECT jsonb_agg(m ORDER BY id) FROM media_pool m WHERE source_chat_id = $1)
         )
         "#,
     )
     .bind(chat_id)
-    .bind(user_id)
     .fetch_one(pool)
     .await
     .unwrap()
@@ -2513,13 +2516,6 @@ async fn verify_word_stats_backfill(pool: &PgPool, chat_id: i64, user_id: i64) {
         .execute(pool)
         .await
         .unwrap();
-    sqlx::query(
-        "INSERT INTO user_word_stats (user_id, word, cnt) VALUES ($1, 'мусорноеслово', 99) ON CONFLICT DO NOTHING",
-    )
-    .bind(user_id)
-    .execute(pool)
-    .await
-    .unwrap();
     sqlx::query(
         "INSERT INTO word_stats (chat_id, user_id, word, cnt, last_used_at) VALUES ($1, $1, 'личноеслово', 5, NOW()) ON CONFLICT DO NOTHING",
     )
@@ -2682,12 +2678,7 @@ async fn verify_v1_3_0_rollback_parity_pardon_and_privacy(pool: &PgPool) {
         h.await.unwrap();
     }
 
-    // Truncate deprecated user_word_stats to prove DM global stats read purely from word_stats.
-    sqlx::query("DELETE FROM user_word_stats WHERE user_id = ANY($1)")
-        .bind([user_a, user_b].as_slice())
-        .execute(pool)
-        .await
-        .unwrap();
+    // DM global stats must read purely from word_stats (user_word_stats is dropped).
     let dm_before = db_stats::get_user_global_stats(pool, user_a).await.unwrap();
     assert!(dm_before.lexicon_size > 0);
     assert!(dm_before.top_words.iter().any(|w| w.word == "компилятор"));

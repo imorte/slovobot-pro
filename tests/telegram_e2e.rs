@@ -82,6 +82,7 @@ impl TestContext {
         let mut cfg = AppConfig::default();
         cfg.quotes.dm_forward_debounce_ms = 60_000;
         cfg.telegram.auto_cleanup_secs = 0;
+        cfg.telegram.admin_cache_ttl_secs = 0;
         cfg.storage.gif_pool_scope = "chat".to_owned();
         cfg.storage.cache_dir = std::env::temp_dir().join(format!(
             "slovobot-test-{}-{}",
@@ -135,6 +136,11 @@ impl TestContext {
             chat_modules: Cache::new(100),
             delete_trigger_commands: Cache::new(100),
             synced_chat_commands: Cache::new(100),
+            syncing_chat_commands: Default::default(),
+            admin_status_cache: Cache::builder()
+                .max_capacity(100)
+                .support_invalidation_closures()
+                .build(),
             help_debounce: Cache::new(100),
             active_help_hubs: Default::default(),
             pending_audits: Arc::new(slovobot_pro::bot::dm_settings::PendingAuditState::new()),
@@ -166,7 +172,7 @@ impl TestContext {
 
     async fn send(&self, raw: Value) -> Message {
         let msg = self.send_nowait(raw).await;
-        self.state.outbound.drain().await;
+        self.drain_commands().await;
         msg
     }
 
@@ -278,10 +284,7 @@ async fn clean_rows(pool: &PgPool, chats: &[i64], users: &[i64]) {
             .await
             .unwrap();
     }
-    for statement in [
-        "DELETE FROM user_word_stats WHERE user_id = ANY($1)",
-        "DELETE FROM users WHERE user_id = ANY($1)",
-    ] {
+    for statement in ["DELETE FROM users WHERE user_id = ANY($1)"] {
         sqlx::query(statement)
             .bind(users)
             .execute(&mut *tx)
@@ -3016,16 +3019,8 @@ async fn word_stats_exclude_forwards_and_dms_track_edits_and_cap_top_at_20() {
     .fetch_one(ctx.pool())
     .await
     .unwrap();
-    let leftover_uws: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM user_word_stats WHERE user_id = $1 AND word IN ('компилятор', 'интерпретатор')",
-    )
-    .bind(ALICE)
-    .fetch_one(ctx.pool())
-    .await
-    .unwrap();
     assert_eq!(leftover_ws, 0);
     assert_eq!(leftover_cws, 0);
-    assert_eq!(leftover_uws, 0);
     let user_top = slovobot_pro::db::stats::get_user_top_words(ctx.pool(), ALICE, 20)
         .await
         .unwrap();
@@ -3663,17 +3658,15 @@ async fn daily_games_full_lifecycle_e2e() {
         .collect();
     assert_eq!(
         sent_msgs.len(),
-        2,
-        "expected 1 edited suspense message + 1 reveal, got {}",
-        sent_msgs.len()
+        1,
+        "expected only the initial suspense message"
     );
     assert_eq!(
         edited_msgs.len(),
-        2,
-        "expected 2 in-place suspense edits, got {}",
-        edited_msgs.len()
+        3,
+        "expected 2 suspense edits and 1 reveal edit"
     );
-    let reveal = sent_msgs[1];
+    let reveal = edited_msgs.last().unwrap();
     let reveal_text = reveal.fields["text"].as_str().unwrap();
     assert!(
         reveal_text.contains("tg://user?id=") && !reveal_text.contains('@'),
@@ -3684,7 +3677,7 @@ async fn daily_games_full_lifecycle_e2e() {
         reveal_markup.contains("Участвовать · 2")
             && reveal_markup.contains("dg:reg")
             && !reveal_markup.contains("dg:unreg"),
-        "reveal markup must carry the single dg:reg join button: {reveal_markup}"
+        "reveal markup must carry the dg:reg join button and no dg:unreg button: {reveal_markup}"
     );
     assert_eq!(
         sent_stickers.len(),
@@ -3995,15 +3988,19 @@ async fn daily_games_full_lifecycle_e2e() {
             .iter()
             .filter(|r| r.method.eq_ignore_ascii_case("sendMessage"))
             .count(),
-        2
+        1
     );
+    let edited_msgs: Vec<_> = human_reqs
+        .iter()
+        .filter(|r| r.method.eq_ignore_ascii_case("editMessageText"))
+        .collect();
     assert_eq!(
-        human_reqs
-            .iter()
-            .filter(|r| r.method.eq_ignore_ascii_case("editMessageText"))
-            .count(),
-        2
+        edited_msgs.len(),
+        3,
+        "expected 2 suspense edits and 1 reveal edit"
     );
+    let reveal = edited_msgs.last().unwrap();
+    assert_eq!(reveal.fields["parse_mode"].as_str(), Some("HTML"));
     assert_eq!(
         human_reqs
             .iter()
@@ -7807,4 +7804,50 @@ async fn quote_renders_sticker_and_gif_previews_e2e() {
         indexed > 0,
         "anim_mp4 must stay indexed in media_pool for /gif"
     );
+}
+
+#[tokio::test]
+async fn admin_status_cache_caches_ok_skips_errors_and_invalidates() {
+    const GROUP: i64 = -1008880991;
+    const USER: i64 = 880991;
+    let Some(mut ctx) = TestContext::new(&[GROUP], &[USER]).await else {
+        return;
+    };
+
+    let mut cfg = (*ctx.state.cfg).clone();
+    cfg.telegram.admin_cache_ttl_secs = 180;
+    ctx.state.cfg = Arc::new(cfg);
+    ctx.state.admin_status_cache = Cache::builder()
+        .max_capacity(100)
+        .time_to_live(Duration::from_secs(180))
+        .support_invalidation_closures()
+        .build();
+
+    let is_admin = || async {
+        slovobot_pro::bot::telegram::is_chat_admin_cached(
+            &ctx.bot,
+            &ctx.state,
+            teloxide::types::ChatId(GROUP),
+            teloxide::types::UserId(USER as u64),
+        )
+        .await
+    };
+
+    ctx.mock
+        .enqueue_error("getChatMember", 500, "Internal Server Error");
+    assert!(!is_admin().await);
+    assert_eq!(ctx.mock.requests("getChatMember").len(), 1);
+
+    ctx.mock
+        .enqueue_ok("getChatMember", member(USER, "administrator"));
+    assert!(is_admin().await);
+    assert_eq!(ctx.mock.requests("getChatMember").len(), 2);
+
+    assert!(is_admin().await);
+    assert_eq!(ctx.mock.requests("getChatMember").len(), 2);
+
+    ctx.state.chat_settings().invalidate_chat(GROUP);
+    ctx.mock.enqueue_ok("getChatMember", member(USER, "member"));
+    assert!(!is_admin().await);
+    assert_eq!(ctx.mock.requests("getChatMember").len(), 3);
 }

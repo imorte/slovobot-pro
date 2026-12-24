@@ -847,32 +847,28 @@ pub(super) async fn hydrate_bubbles_with_avatars(
         }
     }
 
-    // 4. Run avatar+status, role and media waves concurrently; the cemoji
-    // batch starts only after status ids are known (getChat коалесцируется,
-    // так что это ровно один getCustomEmojiStickers-батч).
-    let avatars_fut = async {
-        let fetched: Vec<(i64, Option<Arc<RgbaImage>>, Option<String>)> = stream::iter(avatar_uids)
+    // 4. Start the custom emoji batch as soon as the status ids are known.
+    let avatars_fut = stream::iter(avatar_uids.clone())
+        .map(|uid| async move { (uid, fetch_user_avatar(bot, state, uid).await) })
+        .buffer_unordered(4)
+        .filter_map(|(uid, avatar)| async move { avatar.map(|img| (uid, img)) })
+        .collect::<HashMap<i64, Arc<RgbaImage>>>();
+
+    let status_and_cemojis_fut = async {
+        let status_ids = stream::iter(avatar_uids)
             .map(|uid| async move {
-                let (avatar, status_id) = tokio::join!(
-                    fetch_user_avatar(bot, state, uid),
-                    fetch_user_active_emoji_status_id(bot, state, uid),
-                );
-                (uid, avatar, status_id)
+                (
+                    uid,
+                    fetch_user_active_emoji_status_id(bot, state, uid).await,
+                )
             })
-            .buffer_unordered(2)
-            .collect()
+            .buffer_unordered(4)
+            .filter_map(|(uid, status_id)| async move { status_id.map(|id| (uid, id)) })
+            .collect::<HashMap<i64, String>>()
             .await;
-        let mut avatars = HashMap::with_capacity(fetched.len());
-        let mut status_ids = HashMap::with_capacity(fetched.len());
-        for (uid, avatar, status_id) in fetched {
-            if let Some(img) = avatar {
-                avatars.insert(uid, img);
-            }
-            if let Some(status_id) = status_id {
-                status_ids.insert(uid, status_id);
-            }
-        }
-        (avatars, status_ids)
+        all_cemoji_ids.extend(status_ids.values().cloned());
+        let cemojis = fetch_custom_emojis_batch(bot, state, all_cemoji_ids).await;
+        (status_ids, cemojis)
     };
 
     let roles_fut = async {
@@ -926,7 +922,7 @@ pub(super) async fn hydrate_bubbles_with_avatars(
                 };
                 (file, image.map(Arc::new))
             })
-            .buffer_unordered(1)
+            .buffer_unordered(3)
             .collect()
             .await;
         let mut map = HashMap::with_capacity(fetched.len());
@@ -938,17 +934,8 @@ pub(super) async fn hydrate_bubbles_with_avatars(
         map
     };
 
-    let avatars_and_cemojis_fut = async {
-        let (avatars, status_ids) = avatars_fut.await;
-        for status_id in status_ids.values() {
-            all_cemoji_ids.insert(status_id.clone());
-        }
-        let cemojis = fetch_custom_emojis_batch(bot, state, all_cemoji_ids).await;
-        (avatars, status_ids, cemojis)
-    };
-
-    let ((avatars_map, status_ids_map, cemojis_map), roles_map, media_map) =
-        tokio::join!(avatars_and_cemojis_fut, roles_fut, media_fut);
+    let (avatars_map, (status_ids_map, cemojis_map), roles_map, media_map) =
+        tokio::join!(avatars_fut, status_and_cemojis_fut, roles_fut, media_fut);
 
     // 5. Assemble bubbles in original message order
     let avatar_user_ids: Vec<Option<i64>> = identities.iter().map(|(_, _, uid)| *uid).collect();

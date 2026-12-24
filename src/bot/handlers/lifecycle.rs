@@ -66,6 +66,9 @@ async fn persist_bot_membership(state: &AppState, pending: &PendingBotMembership
     )
     .await?;
 
+    state
+        .admin_status_cache
+        .invalidate(&(chat_id, state.bot_user_id as u64));
     state.known_chats.invalidate(&chat_id);
     if updated && pending.reload_nofuck {
         for pair in nofuck::load_active_participants_for_chat(pool, chat_id).await? {

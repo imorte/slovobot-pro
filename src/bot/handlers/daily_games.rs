@@ -19,9 +19,9 @@ use tracing::{debug, warn};
 use crate::bot::avatar::fetch_user_avatar;
 use crate::bot::commands::BotCommand;
 use crate::bot::telegram::{
-    is_group_chat, is_message_from_chat_admin, is_thread_not_found, schedule_chat_message_cleanup,
-    schedule_content_message_cleanup, send_content_html, send_content_html_with_optional_markup,
-    send_user_only_html,
+    is_group_chat, is_message_from_chat_admin_cached, is_thread_not_found,
+    schedule_chat_message_cleanup, schedule_content_message_cleanup, send_content_html,
+    send_content_html_with_optional_markup, send_user_only_html,
 };
 use crate::bot::{AppBot, AppState};
 use crate::db::archive::UserRow;
@@ -843,79 +843,123 @@ async fn deliver_roll_announcement(
         None
     };
     // Only confirmed Telegram API delivery marks `revealed = TRUE` and unlocks the badge sticker.
-    // Bounded per-attempt timeout ensures delivery cannot outlive our 30s lease.
     let mut reveal_msg: Option<Message> = None;
-    let reveal_delivered = match tokio::time::timeout(
-        SEND_STEP_TIMEOUT,
-        send_content_html_with_optional_markup(
-            bot,
-            state,
-            chat_id,
-            thread_id,
-            None,
-            &reveal,
-            reveal_markup.clone(),
-        ),
-    )
-    .await
-    {
-        Ok(Ok(m)) => {
-            reveal_msg = Some(m);
-            true
+    let reveal_owner_uid = (chat_id.0 < 0 && reply_to.is_some())
+        .then(|| crate::bot::telegram::lookup_command_owner(state, chat_id, reply_to).unwrap_or(0));
+    let reveal_edited = if let Some(ref sent) = suspense_message {
+        let markup = match reveal_owner_uid {
+            Some(owner_uid) => Some(crate::bot::telegram::append_delete_button(
+                reveal_markup.clone().unwrap_or_default(),
+                owner_uid,
+                None,
+            )),
+            None => reveal_markup.clone(),
+        };
+        let mut edit = bot
+            .edit_message_text(chat_id, sent.id, reveal.as_str())
+            .parse_mode(ParseMode::Html)
+            .link_preview_options(LinkPreviewOptions {
+                is_disabled: true,
+                url: None,
+                prefer_small_media: false,
+                prefer_large_media: false,
+                show_above_text: false,
+            });
+        if let Some(markup) = markup {
+            edit = edit.reply_markup(markup);
         }
-        Ok(Err(err)) => {
-            state
-                .metrics
-                .record_handler_error(HandlerKind::OffloadedCommand, &err);
-            if is_fatal_chat_delivery_error(&err) {
-                warn!(chat_id = chat_id.0, error = %err, "daily game reveal hit fatal chat error");
+        match tokio::time::timeout(SEND_STEP_TIMEOUT, edit).await {
+            Ok(Ok(_)) | Ok(Err(teloxide::RequestError::Api(ApiError::MessageNotModified))) => {
+                reveal_msg = Some(sent.clone());
+                true
+            }
+            Ok(Err(err)) => {
+                warn!(chat_id = chat_id.0, error = %err, "daily game reveal edit failed; sending separately");
                 false
-            } else {
-                warn!(chat_id = chat_id.0, error = %err, "daily game reveal send failed; retrying once directly");
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                match tokio::time::timeout(
-                    SEND_STEP_TIMEOUT,
-                    send_content_html_with_optional_markup(
-                        bot,
-                        state,
-                        chat_id,
-                        thread_id,
-                        None,
-                        &reveal,
-                        reveal_markup.clone(),
-                    ),
-                )
-                .await
-                {
-                    Ok(Ok(m)) => {
-                        reveal_msg = Some(m);
-                        true
-                    }
-                    Ok(Err(retry_err)) => {
-                        state
-                            .metrics
-                            .record_handler_error(HandlerKind::OffloadedCommand, &retry_err);
-                        warn!(chat_id = chat_id.0, error = %retry_err, "daily game reveal retry failed; releasing lease for PendingReveal recovery");
-                        false
-                    }
-                    Err(_) => {
-                        warn!(
-                            chat_id = chat_id.0,
-                            "daily game reveal retry timed out; releasing lease"
-                        );
-                        false
+            }
+            Err(_) => {
+                warn!(
+                    chat_id = chat_id.0,
+                    "daily game reveal edit timed out; sending separately"
+                );
+                false
+            }
+        }
+    } else {
+        false
+    };
+    let reveal_delivered = reveal_edited
+        || match tokio::time::timeout(
+            SEND_STEP_TIMEOUT,
+            send_content_html_with_optional_markup(
+                bot,
+                state,
+                chat_id,
+                thread_id,
+                None,
+                &reveal,
+                reveal_markup.clone(),
+            ),
+        )
+        .await
+        {
+            Ok(Ok(m)) => {
+                reveal_msg = Some(m);
+                true
+            }
+            Ok(Err(err)) => {
+                state
+                    .metrics
+                    .record_handler_error(HandlerKind::OffloadedCommand, &err);
+                if is_fatal_chat_delivery_error(&err) {
+                    warn!(chat_id = chat_id.0, error = %err, "daily game reveal hit fatal chat error");
+                    false
+                } else {
+                    warn!(chat_id = chat_id.0, error = %err, "daily game reveal send failed; retrying once directly");
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    match tokio::time::timeout(
+                        SEND_STEP_TIMEOUT,
+                        send_content_html_with_optional_markup(
+                            bot,
+                            state,
+                            chat_id,
+                            thread_id,
+                            None,
+                            &reveal,
+                            reveal_markup.clone(),
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(m)) => {
+                            reveal_msg = Some(m);
+                            true
+                        }
+                        Ok(Err(retry_err)) => {
+                            state
+                                .metrics
+                                .record_handler_error(HandlerKind::OffloadedCommand, &retry_err);
+                            warn!(chat_id = chat_id.0, error = %retry_err, "daily game reveal retry failed; releasing lease for PendingReveal recovery");
+                            false
+                        }
+                        Err(_) => {
+                            warn!(
+                                chat_id = chat_id.0,
+                                "daily game reveal retry timed out; releasing lease"
+                            );
+                            false
+                        }
                     }
                 }
             }
-        }
-        Err(_) => {
-            warn!(
-                chat_id = chat_id.0,
-                "daily game reveal timed out; releasing lease"
-            );
-            false
-        }
-    };
+            Err(_) => {
+                warn!(
+                    chat_id = chat_id.0,
+                    "daily game reveal timed out; releasing lease"
+                );
+                false
+            }
+        };
 
     if !reveal_delivered {
         if let Some(mut task) = badge_task {
@@ -934,6 +978,7 @@ async fn deliver_roll_announcement(
         }
         return Ok(false);
     }
+    crate::bot::mark_active_command_delivered(&state.metrics);
 
     let newly_completed_combo = match db_daily::mark_daily_roll_revealed(
         state.db.pool(),
@@ -968,10 +1013,17 @@ async fn deliver_roll_announcement(
     {
         let needs_fallback =
             try_send_ephemeral_join_invite(bot, state, chat_id, thread_id, uid, kind).await;
-        if needs_fallback && let Some(msg) = reveal_msg {
+        if needs_fallback && let Some(msg) = reveal_msg.as_ref() {
             let fresh_count = db_daily::count_registered(state.db.pool(), chat_id.0)
                 .await
                 .unwrap_or(reg_count);
+            let markup = daily_join_cta_keyboard(fresh_count);
+            let markup = match reveal_owner_uid {
+                Some(owner_uid) => {
+                    crate::bot::telegram::append_delete_button(markup, owner_uid, None)
+                }
+                None => markup,
+            };
             let no_preview = LinkPreviewOptions {
                 is_disabled: true,
                 url: None,
@@ -988,20 +1040,34 @@ async fn deliver_roll_announcement(
                 )
                 .parse_mode(ParseMode::Html)
                 .link_preview_options(no_preview)
-                .reply_markup(daily_join_cta_keyboard(fresh_count)),
+                .reply_markup(markup),
             )
             .await;
         }
     }
 
-    if let Some(sent) = suspense_message
-        && let Err(err) = schedule_chat_message_cleanup(bot, state, &sent).await
-    {
-        warn!(
-            chat_id = chat_id.0,
-            error_kind = err.kind_str(),
-            "could not schedule daily game suspense cleanup"
-        );
+    if let Some(sent) = suspense_message {
+        let cleanup_res = if reveal_edited {
+            crate::bot::telegram::schedule_content_message_cleanup(
+                bot,
+                state,
+                chat_id,
+                sent.id,
+                reply_to,
+                reply_to.or(Some(sent.id)),
+            )
+            .await
+            .map(|_| ())
+        } else {
+            schedule_chat_message_cleanup(bot, state, &sent).await
+        };
+        if let Err(err) = cleanup_res {
+            warn!(
+                chat_id = chat_id.0,
+                error_kind = err.kind_str(),
+                "could not schedule daily game suspense cleanup"
+            );
+        }
     }
 
     // When both games ran concurrently and finished with the same winner, start rendering the
@@ -2280,7 +2346,7 @@ pub(super) async fn handle_day_settings_command(
         return Ok(());
     }
 
-    if !is_message_from_chat_admin(bot, &state.metrics, msg).await {
+    if !is_message_from_chat_admin_cached(bot, state, msg).await {
         state.outbound.enqueue_ephemeral_html(
             bot,
             state,

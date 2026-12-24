@@ -310,9 +310,9 @@ async fn async_main(action: CliAction) -> Result<()> {
     ));
     let styled_bot = tg_raw::StyledBot::new(raw_bot, tg_raw, button_policy);
     // teloxide's default `messages_per_min_channel_or_supergroup` is 10, half of Telegram's
-    // actual 20/min supergroup limit; 18 leaves safety margin without throttling active chats early.
+    // actual 20/min supergroup limit; 19 leaves a margin of one message per minute.
     let bot: AppBot = styled_bot.throttle(ThrottleLimits {
-        messages_per_min_channel_or_supergroup: 18,
+        messages_per_min_channel_or_supergroup: 19,
         ..ThrottleLimits::default()
     });
 
@@ -671,6 +671,14 @@ async fn async_main(action: CliAction) -> Result<()> {
         chat_modules: SyncCache::new(2_000),
         delete_trigger_commands: SyncCache::new(2_000),
         synced_chat_commands: SyncCache::new(2_000),
+        syncing_chat_commands: Arc::new(DashSet::new()),
+        admin_status_cache: SyncCache::builder()
+            .max_capacity(10_000)
+            .time_to_live(Duration::from_secs(
+                cfg.telegram.admin_cache_ttl_secs.max(1),
+            ))
+            .support_invalidation_closures()
+            .build(),
         #[cfg(feature = "daily")]
         daystats_debounce: SyncCache::builder()
             .max_capacity(1_000)
@@ -812,13 +820,13 @@ async fn async_main(action: CliAction) -> Result<()> {
     let (webhook_rx, webapp_server_task) = {
         let webhook_cfg = match (
             cfg.telegram.webhook_url.as_deref(),
-            cfg.telegram.webhook_secret.as_deref(),
+            cfg.telegram.effective_webhook_secret(),
         ) {
-            (Some(url), Some(secret)) => Some((url.to_owned(), secret.to_owned())),
+            (Some(url), Some(secret)) => Some((url.to_owned(), secret)),
             _ => None,
         };
         let (wh_tx, wh_rx) = if let Some((url, secret)) = webhook_cfg {
-            let (tx, rx) = tokio::sync::mpsc::channel(256);
+            let (tx, rx) = tokio::sync::mpsc::channel(1024);
             (Some((secret.clone(), tx)), Some((url, secret, rx)))
         } else {
             (None, None)

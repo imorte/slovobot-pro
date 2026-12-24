@@ -29,6 +29,7 @@ const MAX_TWEMOJI_BYTES: usize = 1024 * 1024;
 const MAX_DECODE_DIM: u32 = 4096;
 const MAX_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
 const AVATAR_DISK_TTL: Duration = Duration::from_secs(24 * 3600);
+const AVATAR_NEGATIVE_DISK_TTL: Duration = Duration::from_secs(6 * 3600);
 const RAM_IMAGE_CACHE_MAX_BYTES: u64 = 24 * 1024 * 1024;
 
 pub const AVATAR_CACHE_MAX_EDGE: u32 = 168;
@@ -215,7 +216,7 @@ impl AssetCache {
             .build();
         let user_chat_profiles = Cache::builder()
             .max_capacity(8_192)
-            .time_to_live(Duration::from_secs(600))
+            .time_to_live(Duration::from_secs(1800))
             .build();
         let cemoji_repaint = Cache::builder()
             .max_capacity(4_096)
@@ -476,10 +477,21 @@ impl AssetCache {
         };
         if let Some(img) = loaded {
             self.ram_images.insert(key, Some(Arc::clone(&img))).await;
-            CachedImageLookup::Hit(img)
-        } else {
-            CachedImageLookup::Miss
+            return CachedImageLookup::Hit(img);
         }
+
+        if subdir == "avatars"
+            && let Ok(metadata) = tokio::fs::metadata(dir.join(format!("{safe_id}.none"))).await
+            && let Ok(mtime) = metadata.modified()
+            && SystemTime::now()
+                .duration_since(mtime)
+                .is_ok_and(|age| age <= AVATAR_NEGATIVE_DISK_TTL)
+        {
+            self.ram_images.insert(key, None).await;
+            return CachedImageLookup::NegativeHit;
+        }
+
+        CachedImageLookup::Miss
     }
 
     pub async fn put_negative_ram(&self, subdir: &str, id: &str) {
@@ -489,6 +501,13 @@ impl AssetCache {
         }
         let key = format!("{subdir}:{safe_id}");
         self.ram_images.insert(key, None).await;
+
+        if subdir == "avatars" {
+            let dir = self.cache_dir.join(subdir);
+            let _ = tokio::fs::create_dir_all(&dir).await;
+            let path = dir.join(format!("{safe_id}.none"));
+            let _ = tokio::fs::write(&path, []).await;
+        }
     }
 
     /// Decode and optionally downscale raw Telegram bytes on the blocking pool,
@@ -512,8 +531,12 @@ impl AssetCache {
             decode_and_cap_rgba_with_metrics(raw_bytes, max_edge, metrics_ref.as_deref()).await?,
         );
         if let Some(bytes) = disk_bytes {
-            let path = self.cache_dir.join(subdir).join(format!("{safe_id}.img"));
+            let dir = self.cache_dir.join(subdir);
+            let path = dir.join(format!("{safe_id}.img"));
             write_cache_file(&path, &bytes).await;
+            if subdir == "avatars" {
+                let _ = tokio::fs::remove_file(dir.join(format!("{safe_id}.none"))).await;
+            }
             let key = format!("{subdir}:{safe_id}");
             self.ram_images.insert(key, Some(Arc::clone(&img))).await;
         }

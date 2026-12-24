@@ -26,7 +26,7 @@ use tracing::warn;
 
 use crate::bot::avatar::{fetch_user_active_emoji_status_id, fetch_user_avatar};
 use crate::bot::telegram::{
-    CONTENT_AUTO_CLEANUP_SECS, append_delete_button, extract_delete_owner, is_chat_admin,
+    CONTENT_AUTO_CLEANUP_SECS, append_delete_button, extract_delete_owner, is_chat_admin_cached,
     is_group_chat, lookup_command_owner, record_bot_message_owner, record_bot_message_trigger,
     record_bot_reply_group, schedule_linked_message_cleanup, send_ephemeral_html_keep_parent,
     send_webp_sticker,
@@ -475,7 +475,7 @@ pub async fn handle_quote_action_callback(
                     .await;
                 return Ok(());
             }
-            let is_admin = is_chat_admin(bot, &state.metrics, chat_id, q.from.id).await;
+            let is_admin = is_chat_admin_cached(bot, state, chat_id, q.from.id).await;
             let (inserted, votes) = quotes::record_quote_pack_vote(
                 state.db.pool(),
                 chat_id.0,

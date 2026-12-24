@@ -145,6 +145,7 @@ struct QueuedJob {
     enqueued_at: Instant,
     expires_at: Instant,
     job: OutboundJob,
+    delivery_probe: Option<Arc<crate::bot::CommandDeliveryProbe>>,
     _global_slot: GlobalSlotGuard,
 }
 
@@ -693,6 +694,7 @@ impl OutboundSender {
             enqueued_at: now,
             expires_at: now + ttl,
             job,
+            delivery_probe: crate::bot::current_command_probe(),
             _global_slot: global_slot,
         };
 
@@ -811,6 +813,7 @@ impl OutboundSender {
                 enqueued_at,
                 expires_at,
                 job,
+                delivery_probe,
                 _global_slot,
                 ..
             } = item;
@@ -875,6 +878,8 @@ impl OutboundSender {
                     chat_id,
                     "outbound chat worker job panicked; isolated so chat queue continues draining"
                 );
+            } else if let Some(probe) = delivery_probe {
+                probe.mark_delivered(&self.metrics);
             }
             drop(permit);
             drop(_global_slot);

@@ -1008,7 +1008,9 @@ async fn send_content_html_chunks_inner(
     if sent_ids.len() > 1 {
         record_bot_reply_group(state, chat_id, &sent_ids);
     }
-    Ok(last_msg.expect("HTML splitting always yields at least 1 chunk"))
+    let last = last_msg.expect("HTML splitting always yields at least 1 chunk");
+    crate::bot::mark_active_command_delivered(&state.metrics);
+    Ok(last)
 }
 
 async fn send_ephemeral_html_chunks_inner(
@@ -1071,6 +1073,7 @@ async fn send_ephemeral_html_chunks_inner(
             }
         }
     }
+    crate::bot::mark_active_command_delivered(&state.metrics);
     Ok(())
 }
 
@@ -2250,7 +2253,7 @@ pub async fn handle_delete_callback(
     let clicker_id = i64::try_from(q.from.id.0).unwrap_or(0);
     let is_owner =
         owner_uid > 0 && !is_service_telegram_user(clicker_id) && clicker_id == owner_uid;
-    let allowed = is_owner || is_chat_admin(bot, &state.metrics, chat_id, q.from.id).await;
+    let allowed = is_owner || is_chat_admin_cached(bot, state, chat_id, q.from.id).await;
     if !allowed {
         let _ = bot
             .answer_callback_query(q.id.clone())
@@ -2437,6 +2440,7 @@ pub async fn send_user_only_html(
                 let _ =
                     schedule_content_message_cleanup(bot, state, chat_id, id, None, Some(id)).await;
             }
+            crate::bot::mark_active_command_delivered(&state.metrics);
             Ok(Some(id))
         }
         Err(err) if err.is_unsupported_ephemeral() => {
@@ -2554,6 +2558,7 @@ pub async fn send_table_spec_public(
                     )
                     .await;
                 }
+                crate::bot::mark_active_command_delivered(&state.metrics);
                 return Ok(id);
             }
             Err(err) if matches!(err.request_error, teloxide::RequestError::Api(_)) => {
@@ -2596,6 +2601,7 @@ pub async fn send_table_spec_public(
         )
         .await;
     }
+    crate::bot::mark_active_command_delivered(&state.metrics);
     Ok(sent.id)
 }
 
@@ -2700,6 +2706,20 @@ pub async fn send_chat_action(
             metrics.record_telegram_error(&err);
         }
     }
+}
+
+pub fn spawn_chat_action(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: ChatId,
+    thread_id: Option<ThreadId>,
+    action: ChatAction,
+) {
+    let bot = bot.clone();
+    let metrics = std::sync::Arc::clone(&state.metrics);
+    state.command_tasks.spawn(async move {
+        send_chat_action(&bot, &metrics, chat_id, thread_id, action).await;
+    });
 }
 
 fn visible_html_stats(html: &str) -> (usize, usize) {
@@ -2971,10 +2991,15 @@ pub async fn send_webp_sticker_with_markup(
     };
 
     match build(thread_id, bytes.clone()).await {
-        Ok(m) => Ok(m),
+        Ok(m) => {
+            crate::bot::mark_active_command_delivered(metrics);
+            Ok(m)
+        }
         Err(err) if thread_id.is_some() && is_thread_not_found(&err) => {
             metrics.record_telegram_error(&err);
-            Ok(build(None, bytes).await?)
+            let m = build(None, bytes).await?;
+            crate::bot::mark_active_command_delivered(metrics);
+            Ok(m)
         }
         Err(err) => Err(err.into()),
     }
@@ -3015,10 +3040,15 @@ pub async fn send_png_photo_with_markup(
     };
 
     match build(thread_id, bytes.clone()).await {
-        Ok(m) => Ok(m),
+        Ok(m) => {
+            crate::bot::mark_active_command_delivered(metrics);
+            Ok(m)
+        }
         Err(err) if thread_id.is_some() && is_thread_not_found(&err) => {
             metrics.record_telegram_error(&err);
-            Ok(build(None, bytes).await?)
+            let m = build(None, bytes).await?;
+            crate::bot::mark_active_command_delivered(metrics);
+            Ok(m)
         }
         Err(err) => Err(err.into()),
     }
@@ -3103,6 +3133,63 @@ pub async fn is_message_from_chat_admin(bot: &AppBot, metrics: &Metrics, msg: &M
         return true;
     }
     is_chat_admin(bot, metrics, chat_id, user.id).await
+}
+
+pub async fn is_chat_admin_cached(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: ChatId,
+    user_id: UserId,
+) -> bool {
+    if chat_id.0 > 0 {
+        return true;
+    }
+
+    let cache_enabled = state.cfg.telegram.admin_cache_ttl_secs > 0;
+    let key = (chat_id.0, user_id.0);
+    if cache_enabled && let Some(is_admin) = state.admin_status_cache.get(&key) {
+        return is_admin;
+    }
+
+    match bot.get_chat_member(chat_id, user_id).await {
+        Ok(member) => {
+            let is_admin = matches!(
+                member.kind,
+                ChatMemberKind::Owner(_) | ChatMemberKind::Administrator(_)
+            );
+            if cache_enabled {
+                state.admin_status_cache.insert(key, is_admin);
+            }
+            is_admin
+        }
+        Err(err) => {
+            state.metrics.record_telegram_error(&err);
+            false
+        }
+    }
+}
+
+pub async fn is_message_from_chat_admin_cached(
+    bot: &AppBot,
+    state: &AppState,
+    msg: &Message,
+) -> bool {
+    let chat_id = msg.chat.id;
+    if msg.chat.is_private() {
+        return true;
+    }
+    if chat_id.0 >= 0 || !(msg.chat.is_group() || msg.chat.is_supergroup()) {
+        return false;
+    }
+    let Some(user) = msg.from.as_ref() else {
+        return false;
+    };
+    if user.id.0 == GROUP_ANONYMOUS_BOT_ID
+        && msg.sender_chat.as_ref().map(|c| c.id) == Some(chat_id)
+    {
+        return true;
+    }
+    is_chat_admin_cached(bot, state, chat_id, user.id).await
 }
 
 /// Resolve and cache Telegram admin custom_title / role badge ("владелец" / "админ") for QuotLy bubbles.

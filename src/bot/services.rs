@@ -236,6 +236,10 @@ impl<'a> ChatSettingsService<'a> {
         self.state.chat_modules.invalidate(&chat_id);
         self.state.delete_trigger_commands.invalidate(&chat_id);
         self.state.synced_chat_commands.invalidate(&chat_id);
+        let _ = self
+            .state
+            .admin_status_cache
+            .invalidate_entries_if(move |&(cid, _), _| cid == chat_id);
         self.state
             .active_help_hubs
             .retain(|&(cid, _), _| cid != chat_id);

@@ -76,6 +76,7 @@ fn sanitize_special_card_for_archive(card: QuoteSpecialCard) -> Option<QuoteSpec
 }
 
 pub async fn handle_message(bot: AppBot, msg: Message, state: AppState) -> ResponseResult<()> {
+    let received_at = Instant::now();
     state.metrics.record_poll_ok();
     state.metrics.record_update(UpdateKind::Message);
     let lag_secs = Utc::now()
@@ -85,7 +86,7 @@ pub async fn handle_message(bot: AppBot, msg: Message, state: AppState) -> Respo
     state.metrics.record_update_lag_secs(lag_secs);
     let span = update_span("message", Some(&msg.chat));
     async {
-        if let Err(err) = process_message(&bot, &msg, &state).await {
+        if let Err(err) = process_message(&bot, &msg, &state, received_at).await {
             record_span_error(&err);
             state
                 .metrics
@@ -132,7 +133,12 @@ pub async fn handle_edited_message(
     .await
 }
 
-async fn process_message(bot: &AppBot, msg: &Message, state: &AppState) -> AppResult<()> {
+async fn process_message(
+    bot: &AppBot,
+    msg: &Message,
+    state: &AppState,
+    received_at: Instant,
+) -> AppResult<()> {
     // 0. Handle Telegram group -> supergroup chat_id migration BEFORE ingesting the message!
     if let Some(new_chat_id) = msg.migrate_to_chat_id() {
         handle_chat_migration(state, msg.chat.id.0, new_chat_id.0).await?;
@@ -170,12 +176,38 @@ async fn process_message(bot: &AppBot, msg: &Message, state: &AppState) -> AppRe
     let entities = extract_quote_entities(msg);
 
     let modules = ingest_message(msg, text_opt, &entities, None, state).await?;
-    if is_group && let Err(err) = modules::sync_chat_commands(bot, state, chat_id, modules).await {
-        warn!(
-            chat_id = chat_id.0,
-            error_kind = err.kind_str(),
-            "could not sync chat commands"
-        );
+    if is_group
+        && state.synced_chat_commands.get(&chat_id.0) != Some(modules)
+        && state.syncing_chat_commands.insert(chat_id.0)
+    {
+        struct SyncGuard {
+            set: std::sync::Arc<dashmap::DashSet<i64>>,
+            chat_id: i64,
+        }
+
+        impl Drop for SyncGuard {
+            fn drop(&mut self) {
+                self.set.remove(&self.chat_id);
+            }
+        }
+
+        let guard = SyncGuard {
+            set: std::sync::Arc::clone(&state.syncing_chat_commands),
+            chat_id: chat_id.0,
+        };
+        let bot = bot.clone();
+        let task_state = state.clone();
+        state.command_tasks.spawn(async move {
+            let _guard = guard;
+            if let Err(err) = modules::sync_chat_commands(&bot, &task_state, chat_id, modules).await
+            {
+                warn!(
+                    chat_id = chat_id.0,
+                    error_kind = err.kind_str(),
+                    "could not sync chat commands"
+                );
+            }
+        });
     }
 
     #[cfg(feature = "challenges")]
@@ -195,7 +227,8 @@ async fn process_message(bot: &AppBot, msg: &Message, state: &AppState) -> AppRe
     // 4. Unified canonical command dispatch + 1-release soft deprecation hint for retired aliases
     if let Some(text) = text_opt {
         if let Some(cmd) = parse_command(text, &state.bot_username) {
-            return dispatch_command(bot, state, msg, cmd.kind, &cmd.args, modules).await;
+            return dispatch_command(bot, state, msg, cmd.kind, &cmd.args, modules, received_at)
+                .await;
         }
         if let Some((old_cmd, canonical_cmd)) = deprecated_alias_redirect(text, &state.bot_username)
         {
@@ -1165,13 +1198,16 @@ async fn persist_message(
         )
     };
 
+    // Edits have already returned through apply_edited_message_and_analytics.
+    let synchronous_commit = state.cfg.storage.synchronous_commit
+        && !(inc.is_command || text.is_some_and(|t| t.trim_start().starts_with('/')));
     let inserted = db_stats::ingest_message_and_analytics(
         pool,
         &new_msg,
         user_id_for_stats,
         &inc,
         &tokens,
-        state.cfg.storage.synchronous_commit,
+        synchronous_commit,
     )
     .await?;
 

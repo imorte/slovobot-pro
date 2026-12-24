@@ -17,7 +17,7 @@ use teloxide::types::{
 use tracing::warn;
 
 use crate::bot::telegram::{
-    extract_profanity_skip_ranges, extract_quote_entities, is_chat_admin, send_content_html,
+    extract_profanity_skip_ranges, extract_quote_entities, is_chat_admin_cached, send_content_html,
     send_content_html_keep_parent,
 };
 use crate::bot::{AppBot, AppState};
@@ -553,7 +553,7 @@ pub async fn handle_words_dict_command(
     let Some(caller) = msg.from.as_ref() else {
         return Ok(());
     };
-    if !is_chat_admin(bot, &state.metrics, msg.chat.id, caller.id).await {
+    if !is_chat_admin_cached(bot, state, msg.chat.id, caller.id).await {
         send_content_html(
             bot,
             state,
@@ -775,7 +775,7 @@ pub async fn handle_taboo_command(
             .fetch_optional(state.db.pool())
             .await?
             .unwrap_or(false);
-    if admin_only && !is_chat_admin(bot, &state.metrics, msg.chat.id, caller.id).await {
+    if admin_only && !is_chat_admin_cached(bot, state, msg.chat.id, caller.id).await {
         send_content_html(
             bot,
             state,
@@ -1083,7 +1083,7 @@ pub async fn handle_taboo_callback(
         }
         "cancel" => {
             let allowed = caller_id == round.creator_user_id
-                || is_chat_admin(bot, &state.metrics, msg.chat.id, q.from.id).await;
+                || is_chat_admin_cached(bot, state, msg.chat.id, q.from.id).await;
             if !allowed {
                 let _ = bot
                     .answer_callback_query(q.id.clone())
