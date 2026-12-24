@@ -206,6 +206,8 @@ docker compose up -d --build
 
 Оригинальная идея Словобота и большинства его механик принадлежит [LuckyCoders](https://github.com/LuckyCoders). Эту открытую версию на Rust пишет и поддерживает Александр Гончаров (websanya) под лицензией MIT.
 
+В разработке участвовали [imorte](https://github.com/imorte), [LuckyCoders](https://github.com/LuckyCoders), [Дмитрий Копенкин](https://github.com/kopenkinda) и [EdemBey](https://github.com/EdemBey).
+
 Все модули бесплатны и открыты. За обновлениями удобно следить в релизах на GitHub или командой `/changelog` прямо в чате.
 
 ## Частые вопросы

@@ -207,6 +207,8 @@ Spotted a bug, a false positive in the profanity rules, or have an idea for a ne
 
 The original idea of Slovobot and most of its mechanics belong to [LuckyCoders](https://github.com/LuckyCoders). This open-source Rust rewrite is built and maintained by Alexander Goncharov (websanya) under the MIT license.
 
+Contributors on GitHub include [imorte](https://github.com/imorte), [LuckyCoders](https://github.com/LuckyCoders), [Dmitrii Kopenkin](https://github.com/kopenkinda), and [EdemBey](https://github.com/EdemBey).
+
 Every module stays free and open. Check the changelog on GitHub or open `/changelog` inside Telegram to follow releases.
 
 ## Frequently asked questions
