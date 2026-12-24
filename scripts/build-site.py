@@ -18,8 +18,8 @@ CARGO_PATH = ROOT / "Cargo.toml"
 CHANGELOG_PATH = ROOT / "CHANGELOG.md"
 MODULES_PATH = SITE_DIR / "modules.json"
 
-VERSION = "1.11.1"
-RELEASE_DATE = "2026-12-20"
+VERSION = "1.12.0"
+RELEASE_DATE = "2026-12-24"
 PRIVACY_UPDATED = "2026-12-17"
 FIRST_PUBLISHED = "2026-12-06"
 
@@ -101,7 +101,7 @@ MODULE_DETAILS = {
             "items": [
                 "Five unique member votes (or one admin tap) save any `/q` quote straight into the group's sticker pack.",
                 "Supports glass and classic bubbles, Telegram partial quotes in an accent frame, admin badges, and Forum topic pills.",
-                "Renders polls, voice waveforms, video notes, documents, audio tracks, albums, custom emoji, and Twemoji.",
+                "Renders polls, voice waveforms, video notes, documents, audio tracks, albums, custom emoji, and Twemoji. Shows sticker and GIF previews, available public profile photos when the main avatar is hidden, and active Telegram Premium status emoji next to sender names.",
                 "Switch output with `/q i` (backdrop image), `/q t` (text only), or `/q nr` (no reply header), and check `/qtop` for most-used stickers.",
             ],
             "admin_note": "Admins preview and switch styles in private `/settings` (or `/qsettings`) and manage group packs with `/qs`, `/qd`, `/qpos`, and `/qpack`.",
@@ -213,7 +213,7 @@ MODULE_DETAILS = {
             "items": [
                 "Пять голосов участников (или один клик админа) добавляют цитату прямо в стикерпак группы.",
                 "Поддерживает стили glass и classic, частичное цитирование Telegram в акцентной рамке, роли админов и темы форумов.",
-                "Рисует опросы, голосовые с волной, видеокружки, документы, аудио, альбомы, кастомные эмодзи и Twemoji.",
+                "Рисует опросы, голосовые с волной, видеокружки, документы, аудио, альбомы, кастомные эмодзи и Twemoji. Показывает превью стикеров и GIF, доступные публичные фото профиля при скрытой аватарке и эмодзи-статусы Telegram Premium рядом с именем.",
                 "Флаги `/q i` (фон), `/q t` (только текст) и `/q nr` (без ответа), а `/qtop` показывает топ стикеров и паков по названиям.",
             ],
             "admin_note": "Админы меняют стиль с живым превью в `/settings` (или `/qsettings`) и ведут паки через `/qs`, `/qd`, `/qpos` и `/qpack`.",

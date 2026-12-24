@@ -199,7 +199,7 @@
 | `WEBAPP_ENABLED` | `webapp.enabled` | `false` | Включает встроенный HTTP-сервер Telegram Mini App (`/app`, `/quiz_off`) и webhook-эндпоинт `/telegram/webhook` |
 | `TELEGRAM_WEBHOOK_URL` | `telegram.webhook_url` | пусто | Опциональный HTTPS-адрес webhook. Если `TELEGRAM_WEBHOOK_SECRET` не задан, секрет вычисляется автоматически через HMAC-SHA256 от токена бота |
 | `TELEGRAM_WEBHOOK_SECRET` | `telegram.webhook_secret` | авто | Опциональный явный секрет webhook (`1..=256` символов `[A-Za-z0-9_-]`) |
-| `TELEGRAM_ADMIN_CACHE_TTL_SECS` | `telegram.admin_cache_ttl_secs` | `180` | TTL оперативного кэша прав администраторов (`0` отключает кэширование) |
+| `TELEGRAM_ADMIN_CACHE_TTL_SECS` | `telegram.admin_cache_ttl_secs` | `180` | TTL оперативного кэша прав администраторов (`0` отключает кэширование, максимум `3600`) |
 | `WEBAPP_BIND` | `webapp.bind` | `0.0.0.0:8080` | Адрес прослушивания HTTP-сервера Mini App внутри контейнера |
 | `WEBAPP_HOST_PORT` | (только Compose) | `18088` | Локальный loopback-порт на хосте (`127.0.0.1:${WEBAPP_HOST_PORT}:8080`) за Nginx/Caddy |
 | `WEBAPP_PUBLIC_URL` | `webapp.public_url` | пусто | Публичный HTTPS-домен Mini App (например `https://slovobot.example.com`) |

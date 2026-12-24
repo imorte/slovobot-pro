@@ -52,7 +52,7 @@ Try it · Reply `/q` to any memorable message (or `/q 3` to chain three messages
 
 - Five unique member votes (or one admin tap) save any `/q` quote straight into the group's sticker pack.
 - Supports glass and classic bubbles, Telegram partial quotes in an accent frame, admin badges, and Forum topic pills.
-- Renders polls, voice waveforms, video notes, documents, audio tracks, albums, custom emoji, and Twemoji.
+- Renders polls, voice waveforms, video notes, documents, audio tracks, albums, custom emoji, and Twemoji. Shows sticker and GIF previews, available public profile photos when the main avatar is hidden, and active Telegram Premium status emoji next to sender names.
 - Switch output with `/q i` (backdrop image), `/q t` (text only), or `/q nr` (no reply header), and check `/qtop` for most-used stickers.
 - Admins preview and switch styles in private `/settings` (or `/qsettings`) and manage group packs with `/qs`, `/qd`, `/qpos`, and `/qpack`.
 
