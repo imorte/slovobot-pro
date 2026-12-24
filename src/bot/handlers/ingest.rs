@@ -21,7 +21,7 @@ use crate::bot::quote_handler::enqueue_dm_forwarded_quote;
 #[cfg(any(feature = "reputation", feature = "fun", feature = "challenges"))]
 use crate::bot::telegram::EventNotice;
 #[cfg(feature = "reputation")]
-use crate::bot::telegram::append_rating_context;
+use crate::bot::telegram::{NoticeBlock, append_rating_context};
 use crate::bot::telegram::{
     chat_type_str, extract_forward_json, extract_media_info, extract_profanity_skip_ranges,
     extract_quote_entities, extract_special_card, is_forum_chat, is_group_chat,
@@ -44,7 +44,9 @@ use crate::features::profanity::analyze_profanity;
 #[cfg(feature = "challenges")]
 use crate::features::profanity::detect_profanity;
 #[cfg(feature = "reputation")]
-use crate::features::reputation::{format_rep_outcome, match_rep_emoji, match_rep_trigger};
+use crate::features::reputation::{
+    RatingNotice, RatingVote, format_rep_rejection, match_rep_emoji, match_rep_trigger,
+};
 use crate::features::text::extract_text_stats;
 #[cfg(feature = "challenges")]
 use crate::features::text::{escape_html, format_ru_duration};
@@ -638,40 +640,56 @@ async fn report_rating(
     if get_cached_rating_enabled(state, chat_id.0).await? {
         // Reputation notices never ping either participant via @mentions or Telegram replies.
         let target_label = user_display_name(target);
-        let giver = user_display_name(actor);
-        if let Some(mut text) = format_rep_outcome(&giver, &target_label, &outcome) {
-            if applied {
-                append_rating_context(
-                    &mut text,
-                    context.chat,
-                    context.rated_id,
-                    context.rated_text,
-                );
-                state.outbound.enqueue_aggregated_notice(
-                    bot,
-                    state,
-                    chat_id,
-                    thread_id,
-                    context.reply_to,
-                    EventNotice::Reputation,
-                    text,
-                    None,
-                    15,
-                    3,
-                    8,
-                    None,
-                );
-            } else {
-                state.outbound.enqueue_event_notice(
-                    bot,
-                    state,
-                    chat_id,
-                    thread_id,
-                    context.reply_to,
-                    EventNotice::ReputationRejected,
-                    text,
-                );
-            }
+        if let rep::RepChangeOutcome::Applied {
+            giver_balance,
+            target_balance,
+            delta,
+            self_cost,
+            ..
+        } = outcome
+        {
+            let mut context_html = String::new();
+            append_rating_context(
+                &mut context_html,
+                context.chat,
+                context.rated_id,
+                context.rated_text,
+            );
+            state.outbound.enqueue_aggregated_notice(
+                bot,
+                state,
+                chat_id,
+                thread_id,
+                context.reply_to,
+                EventNotice::Reputation,
+                NoticeBlock::Rating(RatingNotice {
+                    rated_id: context.rated_id.0,
+                    target: target_label,
+                    target_balance,
+                    votes: vec![RatingVote {
+                        giver: user_display_name(actor),
+                        giver_balance,
+                        delta,
+                        self_cost,
+                    }],
+                    context_html,
+                }),
+                None,
+                15,
+                3,
+                8,
+                None,
+            );
+        } else if let Some(text) = format_rep_rejection(&target_label, &outcome) {
+            state.outbound.enqueue_event_notice(
+                bot,
+                state,
+                chat_id,
+                thread_id,
+                context.reply_to,
+                EventNotice::ReputationRejected,
+                text,
+            );
         }
     }
     #[cfg(feature = "challenges")]

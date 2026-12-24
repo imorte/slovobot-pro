@@ -24,6 +24,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::bot::{AppBot, AppState};
 use crate::db::archive;
 use crate::error::AppResult;
+use crate::features::reputation::RatingNotice;
 use crate::features::text::escape_html;
 use crate::observability::Metrics;
 use crate::render::{PollOptionCard, QuoteEntity, QuoteEntityKind, QuoteSpecialCard};
@@ -1115,11 +1116,53 @@ pub async fn send_event_notice(
 pub struct AggregatedSlotState {
     pub message_id: i32,
     pub started_at: std::time::Instant,
-    pub lines: Vec<String>,
+    pub blocks: Vec<NoticeBlock>,
 }
 
-fn format_aggregated_slot_html(lines: &[String], footer: Option<&str>) -> String {
-    let mut html = lines.join("\n");
+/// One entry of an aggregated notice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoticeBlock {
+    Line(String),
+    Rating(RatingNotice),
+}
+
+impl From<String> for NoticeBlock {
+    fn from(line: String) -> Self {
+        Self::Line(line)
+    }
+}
+
+/// Append `block` as the newest entry. A repeated line moves to the end, and votes for a
+/// message that is already listed join its block.
+fn push_notice_block(blocks: &mut Vec<NoticeBlock>, mut block: NoticeBlock, max_lines: usize) {
+    let existing = blocks.iter().position(|old| match (old, &block) {
+        (NoticeBlock::Rating(old), NoticeBlock::Rating(new)) => old.rated_id == new.rated_id,
+        (old, new) => old == new,
+    });
+    if let Some(pos) = existing
+        && let NoticeBlock::Rating(old) = blocks.remove(pos)
+        && let NoticeBlock::Rating(new) = &mut block
+    {
+        new.votes.splice(0..0, old.votes);
+        // A reaction has no post text when the chat does not archive messages.
+        if !new.context_html.contains("<blockquote>") {
+            new.context_html = old.context_html;
+        }
+    }
+    blocks.push(block);
+    let excess = blocks.len().saturating_sub(max_lines);
+    blocks.drain(..excess);
+}
+
+fn format_aggregated_slot_html(blocks: &[NoticeBlock], footer: Option<&str>) -> String {
+    let mut html = blocks
+        .iter()
+        .map(|block| match block {
+            NoticeBlock::Line(line) => line.clone(),
+            NoticeBlock::Rating(notice) => notice.to_html(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     if let Some(footer) = footer
         && !footer.is_empty()
     {
@@ -1139,7 +1182,7 @@ pub(super) async fn send_or_edit_aggregated_notice(
     thread_id: Option<ThreadId>,
     trigger_msg_id: Option<MessageId>,
     kind: EventNotice,
-    line: String,
+    block: NoticeBlock,
     footer: Option<&str>,
     window_secs: u64,
     max_lines: usize,
@@ -1158,17 +1201,10 @@ pub(super) async fn send_or_edit_aggregated_notice(
             let near = trigger_msg_id
                 .is_none_or(|tid| tid.0.abs_diff(entry.message_id) <= max_id_gap.unsigned_abs());
             if fresh && near {
-                if let Some(pos) = entry.lines.iter().position(|l| *l == line) {
-                    entry.lines.remove(pos);
-                }
-                entry.lines.push(line.clone());
-                if entry.lines.len() > max_lines {
-                    let drain = entry.lines.len() - max_lines;
-                    entry.lines.drain(..drain);
-                }
+                push_notice_block(&mut entry.blocks, block.clone(), max_lines);
                 candidate = Some((
                     entry.message_id,
-                    format_aggregated_slot_html(&entry.lines, footer),
+                    format_aggregated_slot_html(&entry.blocks, footer),
                 ));
             }
         }
@@ -1229,8 +1265,8 @@ pub(super) async fn send_or_edit_aggregated_notice(
     }
 
     if !handled_via_edit {
-        let lines = vec![line];
-        let html = format_aggregated_slot_html(&lines, footer);
+        let blocks = vec![block];
+        let html = format_aggregated_slot_html(&blocks, footer);
         let sent =
             send_html_single(bot, &state.metrics, chat_id, thread_id, None, &html, false).await?;
         if sent.chat.is_group() || sent.chat.is_supergroup() {
@@ -1267,7 +1303,7 @@ pub(super) async fn send_or_edit_aggregated_notice(
                 AggregatedSlotState {
                     message_id: sent.id.0,
                     started_at: std::time::Instant::now(),
-                    lines,
+                    blocks,
                 },
             );
         }
