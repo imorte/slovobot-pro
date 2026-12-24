@@ -1089,6 +1089,11 @@ impl AppConfig {
     }
 
     pub fn validate_for_runtime(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.telegram.admin_cache_ttl_secs <= 3600,
+            "telegram.admin_cache_ttl_secs must be in 0..=3600, got {}",
+            self.telegram.admin_cache_ttl_secs
+        );
         if let Some(api_url) = self.telegram.api_url.as_deref() {
             validate_http_url("telegram.api_url", api_url)?;
         }

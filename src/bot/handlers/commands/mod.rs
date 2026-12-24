@@ -692,7 +692,6 @@ async fn run_command(
                 let curr = toxic::get_toxic_state(state.db.pool(), chat_id.0).await?;
                 let holder = curr.as_ref().and_then(|s| s.current_user_id);
                 let assigned_at = curr.as_ref().and_then(|s| s.assigned_at);
-                state.toxic_holders.insert(chat_id.0, holder);
                 let mut reply = match holder {
                     Some(uid) => {
                         let mention = match archive::get_user(state.db.pool(), uid).await? {
@@ -762,12 +761,14 @@ async fn run_command(
                 return Ok(());
             }
             let uid = user.id.0 as i64;
+            let now = Utc::now();
+            let outcome = nofuck::start_or_status(state.db.pool(), chat_id.0, uid, now).await?;
+            if matches!(outcome, ChallengeStartOutcome::Started { .. }) {
+                state.active_nofuck.insert((chat_id.0, uid));
+            }
             let (task_bot, task_state, task_msg) = (bot.clone(), state.clone(), msg.clone());
             spawn_heavy_command(state, cmd, chat_id.0, msg.id.0, started, async move {
                 let (bot, state, msg) = (&task_bot, &task_state, &task_msg);
-                let now = Utc::now();
-                let outcome = nofuck::start_or_status(state.db.pool(), chat_id.0, uid, now).await?;
-                state.active_nofuck.insert((chat_id.0, uid));
                 let board = nofuck::get_leaderboard(state.db.pool(), chat_id.0, 15).await?;
                 let header = match outcome {
                     ChallengeStartOutcome::Started { best_secs, .. } => {

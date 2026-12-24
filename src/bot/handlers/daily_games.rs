@@ -874,6 +874,7 @@ async fn deliver_roll_announcement(
                 true
             }
             Ok(Err(err)) => {
+                state.metrics.record_telegram_error(&err);
                 warn!(chat_id = chat_id.0, error = %err, "daily game reveal edit failed; sending separately");
                 false
             }
@@ -888,6 +889,59 @@ async fn deliver_roll_announcement(
     } else {
         false
     };
+    if reveal_edited && let Some(ref sent) = suspense_message {
+        if let Err(err) = crate::bot::telegram::schedule_content_message_cleanup(
+            bot,
+            state,
+            chat_id,
+            sent.id,
+            reply_to,
+            reply_to.or(Some(sent.id)),
+        )
+        .await
+        {
+            warn!(
+                chat_id = chat_id.0,
+                error_kind = err.kind_str(),
+                "could not schedule daily game reveal cleanup"
+            );
+        }
+    } else if !reveal_edited && suspense_message.is_some() {
+        // Re-fence the 30s reveal lease before falling back to a separate send so
+        // edit timeout + fallback + retry cannot exceed the original lease window.
+        match db_daily::renew_daily_roll_lease(
+            state.db.pool(),
+            chat_id.0,
+            kind,
+            record.roll_date,
+            lease_token,
+        )
+        .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                if let Some(mut task) = badge_task {
+                    task.abort();
+                }
+                warn!(
+                    chat_id = chat_id.0,
+                    game_kind = kind.as_db(),
+                    "daily game reveal lease lost before fallback send; aborting"
+                );
+                return Ok(false);
+            }
+            Err(err) => {
+                if let Some(mut task) = badge_task {
+                    task.abort();
+                }
+                state
+                    .metrics
+                    .record_handler_error(HandlerKind::OffloadedCommand, &err);
+                warn!(chat_id = chat_id.0, error = %err, "failed to renew daily roll lease before fallback send");
+                return Ok(false);
+            }
+        }
+    }
     let reveal_delivered = reveal_edited
         || match tokio::time::timeout(
             SEND_STEP_TIMEOUT,
@@ -1046,28 +1100,15 @@ async fn deliver_roll_announcement(
         }
     }
 
-    if let Some(sent) = suspense_message {
-        let cleanup_res = if reveal_edited {
-            crate::bot::telegram::schedule_content_message_cleanup(
-                bot,
-                state,
-                chat_id,
-                sent.id,
-                reply_to,
-                reply_to.or(Some(sent.id)),
-            )
-            .await
-            .map(|_| ())
-        } else {
-            schedule_chat_message_cleanup(bot, state, &sent).await
-        };
-        if let Err(err) = cleanup_res {
-            warn!(
-                chat_id = chat_id.0,
-                error_kind = err.kind_str(),
-                "could not schedule daily game suspense cleanup"
-            );
-        }
+    if !reveal_edited
+        && let Some(sent) = suspense_message
+        && let Err(err) = schedule_chat_message_cleanup(bot, state, &sent).await
+    {
+        warn!(
+            chat_id = chat_id.0,
+            error_kind = err.kind_str(),
+            "could not schedule daily game suspense cleanup"
+        );
     }
 
     // When both games ran concurrently and finished with the same winner, start rendering the
