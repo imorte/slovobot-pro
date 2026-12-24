@@ -5304,6 +5304,25 @@ async fn v1_6_miniapp_quiz_stats_auth_and_summary() {
         .to_owned();
     assert!(opt_text.contains("исключены"), "{opt_text}");
 
+    // Isolate the global joke buffer from concurrently running Telegram command tests.
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("CREATE TEMP TABLE anek_cache (LIKE anek_cache INCLUDING ALL)")
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with(ctx.pool().connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    ctx.state.db = Database::from_pool(pool);
+    let cooldowns = &mut Arc::make_mut(&mut ctx.state.cfg).cooldowns;
+    cooldowns.user_secs = 0;
+    cooldowns.global_secs = 0;
+
     // 2. Start real Axum Mini App router on ephemeral local port
     let bot_token = ctx.state.cfg.telegram.token.clone();
     let secret = ctx.state.cfg.webapp.effective_secret(&bot_token);
@@ -5376,6 +5395,47 @@ async fn v1_6_miniapp_quiz_stats_auth_and_summary() {
         .unwrap();
     assert_eq!(boot["chat_id"], GROUP);
     assert_eq!(boot["tab"], "hub");
+
+    let publish = || {
+        client
+            .post(format!("{base}/api/v1/chats/{GROUP}/publish"))
+            .header("Authorization", &auth_u1)
+            .json(&json!({ "action": "anek" }))
+            .send()
+    };
+    use slovobot_pro::db::anek::store_jokes;
+    store_jokes(ctx.pool(), "old", &[("Архив".to_owned(), None)])
+        .await
+        .unwrap();
+    ctx.mock.take_requests();
+    assert_eq!(publish().await.unwrap().status(), 404);
+    assert!(ctx.mock.requests("sendMessage").is_empty());
+
+    store_jokes(ctx.pool(), "random", &[("Раз < два".to_owned(), None)])
+        .await
+        .unwrap();
+    assert_eq!(publish().await.unwrap().status(), 200);
+    let joke_msg = only_request(&ctx.mock, "sendMessage");
+    assert_eq!(joke_msg.fields["chat_id"], GROUP);
+    assert_eq!(
+        joke_msg.fields["text"],
+        "😂 Раз &lt; два\n\n<i>По запросу Alice</i>"
+    );
+    let served: i32 =
+        sqlx::query_scalar("SELECT serve_count FROM anek_cache WHERE category = 'random'")
+            .fetch_one(ctx.pool())
+            .await
+            .unwrap();
+    assert_eq!(served, 1);
+
+    // A broken cache isn't an empty cache. Change only the connection-local table.
+    sqlx::query("ALTER TABLE pg_temp.anek_cache RENAME COLUMN body TO unavailable")
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+    ctx.mock.take_requests();
+    assert_eq!(publish().await.unwrap().status(), 500);
+    assert!(ctx.mock.requests("sendMessage").is_empty());
 
     // 3. Full 5-question Daily Quiz lifecycle + PNG card + 50/50 hint + leaderboard
     let mut sess: Value = client
