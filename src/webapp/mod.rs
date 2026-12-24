@@ -75,6 +75,7 @@ pub type WebhookSender =
 #[derive(Clone)]
 struct WebhookEndpointState {
     secret: Arc<Vec<u8>>,
+    metrics: Arc<crate::observability::Metrics>,
     tx: WebhookSender,
     seen_updates: moka::sync::Cache<u32, ()>,
 }
@@ -103,11 +104,12 @@ pub fn build_router_with_webhook(
             telemetry_middleware,
         ))
         .layer(axum::middleware::from_fn(security_headers_middleware))
-        .with_state(rt);
+        .with_state(Arc::clone(&rt));
 
     if let Some((secret, tx)) = webhook {
         let wh_state = WebhookEndpointState {
             secret: Arc::new(secret.into_bytes()),
+            metrics: Arc::clone(&rt.state.metrics),
             tx,
             seen_updates: moka::sync::Cache::builder()
                 .max_capacity(4096)
@@ -154,9 +156,14 @@ async fn telegram_webhook_handler(
     if wh.seen_updates.contains_key(&update.id.0) {
         return StatusCode::OK;
     }
-    match wh.tx.try_send(Ok(update.clone())) {
+    // A busy dispatcher may not poll the stream (and close its receiver) immediately.
+    if !wh.metrics.is_ready() {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+    let id = update.id.0;
+    match wh.tx.try_send(Ok(update)) {
         Ok(()) => {
-            wh.seen_updates.insert(update.id.0, ());
+            wh.seen_updates.insert(id, ());
             StatusCode::OK
         }
         Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => StatusCode::SERVICE_UNAVAILABLE,

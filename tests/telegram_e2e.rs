@@ -5752,6 +5752,7 @@ async fn v1_7_tag_votes_taboo_inline_and_webhook() {
 
     // 4. Webhook secret validation (403 on wrong secret, 200 on valid secret) + Mini App categories API.
     let (wh_tx, mut wh_rx) = tokio::sync::mpsc::channel(8);
+    ctx.state.metrics.set_ready(true);
     let rt = Arc::new(WebAppRuntime::new(
         ctx.bot.clone(),
         ctx.state.clone(),
@@ -5791,6 +5792,22 @@ async fn v1_7_tag_votes_taboo_inline_and_webhook() {
         .unwrap();
     assert_eq!(r_ok.status(), 200);
     assert!(wh_rx.try_recv().is_ok());
+
+    // The dispatcher may still be busy with an earlier update, with the channel open.
+    ctx.state.metrics.mark_shutting_down();
+    let mut next = sample_update.clone();
+    next["update_id"] = json!(999_002);
+    for (update, expected) in [(&sample_update, 200), (&next, 503)] {
+        let response = client
+            .post(format!("http://{addr}/telegram/webhook"))
+            .header("X-Telegram-Bot-Api-Secret-Token", "super_secret_v17")
+            .json(update)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+    assert!(wh_rx.is_empty());
 
     let bot_token = ctx.state.cfg.telegram.token.clone();
     let now_s = chrono::Utc::now().timestamp().to_string();
