@@ -1289,6 +1289,56 @@ async fn successful_votes_quote_or_link_the_rated_post_without_pinging_the_voter
 }
 
 #[tokio::test]
+async fn votes_for_the_same_post_share_one_notice_and_quote() {
+    const GROUP: i64 = -1001234567184;
+    const TARGET: i64 = 880085;
+    const VOTERS: [i64; 3] = [880086, 880087, 880088];
+    let Some(ctx) = TestContext::new(&[GROUP], &[TARGET, VOTERS[0], VOTERS[1], VOTERS[2]]).await
+    else {
+        return;
+    };
+    let first = message(GROUP, 1, TARGET, "Первый пост");
+    let second = message(GROUP, 2, TARGET, "Второй пост");
+    ctx.send(first.clone()).await;
+    ctx.send(second.clone()).await;
+    ctx.mock.take_requests();
+    ctx.mock
+        .enqueue_ok("sendMessage", message(GROUP, 12, TARGET, "notice"));
+    // The vote for another post in between must not split the votes for the first one.
+    for (id, voter, post) in [(10, VOTERS[0], &first), (11, VOTERS[1], &second)] {
+        ctx.send(reply(message(GROUP, id, voter, "+"), post.clone()))
+            .await;
+    }
+    // Without an archived text the reaction brings no quote and must keep the existing one.
+    sqlx::query("UPDATE messages SET text = NULL WHERE chat_id = $1")
+        .bind(GROUP)
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+    let update: Update = serde_json::from_str(
+        &json!({"update_id": 1, "message_reaction": {
+            "chat": first["chat"], "message_id": 1, "user": user(VOTERS[2]), "date": 1_767_100_000,
+            "old_reaction": [], "new_reaction": [{"type": "emoji", "emoji": "👍"}]
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let teloxide::types::UpdateKind::MessageReaction(reaction) = update.kind else {
+        panic!("expected a reaction");
+    };
+    handle_message_reaction(ctx.bot.clone(), reaction, ctx.state.clone())
+        .await
+        .unwrap();
+    ctx.state.outbound.drain().await;
+    assert_eq!(ctx.mock.requests("sendMessage").len(), 1);
+    let edits = ctx.mock.requests("editMessageText");
+    let text = edits.last().unwrap().fields["text"].as_str().unwrap();
+    assert_eq!(text.matches("Первый пост").count(), 1, "{text}");
+    assert_eq!(text.matches("Второй пост").count(), 1, "{text}");
+    assert_eq!(text.matches("повысили репутацию").count(), 1, "{text}");
+}
+
+#[tokio::test]
 async fn native_reactions_apply_configured_reputation_only_once() {
     const GROUP: i64 = -1008880146;
     const AUTHOR: i64 = 880048;

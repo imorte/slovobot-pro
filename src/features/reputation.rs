@@ -296,13 +296,104 @@ pub fn format_triggers_message(triggers: &ChatRepTriggers, updated_banner: bool)
     )
 }
 
-pub fn format_rep_outcome(
-    giver_label: &str,
-    target_label: &str,
-    outcome: &RepChangeOutcome,
-) -> Option<String> {
+/// One applied vote inside a [`RatingNotice`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RatingVote {
+    pub giver: String,
+    pub giver_balance: i64,
+    pub delta: i32,
+    pub self_cost: i32,
+}
+
+/// Every applied vote for one rated message, shown above a single quote of that message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RatingNotice {
+    pub rated_id: i32,
+    pub target: String,
+    /// Balance after the latest vote.
+    pub target_balance: i64,
+    pub votes: Vec<RatingVote>,
+    /// Ready HTML with the quote and link, starting with a line break unless empty.
+    pub context_html: String,
+}
+
+impl RatingNotice {
+    /// Voters who gave the same score share one sentence; other scores get their own.
+    pub fn to_html(&self) -> String {
+        let mut groups: Vec<Vec<&RatingVote>> = Vec::new();
+        for vote in &self.votes {
+            match groups.iter_mut().find(|g| g[0].delta == vote.delta) {
+                Some(group) => group.push(vote),
+                None => groups.push(vec![vote]),
+            }
+        }
+        let sentences: Vec<String> = groups.iter().map(|g| self.format_group(g)).collect();
+        format!("{}{}", sentences.join("\n"), self.context_html)
+    }
+
+    fn format_group(&self, votes: &[&RatingVote]) -> String {
+        let RatingVote {
+            giver_balance,
+            delta,
+            self_cost,
+            ..
+        } = votes[0];
+        let several = votes.len() > 1;
+        let names: Vec<String> = votes
+            .iter()
+            .map(|v| format!("{} ({})", escape_html(&v.giver), v.giver_balance))
+            .collect();
+        let givers = match names.split_last() {
+            Some((last, rest)) if several => format!("{} и {last}", rest.join(", ")),
+            _ => names.concat(),
+        };
+        let raised = if several {
+            "повысили"
+        } else {
+            "повысил"
+        };
+        let target = escape_html(&self.target);
+        let target_balance = self.target_balance;
+        if *delta == 1 {
+            return format!("{givers} {raised} репутацию {target} ({target_balance})");
+        }
+        let points = i64::from(delta.unsigned_abs());
+        // "сняли по 1 очку" takes the dative.
+        let one = if several && *delta < 0 {
+            "очку"
+        } else {
+            "очко"
+        };
+        let unit = plural_ru(points, one, "очка", "очков");
+        let mut text = if *delta > 0 {
+            let each = if several { " каждый" } else { "" };
+            format!(
+                "{givers} {raised} репутацию «{target}» ({target_balance}) на {points} {unit}{each}."
+            )
+        } else {
+            let took = if several {
+                "сняли по"
+            } else {
+                "снял"
+            };
+            format!("{givers} {took} {points} {unit} у «{target}» ({target_balance}).")
+        };
+        if *self_cost > 0 {
+            let unit = plural_ru(i64::from(*self_cost), "очко", "очка", "очков");
+            text.push_str(&if several {
+                format!(" Списано по {self_cost} {unit}.")
+            } else {
+                format!(" Списано {self_cost} {unit}, осталось {giver_balance}.")
+            });
+        }
+        text
+    }
+}
+
+/// Explain why a vote was not counted. Applied votes are shown by [`RatingNotice`].
+pub fn format_rep_rejection(target_label: &str, outcome: &RepChangeOutcome) -> Option<String> {
     match outcome {
-        RepChangeOutcome::Ignored => None,
+        RepChangeOutcome::Ignored | RepChangeOutcome::Applied { .. } => None,
         RepChangeOutcome::TargetBelowZero { target_balance } => {
             let target = escape_html(target_label);
             if *target_balance <= 0 {
@@ -313,39 +404,6 @@ pub fn format_rep_outcome(
                     "У {target} только {target_balance} {unit}, в минус увести нельзя."
                 ))
             }
-        }
-        RepChangeOutcome::Applied {
-            giver_balance,
-            target_balance,
-            delta,
-            self_cost,
-            ..
-        } => {
-            let giver = escape_html(giver_label);
-            let target = escape_html(target_label);
-            if *delta == 1 {
-                return Some(format!(
-                    "{giver} ({giver_balance}) повысил репутацию {target} ({target_balance})"
-                ));
-            }
-            let points = i64::from(delta.unsigned_abs());
-            let unit = plural_ru(points, "очко", "очка", "очков");
-            let mut reply = if *delta > 0 {
-                format!(
-                    "{giver} ({giver_balance}) повысил репутацию «{target}» ({target_balance}) на {points} {unit}."
-                )
-            } else {
-                format!(
-                    "{giver} ({giver_balance}) снял {points} {unit} у «{target}» ({target_balance})."
-                )
-            };
-            if *self_cost > 0 {
-                let unit = plural_ru(i64::from(*self_cost), "очко", "очка", "очков");
-                reply.push_str(&format!(
-                    " Списано {self_cost} {unit}, осталось {giver_balance}."
-                ));
-            }
-            Some(reply)
         }
         RepChangeOutcome::Cooldown { remaining_secs } => Some(format!(
             "Следующая оценка через {}.",
@@ -413,8 +471,7 @@ mod tests {
             assert_eq!(match_rep_trigger(ignored, &t, 10), None, "{ignored}");
         }
         assert_eq!(
-            format_rep_outcome(
-                "Алиса",
+            format_rep_rejection(
                 "Боб",
                 &RepChangeOutcome::TargetBelowZero { target_balance: 0 }
             )
@@ -422,8 +479,7 @@ mod tests {
             Some("У Боб уже 0 репутации, ниже некуда.")
         );
         assert_eq!(
-            format_rep_outcome(
-                "Алиса",
+            format_rep_rejection(
                 "Боб",
                 &RepChangeOutcome::TargetBelowZero { target_balance: 2 }
             )
@@ -440,8 +496,45 @@ mod tests {
     #[test]
     fn formats_already_voted_outcome() {
         assert_eq!(
-            format_rep_outcome("Алиса", "Боб", &RepChangeOutcome::AlreadyVoted).as_deref(),
+            format_rep_rejection("Боб", &RepChangeOutcome::AlreadyVoted).as_deref(),
             Some("Вы уже оценивали это сообщение.")
+        );
+    }
+
+    #[test]
+    fn groups_votes_for_one_message_by_score() {
+        let vote = |giver: &str, giver_balance, delta, self_cost| RatingVote {
+            giver: giver.into(),
+            giver_balance,
+            delta,
+            self_cost,
+        };
+        let mut notice = RatingNotice {
+            rated_id: 1,
+            target: "Боб".into(),
+            target_balance: 297,
+            votes: vec![vote("Аня", 376, 1, 0), vote("Вова", 432, 1, 0)],
+            context_html: "\n<blockquote>пост</blockquote>".into(),
+        };
+        assert_eq!(
+            notice.to_html(),
+            "Аня (376) и Вова (432) повысили репутацию Боб (297)\n<blockquote>пост</blockquote>"
+        );
+
+        notice.votes.extend([
+            vote("Гена", 5, -1, 0),
+            vote("Даша", 9, 1, 0),
+            vote("Ева", 7, 3, 3),
+            vote("Женя", 8, 3, 3),
+            vote("Зоя", 6, -1, 0),
+        ]);
+        notice.target_balance = 303;
+        assert_eq!(
+            notice.to_html(),
+            "Аня (376), Вова (432) и Даша (9) повысили репутацию Боб (303)\n\
+             Гена (5) и Зоя (6) сняли по 1 очку у «Боб» (303).\n\
+             Ева (7) и Женя (8) повысили репутацию «Боб» (303) на 3 очка каждый. Списано по 3 очка.\n\
+             <blockquote>пост</blockquote>"
         );
     }
 
