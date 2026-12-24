@@ -3947,6 +3947,7 @@ async fn daily_games_full_lifecycle_e2e() {
     );
 
     // Valid dismissal: USER_C hides their own invite carrying the dg:eph_hide:{USER_C} markup.
+    ctx.mock.enqueue_ok("deleteEphemeralMessage", json!(true));
     ctx.mock.take_requests();
     ctx.callback(
         "eph_hide_user_c",
@@ -3968,16 +3969,18 @@ async fn daily_games_full_lifecycle_e2e() {
     .await;
     ctx.drain().await;
     let hide_reqs = ctx.mock.take_requests();
-    let deleted = hide_reqs
+    let eph_deleted = hide_reqs
         .iter()
-        .filter(|r| {
-            let m = r.method.to_ascii_lowercase();
-            m == "deletemessage" || m == "deleteephemeralmessage"
-        })
+        .filter(|r| r.method.eq_ignore_ascii_case("deleteephemeralmessage"))
+        .count();
+    let regular_deleted = hide_reqs
+        .iter()
+        .filter(|r| r.method.eq_ignore_ascii_case("deletemessage"))
         .count();
     assert_eq!(
-        deleted, 1,
-        "valid dg:eph_hide must delete exactly one invite message"
+        (eph_deleted, regular_deleted),
+        (1, 0),
+        "valid dg:eph_hide must delete exactly one ephemeral invite message without regular fallback"
     );
 
     // 4. /human works independently on the exact same day.
