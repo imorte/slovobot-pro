@@ -1750,7 +1750,7 @@ pub async fn handle_share_callback(
         let Some(body) = saved else {
             let _ = bot
                 .answer_callback_query(q.id.clone())
-                .text("Сводка удалена или обновлена. Вызовите /summary ещё раз.")
+                .text("Сводка удалена или обновлена. Вызовите /summary еще раз.")
                 .show_alert(true)
                 .await;
             return Ok(());
