@@ -41,6 +41,33 @@ pub enum CachedImageLookup {
     Miss,
 }
 
+/// Снимок публичного профиля пользователя через raw `getChat`: публичное фото
+/// (fallback, когда основная аватарка закрыта «только для контактов»/«никто»)
+/// и активный Premium-статус. Кэшируется в `AssetCache` с коалесцингом;
+/// временная ошибка fetch не кэшируется.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedUserChatProfile {
+    pub photo_big_file_id: Option<String>,
+    pub photo_small_file_id: Option<String>,
+    pub emoji_status_id: Option<String>,
+    pub emoji_status_expires_at: Option<i64>,
+}
+
+impl CachedUserChatProfile {
+    /// Активный emoji-статус или `None`, когда он отсутствует/пустой либо
+    /// expiration-время задано и уже прошло (`0 < exp <= now_unix`).
+    pub fn active_emoji_status_id(&self, now_unix: i64) -> Option<&str> {
+        let id = self.emoji_status_id.as_deref().filter(|s| !s.is_empty())?;
+        if let Some(exp) = self.emoji_status_expires_at
+            && exp > 0
+            && exp <= now_unix
+        {
+            return None;
+        }
+        Some(id)
+    }
+}
+
 /// Decode an untrusted image buffer with strict dimension and allocation limits
 /// to prevent PNG/WebP decompression bombs from OOM-killing the container.
 pub fn decode_rgba_bounded(bytes: &[u8]) -> Option<RgbaImage> {
@@ -147,12 +174,21 @@ async fn decode_and_cap(
     .flatten()
 }
 
+fn safe_asset_id(id: &str) -> String {
+    id.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect()
+}
+
 #[derive(Clone)]
 pub struct AssetCache {
     cache_dir: PathBuf,
     twemoji_base_url: String,
     http: reqwest::Client,
     ram_images: Cache<String, Option<Arc<RgbaImage>>>,
+    user_chat_profiles: Cache<i64, Option<CachedUserChatProfile>>,
+    cemoji_repaint: Cache<String, bool>,
+    cemoji_fallbacks: Cache<String, Option<Arc<RgbaImage>>>,
     offline_twemoji: bool,
     metrics: Weak<Metrics>,
 }
@@ -172,11 +208,26 @@ impl AssetCache {
             })
             .time_to_live(Duration::from_secs(3600))
             .build();
+        let user_chat_profiles = Cache::builder()
+            .max_capacity(8_192)
+            .time_to_live(Duration::from_secs(600))
+            .build();
+        let cemoji_repaint = Cache::builder()
+            .max_capacity(4_096)
+            .time_to_live(Duration::from_secs(3600))
+            .build();
+        let cemoji_fallbacks = Cache::builder()
+            .max_capacity(2_048)
+            .time_to_live(Duration::from_secs(1800))
+            .build();
         Self {
             cache_dir,
             twemoji_base_url: twemoji_base_url.trim_end_matches('/').to_owned(),
             http,
             ram_images,
+            user_chat_profiles,
+            cemoji_repaint,
+            cemoji_fallbacks,
             offline_twemoji,
             metrics: Weak::new(),
         }
@@ -375,10 +426,7 @@ impl AssetCache {
         id: &str,
         max_edge: Option<u32>,
     ) -> CachedImageLookup {
-        let safe_id: String = id
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-            .collect();
+        let safe_id = safe_asset_id(id);
         if safe_id.is_empty() {
             return CachedImageLookup::Miss;
         }
@@ -420,10 +468,7 @@ impl AssetCache {
     }
 
     pub async fn put_negative_ram(&self, subdir: &str, id: &str) {
-        let safe_id: String = id
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-            .collect();
+        let safe_id = safe_asset_id(id);
         if safe_id.is_empty() {
             return;
         }
@@ -441,10 +486,7 @@ impl AssetCache {
         raw_bytes: Vec<u8>,
         max_edge: Option<u32>,
     ) -> Option<Arc<RgbaImage>> {
-        let safe_id: String = id
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-            .collect();
+        let safe_id = safe_asset_id(id);
         let disk_bytes = if safe_id.is_empty() {
             None
         } else {
@@ -461,6 +503,138 @@ impl AssetCache {
             self.ram_images.insert(key, Some(Arc::clone(&img))).await;
         }
         Some(img)
+    }
+
+    /// Коалесцирующий fetch публичного `getChat`-профиля пользователя.
+    /// Внешний `Some(..)` это детерминированный ответ: найден профиль
+    /// `Some(Some(profile))` или не найден `Some(None)`, и он кэшируется.
+    /// `None` это временная ошибка, она НЕ кэшируется.
+    pub async fn get_or_fetch_user_chat_profile<F, Fut>(
+        &self,
+        user_id: i64,
+        fetch: F,
+    ) -> Option<Option<CachedUserChatProfile>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Option<Option<CachedUserChatProfile>>>,
+    {
+        self.user_chat_profiles
+            .optionally_get_with(user_id, async move { fetch().await })
+            .await
+    }
+
+    /// 3-state lookup: `Some(true)`/`Some(false)` из RAM-кэша или файла маркера
+    /// `{cache_dir}/cemoji/{safe_id}.repaint` (`"1"`/`"0"`). `None` означает, что
+    /// маркер отсутствует (старый кэш до фикса) или поврежден, и НЕ кэшируется.
+    #[cfg_attr(not(feature = "quotes"), allow(dead_code))]
+    pub async fn lookup_cemoji_needs_repainting(&self, id: &str) -> Option<bool> {
+        let safe_id = safe_asset_id(id);
+        if safe_id.is_empty() {
+            return None;
+        }
+        if let Some(needs) = self.cemoji_repaint.get(&safe_id).await {
+            return Some(needs);
+        }
+        let marker = self
+            .cache_dir
+            .join("cemoji")
+            .join(format!("{safe_id}.repaint"));
+        match tokio::fs::read_to_string(&marker).await {
+            Ok(s) if s.trim() == "1" => {
+                self.cemoji_repaint.insert(safe_id, true).await;
+                Some(true)
+            }
+            Ok(s) if s.trim() == "0" => {
+                self.cemoji_repaint.insert(safe_id, false).await;
+                Some(false)
+            }
+            _ => None,
+        }
+    }
+
+    /// Всегда записывает маркер (`"1"` или `"0"`) и обновляет RAM-кэш.
+    /// Вызывать СТРОГО до `put_cached_raw_image`, чтобы исключить гонку (F2).
+    #[cfg_attr(not(feature = "quotes"), allow(dead_code))]
+    pub async fn put_cemoji_needs_repainting(&self, id: &str, needs_repainting: bool) {
+        let safe_id = safe_asset_id(id);
+        if safe_id.is_empty() {
+            return;
+        }
+        let marker = self
+            .cache_dir
+            .join("cemoji")
+            .join(format!("{safe_id}.repaint"));
+        write_cache_file(&marker, if needs_repainting { b"1" } else { b"0" }).await;
+        self.cemoji_repaint.insert(safe_id, needs_repainting).await;
+    }
+
+    /// F6: кэш fallback-решений для кастом-эмодзи.
+    /// Внешнее `None` это «решения нет», `Some(None)` это «постоянно недоступен».
+    #[cfg_attr(not(feature = "quotes"), allow(dead_code))]
+    pub async fn lookup_cemoji_fallback(&self, id: &str) -> Option<Option<Arc<RgbaImage>>> {
+        let safe_id = safe_asset_id(id);
+        if safe_id.is_empty() {
+            return None;
+        }
+        self.cemoji_fallbacks.get(&safe_id).await
+    }
+
+    /// F6: фиксирует fallback-решение для `id` (`None` это «постоянно недоступен»).
+    #[cfg_attr(not(feature = "quotes"), allow(dead_code))]
+    pub async fn put_cemoji_fallback(&self, id: &str, fallback: Option<Arc<RgbaImage>>) {
+        let safe_id = safe_asset_id(id);
+        if safe_id.is_empty() {
+            return;
+        }
+        self.cemoji_fallbacks.insert(safe_id, fallback).await;
+    }
+
+    /// F6: декодирует байты кастом-эмодзи, кладет маркер `.repaint`, `.img` и RAM-ключ.
+    /// Если байты битые, не пишет ни маркер, ни `.img` и возвращает `None`.
+    #[cfg_attr(not(feature = "quotes"), allow(dead_code))]
+    pub async fn put_cached_cemoji_image(
+        &self,
+        id: &str,
+        raw_bytes: Vec<u8>,
+        max_edge: Option<u32>,
+        needs_repainting: bool,
+    ) -> Option<Arc<RgbaImage>> {
+        let safe_id = safe_asset_id(id);
+        let disk_bytes = if safe_id.is_empty() {
+            None
+        } else {
+            Some(raw_bytes.clone())
+        };
+        let metrics_ref = self.metrics.upgrade();
+        let img = Arc::new(
+            decode_and_cap_rgba_with_metrics(raw_bytes, max_edge, metrics_ref.as_deref()).await?,
+        );
+        if !safe_id.is_empty() {
+            // F2: маркер СТРОГО до картинки, иначе параллельный читатель
+            // увидит Hit без флага.
+            self.put_cemoji_needs_repainting(&safe_id, needs_repainting)
+                .await;
+            if let Some(bytes) = disk_bytes {
+                let path = self.cache_dir.join("cemoji").join(format!("{safe_id}.img"));
+                write_cache_file(&path, &bytes).await;
+            }
+            let key = format!("cemoji:{safe_id}");
+            self.ram_images.insert(key, Some(Arc::clone(&img))).await;
+            // F6: свежая картинка сбрасывает старое fallback-решение.
+            self.cemoji_fallbacks.invalidate(&safe_id).await;
+        }
+        Some(img)
+    }
+
+    /// True, когда Twemoji для графемы уже известно как постоянно недоступный.
+    #[cfg_attr(not(feature = "quotes"), allow(dead_code))]
+    pub async fn is_twemoji_permanently_unavailable(&self, grapheme: &str) -> bool {
+        let hex_key = grapheme_to_twemoji_hex(grapheme);
+        hex_key.is_empty()
+            || matches!(
+                self.ram_images.get(&format!("twemoji:{hex_key}")).await,
+                Some(None)
+            )
     }
 }
 
@@ -555,6 +729,55 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert_eq!(cache.prune_stale_disk_files(Duration::ZERO).await, 1);
         assert!(!file.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cemoji_repaint_marker_is_three_state_and_persists() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!(
+                "test_cemoji_repaint_{}_{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+        let cache = AssetCache::new(
+            dir.clone(),
+            "https://example.invalid".to_owned(),
+            reqwest::Client::new(),
+        );
+        cache.ensure_dirs().unwrap();
+
+        // Маркера нет -> None (старый кэш до фикса).
+        assert_eq!(cache.lookup_cemoji_needs_repainting("5368324").await, None);
+
+        // put(true) -> свежий AssetCache видит Some(true).
+        cache.put_cemoji_needs_repainting("5368324", true).await;
+        let fresh_true = AssetCache::new(
+            dir.clone(),
+            "https://example.invalid".to_owned(),
+            reqwest::Client::new(),
+        );
+        assert_eq!(
+            fresh_true.lookup_cemoji_needs_repainting("5368324").await,
+            Some(true)
+        );
+
+        // put(false) -> свежий AssetCache видит Some(false).
+        cache.put_cemoji_needs_repainting("5368324", false).await;
+        let fresh_false = AssetCache::new(
+            dir.clone(),
+            "https://example.invalid".to_owned(),
+            reqwest::Client::new(),
+        );
+        assert_eq!(
+            fresh_false.lookup_cemoji_needs_repainting("5368324").await,
+            Some(false)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

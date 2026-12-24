@@ -18,6 +18,7 @@ use cosmic_text::{
 use fast_image_resize::{FilterType as FirFilterType, ResizeAlg};
 use image::RgbaImage;
 use tiny_skia::{FillRule, Mask, Paint, Pixmap, PixmapPaint, Stroke, Transform};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::error::{AppError, AppResult};
 use crate::render::cards::{compose_album_collage, paint_backdrop, rounded_rect_path};
@@ -50,6 +51,24 @@ pub fn author_color_rgb(sender_id: i64) -> (u8, u8, u8) {
     let mixed = (sender_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56;
     let idx = (mixed as usize) % AUTHOR_PALETTE.len();
     AUTHOR_PALETTE[idx]
+}
+
+/// Перекрашивает адаптивную (альфа-масочную) кастом-эмодзи в плоский RGB-тон.
+/// Для полностью непрозрачных изображений (JPEG-превью) возвращает `None`:
+/// их перекраска уничтожила бы картинку, вызывающий оставляет оригинал.
+fn repaint_if_alpha_mask(img: &RgbaImage, rgb: Rgb) -> Option<RgbaImage> {
+    if !img.pixels().any(|p| p.0[3] < 250) {
+        return None;
+    }
+    let mut out = img.clone();
+    for px in out.pixels_mut() {
+        if px.0[3] > 0 {
+            px.0[0] = rgb.0;
+            px.0[1] = rgb.1;
+            px.0[2] = rgb.2;
+        }
+    }
+    Some(out)
 }
 
 struct RenderWorker {
@@ -143,6 +162,9 @@ struct PreparedBubble<'a> {
     header_buf: Option<Buffer>,
     badge_buf: Option<Buffer>,
     badge_w: f32,
+    header_name_w: f32,
+    status_sz: f32,
+    status_gap: f32,
     reply_author_buf: Option<Buffer>,
     reply_text_buf: Option<Buffer>,
     reply_h: f32,
@@ -257,6 +279,9 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
                 header_buf: None,
                 badge_buf: None,
                 badge_w: 0.0,
+                header_name_w: 0.0,
+                status_sz: 0.0,
+                status_gap: 0.0,
                 reply_author_buf: None,
                 reply_text_buf: None,
                 reply_h: 0.0,
@@ -323,8 +348,10 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
             (None, 0.0)
         };
 
-        // 1. Author header + optional role badge
-        let (header_buf, badge_buf, badge_w) = if is_first {
+        // 1. Author header + optional role badge (+ Premium emoji status icon)
+        let mut status_sz = 0.0f32;
+        let mut status_gap = 0.0f32;
+        let (header_buf, badge_buf, badge_w, header_name_w) = if is_first {
             let (badge_buf, bw) = if job.show_role_badge {
                 if let Some(badge) = msg.role_badge.as_deref().filter(|b| !b.trim().is_empty()) {
                     let mut b =
@@ -347,15 +374,29 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
             };
 
             let (ar, ag, ab) = author_color_rgb(msg.sender_id);
+            let header_color = CtColor::rgba(ar, ag, ab, 255);
             let mut hb = Buffer::new(font_system, Metrics::new(header_font_size, header_line_h));
             hb.set_wrap(Wrap::None);
-            let max_name_w =
-                (max_content_w - bw - if bw > 0.0 { 10.0 * s } else { 0.0 }).max(40.0 * s);
+
+            if msg.emoji_status.is_some() {
+                status_sz = (16.0 * s).round().max(10.0);
+                status_gap = (4.0 * s).round();
+            }
+            let status_extra = status_gap + status_sz;
+            let badge_extra = if bw > 0.0 { 10.0 * s + bw } else { 0.0 };
+            let max_name_w = (max_content_w - badge_extra - status_extra).max(40.0 * s);
+
             hb.set_size(Some(max_name_w), Some(header_line_h * 1.2));
+            let default_attrs = Attrs::new()
+                .family(Family::Name("Noto Sans"))
+                .weight(Weight::SEMIBOLD)
+                .color(header_color);
+
+            let assets_base = inline_assets.len();
             let name_spans = build_plain_emoji_spans(
                 &msg.sender_name,
                 STYLE_BOLD,
-                CtColor::rgba(ar, ag, ab, 255),
+                header_color,
                 &job.twemoji_map,
                 &mut inline_assets,
             );
@@ -365,19 +406,69 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
                     (txt.as_str(), attrs_from_style(*style, *color, *asset_idx))
                 })
                 .collect();
-            let default_attrs = Attrs::new()
-                .family(Family::Name("Noto Sans"))
-                .weight(Weight::SEMIBOLD)
-                .color(CtColor::rgba(ar, ag, ab, 255));
-            hb.set_rich_text(rich_refs, &default_attrs, Shaping::Advanced, None);
+            hb.set_rich_text(
+                rich_refs,
+                &default_attrs,
+                Shaping::Advanced,
+                Some(cosmic_text::Align::Left),
+            );
             hb.shape_until_scroll(font_system, false);
-            let nw = measure_buffer_width(&hb);
-            let row_w = nw + if bw > 0.0 { 10.0 * s + bw } else { 0.0 };
+            let mut nw = measure_buffer_width(&hb);
+
+            if nw > max_name_w {
+                // Имя шире строки: режем по графемам с '…'. Ассеты каждой
+                // черновой версии срезаются truncate-ом до следующей итерации,
+                // поэтому в inline_assets попадают только индексы финальной
+                // версии (индексы span-ов остаются валидными).
+                let graphemes: Vec<&str> = msg.sender_name.graphemes(true).collect();
+                let mut keep = graphemes.len();
+                while keep > 0 {
+                    keep -= 1;
+                    inline_assets.truncate(assets_base);
+                    let mut cand = String::new();
+                    for g in &graphemes[..keep] {
+                        cand.push_str(g);
+                    }
+                    cand.push('…');
+                    let cand_spans = build_plain_emoji_spans(
+                        &cand,
+                        STYLE_BOLD,
+                        header_color,
+                        &job.twemoji_map,
+                        &mut inline_assets,
+                    );
+                    let cand_refs: Vec<(&str, Attrs<'_>)> = cand_spans
+                        .iter()
+                        .map(|(txt, style, color, asset_idx)| {
+                            (txt.as_str(), attrs_from_style(*style, *color, *asset_idx))
+                        })
+                        .collect();
+                    let mut tb =
+                        Buffer::new(font_system, Metrics::new(header_font_size, header_line_h));
+                    tb.set_wrap(Wrap::None);
+                    tb.set_size(Some(max_name_w), Some(header_line_h * 1.2));
+                    tb.set_rich_text(
+                        cand_refs,
+                        &default_attrs,
+                        Shaping::Advanced,
+                        Some(cosmic_text::Align::Left),
+                    );
+                    tb.shape_until_scroll(font_system, false);
+                    let cw = measure_buffer_width(&tb);
+                    if cw <= max_name_w || keep <= 1 {
+                        hb = tb;
+                        nw = cw;
+                        break;
+                    }
+                }
+            }
+
+            let row_w = nw + status_extra + badge_extra;
             content_w = content_w.max(row_w);
             content_h += header_line_h + 1.5 * s;
-            (Some(hb), badge_buf, bw)
+            (Some(hb), badge_buf, bw, nw)
         } else {
-            (None, None, 0.0)
+            (None, None, 0.0, 0.0)
         };
 
         // 2. Reply preview bar (/q r)
@@ -623,6 +714,9 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
             header_buf,
             badge_buf,
             badge_w,
+            header_name_w,
+            status_sz,
+            status_gap,
             reply_author_buf,
             reply_text_buf,
             reply_h,
@@ -834,6 +928,39 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
                 &pb.inline_assets,
                 &mut emoji_pixmap_cache,
             );
+
+            // Premium emoji status: иконка справа от имени, по вертикали
+            // центрована в строке заголовка. max_name_w уже вычел
+            // badge_extra и status_extra, поэтому на плашку роли иконка
+            // не заезжает.
+            if let Some(ref status) = pb.input.emoji_status {
+                let target_sz = pb.status_sz.round().max(8.0) as u32;
+                if let Ok(resized) = resize_rgba(
+                    &status.image,
+                    None,
+                    target_sz,
+                    target_sz,
+                    ResizeAlg::Convolution(FirFilterType::CatmullRom),
+                ) {
+                    let status_img = if status.needs_repainting {
+                        repaint_if_alpha_mask(&resized, accent).unwrap_or(resized)
+                    } else {
+                        resized
+                    };
+                    if let Some(status_pm) = straight_rgba_to_pixmap(&status_img) {
+                        let sx = (cx + pb.header_name_w + pb.status_gap).round() as i32;
+                        let sy = (cy + (header_line_h - pb.status_sz) * 0.5).round() as i32;
+                        pixmap.draw_pixmap(
+                            sx,
+                            sy,
+                            status_pm.as_ref(),
+                            &PixmapPaint::default(),
+                            Transform::identity(),
+                            None,
+                        );
+                    }
+                }
+            }
 
             if let Some(ref badge_b) = pb.badge_buf {
                 let pill_w = pb.badge_w;

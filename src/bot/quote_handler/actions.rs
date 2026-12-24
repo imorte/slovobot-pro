@@ -6,8 +6,12 @@
 //! (`qt:v`, `qt:t`) продолжают работать. Голосование участников за
 //! сохранение цитаты в стикерпак группы (`5` голосов или `1` клик админа).
 
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+
+use futures_util::stream::{self, StreamExt};
+use image::RgbaImage;
 
 use moka::sync::Cache as SyncCache;
 use serde::{Deserialize, Serialize};
@@ -20,6 +24,7 @@ use teloxide::types::{
 use tokio::sync::Mutex;
 use tracing::warn;
 
+use crate::bot::avatar::{fetch_user_active_emoji_status_id, fetch_user_avatar};
 use crate::bot::telegram::{
     CONTENT_AUTO_CLEANUP_SECS, append_delete_button, extract_delete_owner, is_chat_admin,
     is_group_chat, lookup_command_owner, record_bot_message_owner, record_bot_reply_group,
@@ -31,9 +36,11 @@ use crate::db::quotes;
 use crate::error::AppResult;
 use crate::features::text::escape_html;
 use crate::observability::{StickerPackOp, StickerPackOutcome};
-use crate::render::{QuoteBubbleStyle, QuoteOutputFormat, QuoteRenderJob};
+use crate::render::{QuoteBubbleStyle, QuoteOutputFormat, QuoteRenderJob, QuoteStatusEmoji};
 
-use super::render::{HydrateOptions, collect_twemoji_texts, hydrate_bubbles};
+use super::render::{
+    HydrateOptions, collect_twemoji_texts, fetch_custom_emojis_batch, hydrate_bubbles,
+};
 
 pub(super) const PACK_VOTE_THRESHOLD: i64 = 5;
 const MAX_REGULAR_STICKERS_PER_PACK: i32 = 120;
@@ -73,6 +80,9 @@ pub(super) struct StoredFallbackBubble {
     pub sender_id: i64,
     pub sender_name: String,
     pub text: String,
+    /// Владелец аватарки и emoji-статуса для восстановления на fallback-пути.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_user_id: Option<i64>,
 }
 
 pub(super) fn group_quote_keyboard(votes: i64, saved: bool) -> InlineKeyboardMarkup {
@@ -802,23 +812,76 @@ async fn rebuild_bubbles(
         )
         .await);
     }
+    // Fallback-путь (сообщений уже нет в архиве): параллельно восстанавливаем
+    // аватарки и Premium emoji-статусы сохраненных авторов.
+    let avatar_uids: Vec<i64> = stored
+        .fallback_bubbles
+        .iter()
+        .filter_map(|b| b.avatar_user_id)
+        .collect::<HashSet<i64>>()
+        .into_iter()
+        .collect();
+
+    let fetched: Vec<(i64, Option<Arc<RgbaImage>>, Option<String>)> = stream::iter(avatar_uids)
+        .map(|uid| async move {
+            let (avatar, status_id) = tokio::join!(
+                fetch_user_avatar(bot, state, uid),
+                fetch_user_active_emoji_status_id(bot, state, uid),
+            );
+            (uid, avatar, status_id)
+        })
+        .buffer_unordered(2)
+        .collect()
+        .await;
+
+    let mut avatars_map: HashMap<i64, Arc<RgbaImage>> = HashMap::new();
+    let mut status_ids_map: HashMap<i64, String> = HashMap::new();
+    for (uid, avatar, status_id) in fetched {
+        if let Some(img) = avatar {
+            avatars_map.insert(uid, img);
+        }
+        if let Some(status_id) = status_id {
+            status_ids_map.insert(uid, status_id);
+        }
+    }
+
+    let mut all_cemoji_ids: HashSet<String> = HashSet::new();
+    for status_id in status_ids_map.values() {
+        all_cemoji_ids.insert(status_id.clone());
+    }
+    let cemojis_map = fetch_custom_emojis_batch(bot, state, all_cemoji_ids).await;
+
     Ok(stored
         .fallback_bubbles
         .iter()
-        .map(|b| crate::render::QuoteBubbleInput {
-            sender_id: b.sender_id,
-            sender_name: b.sender_name.clone(),
-            role_badge: None,
-            topic_name: None,
-            avatar_rgba: None,
-            text: b.text.clone(),
-            entities: Vec::new(),
-            quoted_fragment: None,
-            reply: None,
-            media_rgba: None,
-            album_media: Vec::new(),
-            special: None,
-            custom_emojis: std::collections::HashMap::new(),
+        .map(|b| {
+            let avatar_rgba = b
+                .avatar_user_id
+                .and_then(|uid| avatars_map.get(&uid).cloned());
+            let emoji_status = b
+                .avatar_user_id
+                .and_then(|uid| status_ids_map.get(&uid))
+                .and_then(|cid| cemojis_map.get(cid))
+                .map(|ce| QuoteStatusEmoji {
+                    image: Arc::clone(&ce.image),
+                    needs_repainting: ce.needs_repainting,
+                });
+            crate::render::QuoteBubbleInput {
+                sender_id: b.sender_id,
+                sender_name: b.sender_name.clone(),
+                role_badge: None,
+                topic_name: None,
+                avatar_rgba,
+                emoji_status,
+                text: b.text.clone(),
+                entities: Vec::new(),
+                quoted_fragment: None,
+                reply: None,
+                media_rgba: None,
+                album_media: Vec::new(),
+                special: None,
+                custom_emojis: HashMap::new(),
+            }
         })
         .collect())
 }

@@ -1650,6 +1650,7 @@ async fn send_quote_preview(
         messages: vec![QuoteBubbleInput {
             sender_id: 777,
             sender_name: String::from("Словобот"),
+            emoji_status: None,
             role_badge: settings.show_role_badge.then(|| String::from("админ")),
             topic_name: None,
             avatar_rgba: None,

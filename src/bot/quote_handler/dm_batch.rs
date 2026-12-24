@@ -16,7 +16,9 @@ use crate::error::AppResult;
 use crate::observability::{HandlerKind, record_span_error};
 use crate::render::{QuoteBackdrop, QuoteBubbleStyle, QuoteOutputFormat};
 
-use super::render::{HydrateOptions, hydrate_bubbles, message_to_archived, render_and_send_quote};
+use super::render::{
+    HydrateOptions, hydrate_bubbles_with_avatars, message_to_archived, render_and_send_quote,
+};
 
 const MAX_BATCH_AGE: Duration = Duration::from_secs(6);
 
@@ -221,7 +223,7 @@ async fn render_dm_items(
                 QuoteSettings::default_for(chat_id.0, state.cfg.quotes.default_scale)
             });
 
-    let bubbles = hydrate_bubbles(
+    let (bubbles, avatar_user_ids) = hydrate_bubbles_with_avatars(
         bot,
         state,
         &batch.items,
@@ -255,10 +257,12 @@ async fn render_dm_items(
         message_ids: Vec::new(),
         fallback_bubbles: bubbles
             .iter()
-            .map(|b| super::actions::StoredFallbackBubble {
+            .zip(&avatar_user_ids)
+            .map(|(b, uid)| super::actions::StoredFallbackBubble {
                 sender_id: b.sender_id,
                 sender_name: b.sender_name.clone(),
                 text: b.text.clone(),
+                avatar_user_id: *uid,
             })
             .collect(),
         include_reply: settings.include_reply,

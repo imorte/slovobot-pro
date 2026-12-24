@@ -6591,3 +6591,166 @@ async fn mat_send_rich_message_fallback_and_guest_query_e2e() {
     assert_eq!(gif_global_reqs.len(), 1);
     assert_eq!(gif_global_reqs[0].fields["result"]["type"], "gif");
 }
+
+#[tokio::test]
+async fn public_avatar_fallback_and_quote_emoji_status_e2e() {
+    use image::{ImageFormat, Rgba, RgbaImage};
+    use std::io::Cursor;
+
+    const GROUP: i64 = -100_880_991;
+    const USER: i64 = 880_991;
+    const GROUP2: i64 = -100_880_992;
+    const USER_B: i64 = 880_992;
+    const USER_C: i64 = 880_993;
+
+    fn png(color: [u8; 4]) -> Vec<u8> {
+        let mut buf = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(RgbaImage::from_pixel(32, 32, Rgba(color)))
+            .write_to(&mut buf, ImageFormat::Png)
+            .unwrap();
+        buf.into_inner()
+    }
+
+    fn count_px(img: &RgbaImage, f: impl Fn([u8; 4]) -> bool) -> usize {
+        img.pixels().filter(|p| f(p.0)).count()
+    }
+    let green =
+        |img: &RgbaImage| count_px(img, |[r, g, b, a]| g > 160 && r < 140 && b < 160 && a > 200);
+    let yellow =
+        |img: &RgbaImage| count_px(img, |[r, g, b, a]| r > 210 && g > 160 && b < 110 && a > 200);
+
+    let Some(ctx) = TestContext::new(&[GROUP, GROUP2], &[USER, USER_B, USER_C]).await else {
+        return;
+    };
+    ctx.enable_all_modules(&[GROUP, GROUP2]).await;
+
+    ctx.mock.set_file("pub_big.png", png([40, 220, 80, 255]));
+    ctx.mock.set_file("status_ce.png", png([255, 210, 40, 255]));
+    ctx.mock.set_response(
+        "getchat",
+        json!({
+            "id": USER,
+            "type": "private",
+            "photo": {"small_file_id": "pub_small", "big_file_id": "pub_big"},
+            "emoji_status_custom_emoji_id": "5368324170671202286",
+            "accepted_gift_types": {
+                "unlimited_gifts": false,
+                "limited_gifts": false,
+                "unique_gifts": false,
+                "premium_subscription": false
+            },
+            "max_reaction_count": 1,
+        }),
+    );
+    ctx.mock.set_response(
+        "getcustomemojistickers",
+        json!([{
+            "custom_emoji_id": "5368324170671202286",
+            "type": "custom_emoji",
+            "width": 100,
+            "height": 100,
+            "is_animated": false,
+            "is_video": false,
+            "needs_repainting": false,
+            "file_id": "status_ce",
+            "file_unique_id": "u_status_ce",
+        }]),
+    );
+    ctx.mock
+        .set_response("getchatmember", member(USER_B, "member"));
+
+    // 1) GROUP: /q в ответ на сообщение USER - fallback на публичное фото
+    //    плюс premium emoji-статус рядом с ником.
+    let quoted = message(GROUP, 1, USER, "Проверка публичной аватарки");
+    ctx.send(quoted.clone()).await;
+    ctx.mock.take_requests();
+    ctx.send(reply(message(GROUP, 2, USER, "/q"), quoted)).await;
+    ctx.drain().await;
+
+    assert!(
+        !ctx.mock.requests("getUserProfilePhotos").is_empty(),
+        "getUserProfilePhotos must be called"
+    );
+    assert!(
+        !ctx.mock.requests("getChat").is_empty(),
+        "getChat fallback must be called"
+    );
+    assert!(
+        !ctx.mock.requests("getCustomEmojiStickers").is_empty(),
+        "getCustomEmojiStickers must be called"
+    );
+    let file_ids: Vec<String> = ctx
+        .mock
+        .requests("getFile")
+        .iter()
+        .map(|r| r.fields["file_id"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert!(
+        file_ids.iter().any(|f| f == "pub_big"),
+        "getFile for pub_big: {file_ids:?}"
+    );
+    assert!(
+        file_ids.iter().any(|f| f == "status_ce"),
+        "getFile for status_ce: {file_ids:?}"
+    );
+    let downloaded: Vec<String> = ctx
+        .mock
+        .requests("GET_FILE")
+        .iter()
+        .map(|r| {
+            r.fields["file_path"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    assert!(downloaded.iter().any(|p| p == "pub_big.png"));
+    assert!(downloaded.iter().any(|p| p == "status_ce.png"));
+
+    let quote_img = image::load_from_memory(&sent_quote_sticker(&ctx.mock, GROUP))
+        .unwrap()
+        .to_rgba8();
+    assert!(
+        green(&quote_img) > 100,
+        "quote sticker must contain green avatar pixels"
+    );
+    assert!(
+        yellow(&quote_img) > 100,
+        "quote sticker must contain yellow status pixels"
+    );
+
+    ctx.mock.take_requests();
+
+    // 2) GROUP2: /pidor от USER_B и USER_C - публичное фото в стикере дня.
+    ctx.send(message(GROUP2, 3, USER_B, "/pidor")).await;
+    ctx.drain().await;
+    ctx.send(message(GROUP2, 4, USER_C, "/pidor")).await;
+    ctx.drain().await;
+
+    assert!(
+        !ctx.mock.requests("getChat").is_empty(),
+        "getChat must be called for daily sticker"
+    );
+    let file_ids2: Vec<String> = ctx
+        .mock
+        .requests("getFile")
+        .iter()
+        .map(|r| r.fields["file_id"].as_str().unwrap_or_default().to_owned())
+        .collect();
+    assert!(
+        file_ids2.iter().any(|f| f == "pub_big"),
+        "getFile for pub_big in daily flow: {file_ids2:?}"
+    );
+
+    let daily_req = only_request(&ctx.mock, "sendSticker");
+    let daily_bytes = daily_req
+        .files
+        .first()
+        .map(|f| f.bytes.clone())
+        .unwrap_or_default();
+    let daily_img = image::load_from_memory(&daily_bytes).unwrap().to_rgba8();
+    assert!(
+        green(&daily_img) > 100,
+        "daily sticker must contain green public photo pixels"
+    );
+}

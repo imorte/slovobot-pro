@@ -4,10 +4,11 @@ use std::sync::Arc;
 
 use image::{Rgba, RgbaImage};
 
+use slovobot_pro::render::painter::author_color_rgb;
 use slovobot_pro::render::{
     PollOptionCard, QuoteBackdrop, QuoteBubbleInput, QuoteBubbleStyle, QuoteEntity,
     QuoteEntityKind, QuoteOutputFormat, QuoteRenderJob, QuoteReplyPreview, QuoteSpecialCard,
-    QuotedFragment, render_sync,
+    QuoteStatusEmoji, QuotedFragment, render_sync,
 };
 
 fn synthetic_avatar() -> Arc<RgbaImage> {
@@ -86,6 +87,7 @@ fn renders_rich_multi_message_quote_png_and_webp() {
                 role_badge: Some("владелец".to_owned()),
                 topic_name: Some("Разработка".to_owned()),
                 avatar_rgba: Some(synthetic_avatar()),
+                emoji_status: None,
                 text: text1.to_owned(),
                 entities: vec![
                     QuoteEntity {
@@ -117,6 +119,7 @@ fn renders_rich_multi_message_quote_png_and_webp() {
                 role_badge: Some("владелец".to_owned()),
                 topic_name: None,
                 avatar_rgba: Some(synthetic_avatar()),
+                emoji_status: None,
                 text: "Второе сообщение подряд склеивается в одну группу!".to_owned(),
                 entities: vec![],
                 quoted_fragment: None,
@@ -132,6 +135,7 @@ fn renders_rich_multi_message_quote_png_and_webp() {
                 role_badge: Some("админ".to_owned()),
                 topic_name: None,
                 avatar_rgba: None, // tests deterministic gradient initials fallback
+                emoji_status: None,
                 text: "А это ответ с медиа и умной обрезкой 🔥".to_owned(),
                 entities: vec![],
                 quoted_fragment: None,
@@ -224,6 +228,7 @@ fn renders_glass_partial_quote_backdrops_and_9x16_story() {
         role_badge: Some("архитектор".to_owned()),
         topic_name: Some("Инциденты".to_owned()),
         avatar_rgba: Some(synthetic_avatar()),
+        emoji_status: None,
         text: String::new(),
         entities: vec![],
         quoted_fragment: Some(QuotedFragment {
@@ -295,6 +300,7 @@ fn renders_all_special_cards_service_pill_and_album_collage() {
             role_badge: None,
             topic_name: None,
             avatar_rgba: None,
+            emoji_status: None,
             text: String::new(),
             entities: vec![],
             quoted_fragment: None,
@@ -312,6 +318,7 @@ fn renders_all_special_cards_service_pill_and_album_collage() {
             role_badge: Some("владелец".to_owned()),
             topic_name: Some("Релизы".to_owned()),
             avatar_rgba: Some(synthetic_avatar()),
+            emoji_status: None,
             text: String::new(),
             entities: vec![],
             quoted_fragment: None,
@@ -342,6 +349,7 @@ fn renders_all_special_cards_service_pill_and_album_collage() {
             role_badge: None,
             topic_name: None,
             avatar_rgba: None,
+            emoji_status: None,
             text: String::new(),
             entities: vec![],
             quoted_fragment: None,
@@ -360,6 +368,7 @@ fn renders_all_special_cards_service_pill_and_album_collage() {
             role_badge: None,
             topic_name: None,
             avatar_rgba: None,
+            emoji_status: None,
             text: String::new(),
             entities: vec![],
             quoted_fragment: None,
@@ -380,6 +389,7 @@ fn renders_all_special_cards_service_pill_and_album_collage() {
             role_badge: None,
             topic_name: None,
             avatar_rgba: None,
+            emoji_status: None,
             text: String::new(),
             entities: vec![],
             quoted_fragment: None,
@@ -395,6 +405,7 @@ fn renders_all_special_cards_service_pill_and_album_collage() {
             role_badge: None,
             topic_name: None,
             avatar_rgba: None,
+            emoji_status: None,
             text: String::new(),
             entities: vec![],
             quoted_fragment: None,
@@ -415,6 +426,7 @@ fn renders_all_special_cards_service_pill_and_album_collage() {
             role_badge: None,
             topic_name: None,
             avatar_rgba: None,
+            emoji_status: None,
             text: String::new(),
             entities: vec![],
             quoted_fragment: None,
@@ -435,6 +447,7 @@ fn renders_all_special_cards_service_pill_and_album_collage() {
             role_badge: None,
             topic_name: None,
             avatar_rgba: None,
+            emoji_status: None,
             text: "Фотографии с митапа (альбом из 5 фото)".to_owned(),
             entities: vec![],
             quoted_fragment: None,
@@ -487,6 +500,7 @@ fn golden_snapshot_determinism_and_unicode_math_symbols() {
             role_badge: Some("профессор".to_owned()),
             topic_name: Some("Формулы".to_owned()),
             avatar_rgba: Some(synthetic_avatar()),
+            emoji_status: None,
             text: "Инвариант: ∀x ∈ ℝ, x² ≥ 0 ⇒ ∑ᵢ aᵢ ≈ ∞ ✓ ★".to_owned(),
             entities: vec![],
             quoted_fragment: Some(QuotedFragment {
@@ -632,4 +646,159 @@ fn renders_personal_stat_card_png_deterministically() {
     assert_eq!(Sha256::digest(&png1), Sha256::digest(&png2));
     let decoded = image::load_from_memory(&png1).unwrap().to_rgba8();
     assert_eq!(decoded.dimensions(), (900, 520));
+}
+
+fn yellow_count(img: &RgbaImage) -> usize {
+    img.pixels()
+        .filter(|p| {
+            let [r, g, b, a] = p.0;
+            r > 220 && g > 180 && b < 100 && a > 200
+        })
+        .count()
+}
+
+fn author_accent_count(img: &RgbaImage, accent: (u8, u8, u8)) -> usize {
+    let (ar, ag, ab) = accent;
+    img.pixels()
+        .filter(|p| {
+            let [r, g, b, a] = p.0;
+            a > 200
+                && i16::from(r).abs_diff(i16::from(ar))
+                    + i16::from(g).abs_diff(i16::from(ag))
+                    + i16::from(b).abs_diff(i16::from(ab))
+                    <= 45
+        })
+        .count()
+}
+
+fn short_quote_job(emoji_status: Option<QuoteStatusEmoji>) -> QuoteRenderJob {
+    QuoteRenderJob {
+        messages: vec![QuoteBubbleInput {
+            sender_id: 1001,
+            sender_name: "Я".to_owned(),
+            role_badge: None,
+            topic_name: None,
+            avatar_rgba: Some(synthetic_avatar()),
+            emoji_status,
+            text: "Ок".to_owned(),
+            entities: vec![],
+            quoted_fragment: None,
+            reply: None,
+            media_rgba: None,
+            album_media: vec![],
+            special: None,
+            custom_emojis: HashMap::new(),
+        }],
+        scale: 2.0,
+        style: QuoteBubbleStyle::Glass,
+        output_format: QuoteOutputFormat::WebpSticker {
+            exact_512_edge: false,
+        },
+        show_role_badge: true,
+        show_topic_badge: true,
+        smart_crop: false,
+        twemoji_map: HashMap::new(),
+    }
+}
+
+#[test]
+fn renders_premium_emoji_status_next_to_author_name() {
+    let plain = render_sync(&short_quote_job(None)).expect("plain quote renders");
+    let with_status = render_sync(&short_quote_job(Some(QuoteStatusEmoji {
+        image: synthetic_emoji_rgba([255, 220, 40, 255]),
+        needs_repainting: false,
+    })))
+    .expect("quote with emoji status renders");
+
+    let plain_img = image::load_from_memory(&plain.bytes).unwrap().to_rgba8();
+    let status_img = image::load_from_memory(&with_status.bytes)
+        .unwrap()
+        .to_rgba8();
+
+    let width_grew = with_status.width > plain.width;
+    let yellow_grew = yellow_count(&status_img) as i64 - yellow_count(&plain_img) as i64 >= 200;
+    assert!(
+        width_grew || yellow_grew,
+        "emoji status must widen the bubble or add yellow pixels (width {width_grew})"
+    );
+
+    // Длинный ник + бейдж роли + статус: валидный WebP без паники.
+    let mut long_job = short_quote_job(Some(QuoteStatusEmoji {
+        image: synthetic_emoji_rgba([255, 220, 40, 255]),
+        needs_repainting: false,
+    }));
+    long_job.messages[0].sender_name = "Очень Длинный Никнейм Участника Чата".to_owned();
+    long_job.messages[0].role_badge = Some("владелец".to_owned());
+    let mut long_plain_job = short_quote_job(None);
+    long_plain_job.messages[0].sender_name = "Очень Длинный Никнейм Участника Чата".to_owned();
+    long_plain_job.messages[0].role_badge = Some("владелец".to_owned());
+    let long_plain = render_sync(&long_plain_job).expect("long nickname without status renders");
+    let long_plain_img = image::load_from_memory(&long_plain.bytes)
+        .unwrap()
+        .to_rgba8();
+
+    let long = render_sync(&long_job).expect("long nickname with status renders");
+    assert_eq!(&long.bytes[0..4], b"RIFF");
+    assert_eq!(&long.bytes[8..12], b"WEBP");
+    let long_img = image::load_from_memory(&long.bytes).unwrap().to_rgba8();
+    let long_yellow_delta = yellow_count(&long_img) as i64 - yellow_count(&long_plain_img) as i64;
+    assert!(
+        long_yellow_delta >= 80,
+        "long nickname with role badge must keep visible status emoji pixels (delta {long_yellow_delta}, plain {}, with {})",
+        yellow_count(&long_plain_img),
+        yellow_count(&long_img)
+    );
+}
+
+#[test]
+fn repaints_adaptive_emoji_status_to_author_accent_color() {
+    let accent = author_color_rgb(1001);
+
+    let plain = render_sync(&short_quote_job(None)).expect("plain quote renders");
+    let plain_img = image::load_from_memory(&plain.bytes).unwrap().to_rgba8();
+    let base_accent = author_accent_count(&plain_img, accent);
+
+    // Черная альфа-маска с needs_repainting: красим в цвет автора.
+    let mut mask = RgbaImage::new(72, 72);
+    for y in 0..72u32 {
+        for x in 0..72u32 {
+            let dx = x as f32 - 36.0;
+            let dy = y as f32 - 36.0;
+            mask.put_pixel(
+                x,
+                y,
+                if dx * dx + dy * dy <= 30.0 * 30.0 {
+                    Rgba([0, 0, 0, 255])
+                } else {
+                    Rgba([0, 0, 0, 0])
+                },
+            );
+        }
+    }
+    let repainted = render_sync(&short_quote_job(Some(QuoteStatusEmoji {
+        image: Arc::new(mask),
+        needs_repainting: true,
+    })))
+    .expect("repainted status renders");
+    let repainted_img = image::load_from_memory(&repainted.bytes)
+        .unwrap()
+        .to_rgba8();
+    let accent_count = author_accent_count(&repainted_img, accent);
+    assert!(
+        accent_count as i64 - base_accent as i64 >= 200,
+        "repainted mask must add author-accent pixels (base {base_accent}, got {accent_count})"
+    );
+
+    // Полностью непрозрачный квадрат (защита от JPEG-превью): перекрас не включается.
+    let opaque = render_sync(&short_quote_job(Some(QuoteStatusEmoji {
+        image: Arc::new(RgbaImage::from_pixel(72, 72, Rgba([20, 180, 90, 255]))),
+        needs_repainting: true,
+    })))
+    .expect("opaque status renders");
+    let opaque_img = image::load_from_memory(&opaque.bytes).unwrap().to_rgba8();
+    let opaque_accent = author_accent_count(&opaque_img, accent);
+    assert!(
+        opaque_accent as i64 <= base_accent as i64 + 10,
+        "opaque square must not trigger repaint (base {base_accent}, got {opaque_accent})"
+    );
 }

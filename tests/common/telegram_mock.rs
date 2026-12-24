@@ -31,6 +31,8 @@ struct State {
     requests: Vec<CapturedRequest>,
     queues: HashMap<String, VecDeque<(u16, Value)>>,
     responses: HashMap<String, Value>,
+    files: HashMap<String, Vec<u8>>,
+    delays: HashMap<String, Duration>,
 }
 
 pub struct MockTelegram {
@@ -39,6 +41,7 @@ pub struct MockTelegram {
     task: JoinHandle<()>,
 }
 
+#[allow(dead_code)]
 impl MockTelegram {
     pub async fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -91,6 +94,22 @@ impl MockTelegram {
             .insert(method.to_ascii_lowercase(), result);
     }
 
+    pub fn set_file(&self, file_path: &str, bytes: Vec<u8>) {
+        self.state
+            .lock()
+            .unwrap()
+            .files
+            .insert(file_path.to_owned(), bytes);
+    }
+
+    pub fn set_delay(&self, method: &str, delay: Duration) {
+        self.state
+            .lock()
+            .unwrap()
+            .delays
+            .insert(method.to_ascii_lowercase(), delay);
+    }
+
     pub fn requests(&self, method: &str) -> Vec<CapturedRequest> {
         self.state
             .lock()
@@ -141,14 +160,41 @@ async fn read_request(stream: &mut BufReader<TcpStream>) -> io::Result<CapturedR
 
     let mut lines = headers.lines();
     let mut request_line = lines.next().unwrap_or_default().split_whitespace();
-    let method = match (request_line.next(), request_line.next()) {
+    let (verb, path) = (request_line.next(), request_line.next());
+    if verb == Some("GET") && path.is_some_and(|p| p.starts_with("/file/bot")) {
+        let file_path = path
+            .unwrap()
+            .strip_prefix("/file/bot")
+            .and_then(|p| p.split_once('/'))
+            .filter(|(token, fp)| !token.is_empty() && !fp.is_empty())
+            .map(|(_, fp)| fp)
+            .ok_or_else(|| invalid_request("expected /file/bot<token>/<file_path>"))?;
+        return Ok(CapturedRequest {
+            method: "GET_FILE".to_owned(),
+            fields: json!({"file_path": file_path}),
+            files: Vec::new(),
+        });
+    }
+    if verb == Some("GET") && path.is_some_and(|p| p.starts_with("/twemoji/")) {
+        let file_path = path.unwrap().strip_prefix("/twemoji/").unwrap();
+        return Ok(CapturedRequest {
+            method: "GET_FILE".to_owned(),
+            fields: json!({"file_path": format!("twemoji/{file_path}")}),
+            files: Vec::new(),
+        });
+    }
+    let method = match (verb, path) {
         (Some("POST"), Some(path)) => path
             .strip_prefix("/bot")
             .and_then(|path| path.split_once('/'))
             .filter(|(token, method)| !token.is_empty() && !method.is_empty())
             .map(|(_, method)| method)
             .ok_or_else(|| invalid_request("expected /bot<token>/<method>"))?,
-        _ => return Err(invalid_request("expected POST")),
+        _ => {
+            return Err(invalid_request(
+                "expected POST /bot<token>/<method> or GET /file/bot<token>/<file_path>",
+            ));
+        }
     };
     let header = |name: &str| {
         lines
@@ -184,24 +230,82 @@ async fn read_request(stream: &mut BufReader<TcpStream>) -> io::Result<CapturedR
 async fn serve(stream: TcpStream, state: Arc<Mutex<State>>) -> io::Result<()> {
     let mut stream = BufReader::new(stream);
     let request = read_request(&mut stream).await?;
-    let (status, response) = {
+    enum ServeOutcome {
+        File(Option<Vec<u8>>),
+        Json {
+            status: u16,
+            response: Value,
+            delay: Option<Duration>,
+        },
+    }
+    let outcome = {
         let mut state = state.lock().unwrap();
         let key = request.method.to_ascii_lowercase();
-        let reply = if let Some(response) = state.queues.get_mut(&key).and_then(VecDeque::pop_front)
-        {
-            response
-        } else if let Some(result) = state.responses.get(&key) {
-            (200, json!({"ok": true, "result": result}))
-        } else if let Some(result) = default_response(&request) {
-            (200, json!({"ok": true, "result": result}))
+        if key == "get_file" {
+            let file_path = request
+                .fields
+                .get("file_path")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let bytes = state.files.get(&file_path).cloned();
+            state.requests.push(request);
+            ServeOutcome::File(bytes)
         } else {
-            (
-                404,
-                json!({"ok": false, "error_code": 404, "description": format!("Unexpected method: {}", request.method)}),
-            )
-        };
-        state.requests.push(request);
-        reply
+            let (status, response) = if let Some(response) =
+                state.queues.get_mut(&key).and_then(VecDeque::pop_front)
+            {
+                response
+            } else if let Some(result) = state.responses.get(&key) {
+                (200, json!({"ok": true, "result": result}))
+            } else if let Some(result) = default_response(&request) {
+                (200, json!({"ok": true, "result": result}))
+            } else {
+                (
+                    404,
+                    json!({"ok": false, "error_code": 404, "description": format!("Unexpected method: {}", request.method)}),
+                )
+            };
+            let delay = state.delays.get(&key).copied();
+            state.requests.push(request);
+            ServeOutcome::Json {
+                status,
+                response,
+                delay,
+            }
+        }
+    };
+    let (status, response) = match outcome {
+        ServeOutcome::File(Some(bytes)) => {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            );
+            stream.write_all(head.as_bytes()).await?;
+            stream.write_all(&bytes).await?;
+            return stream.shutdown().await;
+        }
+        ServeOutcome::File(None) => {
+            let body = json!({"ok": false, "error_code": 404, "description": "file not found"})
+                .to_string();
+            let head = format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).await?;
+            stream.write_all(body.as_bytes()).await?;
+            return stream.shutdown().await;
+        }
+        ServeOutcome::Json {
+            status,
+            response,
+            delay,
+        } => {
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
+            }
+            (status, response)
+        }
     };
     let body = response.to_string();
     let reason = match status {
@@ -399,6 +503,15 @@ fn default_response(request: &CapturedRequest) -> Option<Value> {
             Some(chat)
         }
         "getchatmember" => Some(json!({"status": "member", "user": user})),
+        "getfile" => fields.get("file_id").and_then(Value::as_str).map(|fid| {
+            json!({
+                "file_id": fid,
+                "file_unique_id": format!("u_{fid}"),
+                "file_size": 128,
+                "file_path": format!("{fid}.png"),
+            })
+        }),
+        "getcustomemojistickers" => Some(json!([])),
         _ => None,
     }
 }

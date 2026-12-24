@@ -219,12 +219,20 @@ pub struct QuotedFragment {
 
 #[cfg(feature = "renderer")]
 #[derive(Debug, Clone)]
+pub struct QuoteStatusEmoji {
+    pub image: Arc<RgbaImage>,
+    pub needs_repainting: bool,
+}
+
+#[cfg(feature = "renderer")]
+#[derive(Debug, Clone)]
 pub struct QuoteBubbleInput {
     pub sender_id: i64,
     pub sender_name: String,
     pub role_badge: Option<String>,
     pub topic_name: Option<String>,
     pub avatar_rgba: Option<Arc<RgbaImage>>,
+    pub emoji_status: Option<QuoteStatusEmoji>,
     pub text: String,
     pub entities: Vec<QuoteEntity>,
     pub quoted_fragment: Option<QuotedFragment>,

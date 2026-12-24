@@ -924,6 +924,7 @@ async fn card_handler(
         messages: vec![QuoteBubbleInput {
             sender_id: 0,
             sender_name: "Кто это сказал?".to_owned(),
+            emoji_status: None,
             role_badge: None,
             topic_name: None,
             avatar_rgba: None,

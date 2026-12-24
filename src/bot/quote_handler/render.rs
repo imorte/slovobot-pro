@@ -1,4 +1,4 @@
-use crate::bot::avatar::fetch_user_avatar;
+use crate::bot::avatar::{fetch_user_active_emoji_status_id, fetch_user_avatar};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -9,6 +9,7 @@ use image::RgbaImage;
 use teloxide::prelude::*;
 use teloxide::types::{CustomEmojiId, ThreadId};
 use tracing::{debug, warn};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::bot::commands::{QuoteFlagOutput, parse_quote_flags};
 use crate::bot::telegram::{
@@ -22,13 +23,15 @@ use crate::db::archive::{self, ArchivedMessage, UserRow};
 use crate::db::quotes;
 use crate::error::AppResult;
 use crate::features::stats::effective_reply_parent;
+use crate::observability::Metrics;
 use crate::render::assets::{
-    CEMOJI_CACHE_MAX_EDGE, CachedImageLookup, decode_and_cap_rgba_with_metrics,
+    AssetCache, CEMOJI_CACHE_MAX_EDGE, CachedImageLookup, decode_and_cap_rgba_with_metrics,
     decode_quote_attachment_with_metrics,
 };
 use crate::render::{
     PartialQuoteMode, QuoteBubbleInput, QuoteBubbleStyle, QuoteEntity, QuoteEntityKind,
-    QuoteOutputFormat, QuoteRenderJob, QuoteReplyPreview, QuoteSpecialCard, QuotedFragment,
+    QuoteOutputFormat, QuoteRenderJob, QuoteReplyPreview, QuoteSpecialCard, QuoteStatusEmoji,
+    QuotedFragment,
 };
 
 pub(super) const QUOTE_BUSY: &str = "Бот уже готовит цитаты. Попробуйте через несколько секунд.";
@@ -264,7 +267,7 @@ pub async fn handle_quote_command(
             .and_then(|m| m.media_group_id.as_deref())
             .is_some();
 
-    let bubbles = hydrate_bubbles(
+    let (bubbles, avatar_user_ids) = hydrate_bubbles_with_avatars(
         bot,
         state,
         &archived_list,
@@ -301,12 +304,14 @@ pub async fn handle_quote_command(
     let stored_ctx = super::actions::StoredQuoteContext {
         message_ids: archived_list.iter().map(|m| m.message_id).collect(),
         fallback_bubbles: if keep_fallback_text {
-            bubbles
+            avatar_user_ids
                 .iter()
-                .map(|b| super::actions::StoredFallbackBubble {
+                .zip(&bubbles)
+                .map(|(uid, b)| super::actions::StoredFallbackBubble {
                     sender_id: b.sender_id,
                     sender_name: b.sender_name.clone(),
                     text: b.text.clone(),
+                    avatar_user_id: *uid,
                 })
                 .collect()
         } else {
@@ -635,22 +640,24 @@ async fn collapse_album_sources(
     out
 }
 
-/// Batch DB queries and concurrently hydrate avatars, custom emojis, role badges, Forum topics,
-/// special cards, and media/albums across all bubbles in a single parallel wave.
-pub(super) async fn hydrate_bubbles(
+/// Batch DB queries and concurrently hydrate avatars, Premium emoji statuses,
+/// custom emojis, role badges, Forum topics, special cards, and media/albums
+/// across all bubbles. Returns the bubbles plus the per-bubble avatar owner id
+/// (used by `StoredFallbackBubble` to restore avatars on the fallback path).
+pub(super) async fn hydrate_bubbles_with_avatars(
     bot: &AppBot,
     state: &AppState,
     items: &[ArchivedMessage],
     opts: HydrateOptions,
-) -> Vec<QuoteBubbleInput> {
+) -> (Vec<QuoteBubbleInput>, Vec<Option<i64>>) {
     if items.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
 
     let pool = state.db.pool();
     let sources = collapse_album_sources(pool, items, &opts).await;
     if sources.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
 
     // 1. Parse entities & special cards once per bubble source
@@ -810,20 +817,32 @@ pub(super) async fn hydrate_bubbles(
         }
     }
 
-    // 4. Run all 4 network/cache hydration waves concurrently
+    // 4. Run avatar+status, role and media waves concurrently; the cemoji
+    // batch starts only after status ids are known (getChat коалесцируется,
+    // так что это ровно один getCustomEmojiStickers-батч).
     let avatars_fut = async {
-        let fetched: Vec<(i64, Option<Arc<RgbaImage>>)> = stream::iter(avatar_uids)
-            .map(|uid| async move { (uid, fetch_user_avatar(bot, state, uid).await) })
+        let fetched: Vec<(i64, Option<Arc<RgbaImage>>, Option<String>)> = stream::iter(avatar_uids)
+            .map(|uid| async move {
+                let (avatar, status_id) = tokio::join!(
+                    fetch_user_avatar(bot, state, uid),
+                    fetch_user_active_emoji_status_id(bot, state, uid),
+                );
+                (uid, avatar, status_id)
+            })
             .buffer_unordered(2)
             .collect()
             .await;
-        let mut map = HashMap::with_capacity(fetched.len());
-        for (uid, img) in fetched {
-            if let Some(img) = img {
-                map.insert(uid, img);
+        let mut avatars = HashMap::with_capacity(fetched.len());
+        let mut status_ids = HashMap::with_capacity(fetched.len());
+        for (uid, avatar, status_id) in fetched {
+            if let Some(img) = avatar {
+                avatars.insert(uid, img);
+            }
+            if let Some(status_id) = status_id {
+                status_ids.insert(uid, status_id);
             }
         }
-        map
+        (avatars, status_ids)
     };
 
     let roles_fut = async {
@@ -845,8 +864,6 @@ pub(super) async fn hydrate_bubbles(
         }
         map
     };
-
-    let cemojis_fut = fetch_custom_emojis_batch(bot, state, all_cemoji_ids);
 
     let media_fut = async {
         let fetched: Vec<(PreviewFile, Option<Arc<RgbaImage>>)> = stream::iter(media_file_ids)
@@ -891,10 +908,20 @@ pub(super) async fn hydrate_bubbles(
         map
     };
 
-    let (avatars_map, roles_map, cemojis_map, media_map) =
-        tokio::join!(avatars_fut, roles_fut, cemojis_fut, media_fut);
+    let avatars_and_cemojis_fut = async {
+        let (avatars, status_ids) = avatars_fut.await;
+        for status_id in status_ids.values() {
+            all_cemoji_ids.insert(status_id.clone());
+        }
+        let cemojis = fetch_custom_emojis_batch(bot, state, all_cemoji_ids).await;
+        (avatars, status_ids, cemojis)
+    };
+
+    let ((avatars_map, status_ids_map, cemojis_map), roles_map, media_map) =
+        tokio::join!(avatars_and_cemojis_fut, roles_fut, media_fut);
 
     // 5. Assemble bubbles in original message order
+    let avatar_user_ids: Vec<Option<i64>> = identities.iter().map(|(_, _, uid)| *uid).collect();
     let mut bubbles = Vec::with_capacity(sources.len());
     for (
         (((src, mut entities), mut special), (sender_id, sender_name, avatar_uid)),
@@ -923,6 +950,14 @@ pub(super) async fn hydrate_bubbles(
         };
 
         let avatar_rgba = avatar_uid.and_then(|uid| avatars_map.get(&uid).cloned());
+
+        let emoji_status = avatar_uid
+            .and_then(|uid| status_ids_map.get(&uid))
+            .and_then(|cid| cemojis_map.get(cid))
+            .map(|ce| QuoteStatusEmoji {
+                image: Arc::clone(&ce.image),
+                needs_repainting: ce.needs_repainting,
+            });
 
         let reply = if opts.include_reply {
             effective_reply_parent(msg)
@@ -999,20 +1034,23 @@ pub(super) async fn hydrate_bubbles(
             }
         }
 
+        // Адаптивные черные кастом-эмодзи тонируем под темный бабл, чтобы
+        // они оставались читаемыми в тексте и в цитатах.
         let mut custom_emojis = HashMap::new();
         for ent in &entities {
             if let QuoteEntityKind::CustomEmoji(id) = &ent.kind
-                && let Some(img) = cemojis_map.get(id)
+                && let Some(ce) = cemojis_map.get(id)
             {
-                custom_emojis.insert(id.clone(), Arc::clone(img));
+                custom_emojis.insert(id.clone(), tint_custom_emoji_if_needed(ce, (244, 244, 250)));
             }
         }
         if let Some(ref frag) = quoted_fragment {
             for ent in &frag.entities {
                 if let QuoteEntityKind::CustomEmoji(id) = &ent.kind
-                    && let Some(img) = cemojis_map.get(id)
+                    && let Some(ce) = cemojis_map.get(id)
                 {
-                    custom_emojis.insert(id.clone(), Arc::clone(img));
+                    custom_emojis
+                        .insert(id.clone(), tint_custom_emoji_if_needed(ce, (244, 244, 250)));
                 }
             }
         }
@@ -1023,6 +1061,7 @@ pub(super) async fn hydrate_bubbles(
             role_badge,
             topic_name,
             avatar_rgba,
+            emoji_status,
             text,
             entities,
             quoted_fragment,
@@ -1034,7 +1073,18 @@ pub(super) async fn hydrate_bubbles(
         });
     }
 
-    bubbles
+    (bubbles, avatar_user_ids)
+}
+
+pub(super) async fn hydrate_bubbles(
+    bot: &AppBot,
+    state: &AppState,
+    items: &[ArchivedMessage],
+    opts: HydrateOptions,
+) -> Vec<QuoteBubbleInput> {
+    hydrate_bubbles_with_avatars(bot, state, items, opts)
+        .await
+        .0
 }
 
 /// The painter draws a rendered preview as a large media block above the special
@@ -1094,11 +1144,44 @@ fn resolve_sender_identity_cached(
     (cid, name, None)
 }
 
-async fn fetch_custom_emojis_batch(
+#[derive(Clone)]
+pub(super) struct CachedCustomEmoji {
+    pub image: Arc<RgbaImage>,
+    pub needs_repainting: bool,
+}
+
+/// Тонирует кастом-эмодзи под темный бабл, только если она помечена
+/// needs_repainting и реально имеет альфа-маску (адаптивная иконка).
+fn tint_custom_emoji_if_needed(emoji: &CachedCustomEmoji, rgb: (u8, u8, u8)) -> Arc<RgbaImage> {
+    if emoji.needs_repainting && emoji.image.pixels().any(|p| p.0[3] < 250) {
+        let mut img = emoji.image.as_ref().clone();
+        for px in img.pixels_mut() {
+            if px.0[3] > 0 {
+                px.0[0] = rgb.0;
+                px.0[1] = rgb.1;
+                px.0[2] = rgb.2;
+            }
+        }
+        Arc::new(img)
+    } else {
+        Arc::clone(&emoji.image)
+    }
+}
+
+pub(super) async fn fetch_custom_emojis_batch(
     bot: &AppBot,
     state: &AppState,
     ids: HashSet<String>,
-) -> HashMap<String, Arc<RgbaImage>> {
+) -> HashMap<String, CachedCustomEmoji> {
+    fetch_custom_emojis_batch_with(bot, &state.assets, &state.metrics, ids).await
+}
+
+pub(super) async fn fetch_custom_emojis_batch_with(
+    bot: &AppBot,
+    assets: &AssetCache,
+    metrics: &Metrics,
+    ids: HashSet<String>,
+) -> HashMap<String, CachedCustomEmoji> {
     if ids.is_empty() {
         return HashMap::new();
     }
@@ -1106,16 +1189,42 @@ async fn fetch_custom_emojis_batch(
     let mut out = HashMap::with_capacity(ids.len());
     let mut missing = Vec::new();
     for id in ids {
-        match state
-            .assets
+        match assets
             .lookup_cached_image("cemoji", &id, Some(CEMOJI_CACHE_MAX_EDGE))
             .await
         {
             CachedImageLookup::Hit(img) => {
-                out.insert(id, img);
+                // F1: старый кэш без маркера `.repaint` перезапрашивает метаданные.
+                match assets.lookup_cemoji_needs_repainting(&id).await {
+                    Some(needs_repainting) => {
+                        out.insert(
+                            id,
+                            CachedCustomEmoji {
+                                image: img,
+                                needs_repainting,
+                            },
+                        );
+                    }
+                    None => missing.push(CustomEmojiId(id)),
+                }
             }
             CachedImageLookup::NegativeHit => {}
-            CachedImageLookup::Miss => missing.push(CustomEmojiId(id)),
+            CachedImageLookup::Miss => {
+                // F6: до похода в Telegram смотрим кэш fallback-решений.
+                match assets.lookup_cemoji_fallback(&id).await {
+                    Some(Some(img)) => {
+                        out.insert(
+                            id,
+                            CachedCustomEmoji {
+                                image: img,
+                                needs_repainting: false,
+                            },
+                        );
+                    }
+                    Some(None) => {}
+                    None => missing.push(CustomEmojiId(id)),
+                }
+            }
         }
     }
 
@@ -1124,49 +1233,104 @@ async fn fetch_custom_emojis_batch(
         for chunk in missing.chunks(200) {
             match bot.get_custom_emoji_stickers(chunk.to_vec()).await {
                 Ok(stickers) => {
-                    let targets: Vec<(String, String)> = stickers
+                    // F6: ID, которых API не вернул, считаются постоянно
+                    // недоступными и кэшируются как negative fallback.
+                    let returned_cids: HashSet<String> = stickers
+                        .iter()
+                        .filter_map(|st| st.custom_emoji_id())
+                        .map(|cid| cid.0.clone())
+                        .collect();
+                    for req_id in chunk {
+                        if !returned_cids.contains(&req_id.0) {
+                            assets.put_cemoji_fallback(&req_id.0, None).await;
+                        }
+                    }
+
+                    let targets: Vec<(String, bool, Option<String>, Option<String>)> = stickers
                         .into_iter()
                         .filter_map(|st| {
                             let cid = st.custom_emoji_id()?.0.clone();
+                            let needs_repainting = st.needs_repainting;
+                            let fallback_emoji = st.emoji.clone();
                             let fid = if st.is_animated() || st.is_video() {
                                 st.thumbnail.as_ref().map(|t| t.file.id.0.clone())
                             } else {
                                 Some(st.file.id.0.clone())
-                            }?;
-                            Some((cid, fid))
+                            };
+                            Some((cid, needs_repainting, fallback_emoji, fid))
                         })
                         .collect();
 
-                    let downloaded: Vec<(String, Option<Arc<RgbaImage>>)> = stream::iter(targets)
-                        .map(|(cid, fid)| async move {
-                            let img = match download_file_bytes(bot, &state.metrics, &fid).await {
-                                Some(bytes) => {
-                                    state
-                                        .assets
-                                        .put_cached_raw_image(
-                                            "cemoji",
-                                            &cid,
-                                            bytes,
-                                            Some(CEMOJI_CACHE_MAX_EDGE),
-                                        )
-                                        .await
+                    let downloaded: Vec<(String, bool, Option<Arc<RgbaImage>>)> =
+                        stream::iter(targets)
+                            .map(|(cid, needs_repainting, fallback_emoji, fid)| async move {
+                                let mut needs_repainting = needs_repainting;
+                                let (mut img, permanent_no_raster) = match fid.as_deref() {
+                                    Some(fid) => {
+                                        match download_file_bytes(bot, metrics, fid).await {
+                                            Some(bytes) => {
+                                                let decoded = assets
+                                                    .put_cached_cemoji_image(
+                                                        &cid,
+                                                        bytes,
+                                                        Some(CEMOJI_CACHE_MAX_EDGE),
+                                                        needs_repainting,
+                                                    )
+                                                    .await;
+                                                let permanent_no_raster = decoded.is_none();
+                                                (decoded, permanent_no_raster)
+                                            }
+                                            None => (None, false), // временный сбой сети/getFile
+                                        }
+                                    }
+                                    None => (None, true), // animated/video без thumbnail
+                                };
+                                if img.is_none() {
+                                    if let Some(g) = fallback_emoji
+                                        .as_deref()
+                                        .and_then(|e| e.graphemes(true).next())
+                                    {
+                                        if let Some(tw) = assets.get_twemoji(g).await {
+                                            if permanent_no_raster {
+                                                assets
+                                                    .put_cemoji_fallback(
+                                                        &cid,
+                                                        Some(Arc::clone(&tw)),
+                                                    )
+                                                    .await;
+                                            }
+                                            img = Some(tw);
+                                            needs_repainting = false;
+                                        } else if permanent_no_raster
+                                            && assets.is_twemoji_permanently_unavailable(g).await
+                                        {
+                                            assets.put_cemoji_fallback(&cid, None).await;
+                                        }
+                                    } else if permanent_no_raster {
+                                        assets.put_cemoji_fallback(&cid, None).await;
+                                    }
                                 }
-                                None => None,
-                            };
-                            (cid, img)
-                        })
-                        .buffer_unordered(2)
-                        .collect()
-                        .await;
+                                (cid, needs_repainting, img)
+                            })
+                            .buffer_unordered(2)
+                            .collect()
+                            .await;
 
-                    for (cid, img) in downloaded {
+                    for (cid, needs_repainting, img) in downloaded {
                         if let Some(img) = img {
-                            out.insert(cid, img);
+                            out.insert(
+                                cid,
+                                CachedCustomEmoji {
+                                    image: img,
+                                    needs_repainting,
+                                },
+                            );
                         }
                     }
                 }
                 Err(err) => {
-                    state.metrics.record_telegram_error(&err);
+                    // F6: ошибку Telegram не кэшируем в cemoji_fallbacks.
+                    metrics.record_telegram_error(&err);
                     debug!(
                         target: super::LOG_TARGET,
                         error = %err,
