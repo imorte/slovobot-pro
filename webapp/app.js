@@ -36,6 +36,9 @@ const state = {
   quizMode: 'daily',
   quizView: 'play', // play | board | settings
   session: null,
+  quizStart: null,
+  quizAnswering: null,
+  quizHinting: null,
   statsPeriod: '30d',
   blobUrls: [],
   viewGen: 0,
@@ -309,9 +312,10 @@ function renderQuizTab() {
         text: m.label,
         onClick: () => {
           haptic('impact', 'light');
+          if (state.quizView === 'play' && state.session?.finished) state.session = null;
           state.quizMode = m.id;
           state.quizView = 'play';
-          startQuiz(m.id);
+          renderQuizTab();
         },
       })
     );
@@ -323,7 +327,7 @@ function renderQuizTab() {
       onClick: () => {
         haptic('impact', 'light');
         state.quizView = 'board';
-        renderQuizLeaderboard('day');
+        renderQuizTab();
       },
     })
   );
@@ -333,7 +337,8 @@ function renderQuizTab() {
     renderQuizSettings();
   } else if (state.quizView === 'board') {
     renderQuizLeaderboard('day');
-  } else if (state.session && !state.session.finished && state.session.mode === state.quizMode) {
+  } else if (state.session?.mode === state.quizMode) {
+    $content.appendChild(el('div', { id: 'quiz-stage' }));
     renderQuizStage(state.session);
   } else {
     startQuiz(state.quizMode);
@@ -341,6 +346,7 @@ function renderQuizTab() {
 }
 
 async function startQuiz(mode) {
+  state.session = null;
   const gen = ++state.viewGen;
   const stage = el('div', { id: 'quiz-stage' }, [
     el('div', { class: 'card muted', text: 'Подбираем цитаты чата...' }),
@@ -349,15 +355,24 @@ async function startQuiz(mode) {
   if (old) old.replaceWith(stage);
   else $content.appendChild(stage);
 
+  // Each Party start creates a round on the server, even if its tab was closed.
+  if (state.quizStart?.mode !== mode) {
+    state.quizStart = {
+      mode,
+      request: apiJson('/api/v1/quiz/start', {
+        method: 'POST',
+        body: { chat_id: state.chatId, mode },
+      }),
+    };
+  }
+  const start = state.quizStart;
   try {
-    const data = await apiJson('/api/v1/quiz/start', {
-      method: 'POST',
-      body: { chat_id: state.chatId, mode },
-    });
+    const data = await start.request;
     if (gen !== state.viewGen) return;
     state.session = data;
     renderQuizStage(data);
   } catch (err) {
+    if (state.quizStart === start) state.quizStart = null;
     if (gen !== state.viewGen) return;
     clear(stage);
     stage.appendChild(
@@ -366,6 +381,8 @@ async function startQuiz(mode) {
         el('div', { class: 'muted', text: err.message }),
       ])
     );
+  } finally {
+    if (gen === state.viewGen && state.quizStart === start) state.quizStart = null;
   }
 }
 
@@ -396,6 +413,7 @@ function renderQuizStage(sess) {
           class: 'btn secondary',
           text: '🎲 Сыграть в Пати',
           onClick: () => {
+            state.session = null;
             state.quizMode = 'party_all';
             state.quizView = 'play';
             renderQuizTab();
@@ -438,18 +456,21 @@ function renderQuizStage(sess) {
 
   const grid = el('div', { class: 'options-grid' });
   const btnMap = new Map();
-  const eliminatedIds = new Set();
+  const eliminatedIds = new Set(sess.eliminated_option_ids);
   let answered = false;
+  const isQuizVisible = () =>
+    state.activeTab === 'play' && state.playSub === 'quiz' && state.quizView === 'play';
 
   for (const opt of sess.options || []) {
     const btn = el(
       'button',
       {
-        class: 'opt-btn',
+        class: `opt-btn${eliminatedIds.has(opt.id) ? ' eliminated' : ''}`,
         type: 'button',
         disabled: true,
         onClick: async () => {
-          if (answered) return;
+          if (answered || state.quizAnswering === sess) return;
+          state.quizAnswering = sess;
           answered = true;
           haptic('impact', 'medium');
           btnMap.forEach((b) => (b.disabled = true));
@@ -464,6 +485,22 @@ function renderQuizStage(sess) {
                 option_id: opt.id,
               },
             });
+            if (state.session !== sess) return;
+            const updated = {
+              ...sess,
+              ...res.next_question,
+              finished: res.finished,
+              score: res.score,
+              streak: res.streak,
+              lives: res.lives,
+              result_grid: res.result_grid,
+              eliminated_option_ids: undefined,
+            };
+            state.session = updated;
+            if (!revealSlot.isConnected) {
+              if (isQuizVisible()) renderQuizStage(updated);
+              return;
+            }
             haptic('notification', res.correct ? 'success' : 'error');
             const correctBtn = btnMap.get(res.correct_option_id);
             if (correctBtn) correctBtn.classList.add('correct');
@@ -496,38 +533,24 @@ function renderQuizStage(sess) {
                 class: 'btn',
                 style: 'margin-top:8px',
                 text: res.finished ? 'Посмотреть итоги ->' : 'Следующая цитата ->',
-                onClick: () => {
-                  const updated = res.finished
-                    ? {
-                        ...sess,
-                        finished: true,
-                        score: res.score,
-                        streak: res.streak,
-                        lives: res.lives,
-                        result_grid: res.result_grid,
-                      }
-                    : {
-                        ...sess,
-                        ...res.next_question,
-                        score: res.score,
-                        streak: res.streak,
-                        lives: res.lives,
-                        result_grid: res.result_grid,
-                        finished: false,
-                      };
-                  state.session = updated;
-                  renderQuizStage(updated);
-                },
+                onClick: () => renderQuizStage(updated),
               })
             );
             revealSlot.appendChild(rev);
           } catch (err) {
+            if (state.session !== sess) return;
             answered = false;
-            btnMap.forEach((b, id) => {
-              if (!eliminatedIds.has(id)) b.disabled = false;
-            });
-            if (eliminatedIds.size === 0) hintBtn.disabled = false;
+            if (revealSlot.isConnected) {
+              btnMap.forEach((b, id) => {
+                if (!eliminatedIds.has(id)) b.disabled = false;
+              });
+              if (!eliminatedIds.size && state.quizHinting !== sess) hintBtn.disabled = false;
+            } else if (isQuizVisible()) {
+              renderQuizStage(sess);
+            }
             showToast(err.message);
+          } finally {
+            if (state.quizAnswering === sess) state.quizAnswering = null;
           }
         },
       },
@@ -547,6 +570,8 @@ function renderQuizStage(sess) {
     disabled: true,
     text: '💡 Подсказка 50/50 (-35 очк.)',
     onClick: async () => {
+      if (state.quizHinting === sess || state.quizAnswering === sess) return;
+      state.quizHinting = sess;
       hintBtn.disabled = true;
       haptic('impact', 'light');
       try {
@@ -554,7 +579,13 @@ function renderQuizStage(sess) {
           method: 'POST',
           body: { session_id: sess.session_id, question_index: sess.question_index },
         });
-        for (const id of res.eliminated_option_ids || []) {
+        if (state.session !== sess) return;
+        sess.eliminated_option_ids = res.eliminated_option_ids;
+        if (!hintBtn.isConnected && isQuizVisible()) {
+          renderQuizStage(sess);
+          return;
+        }
+        for (const id of sess.eliminated_option_ids || []) {
           eliminatedIds.add(id);
           const b = btnMap.get(id);
           if (b) {
@@ -564,8 +595,14 @@ function renderQuizStage(sess) {
         }
         showToast('Убраны 2 лишних варианта (-35 к очкам за этот вопрос).');
       } catch (err) {
-        hintBtn.disabled = false;
+        if (state.session !== sess) return;
+        if (state.quizAnswering !== sess) {
+          if (hintBtn.isConnected) hintBtn.disabled = false;
+          else if (isQuizVisible()) renderQuizStage(sess);
+        }
         showToast(err.message);
+      } finally {
+        if (state.quizHinting === sess) state.quizHinting = null;
       }
     },
   });
@@ -578,11 +615,11 @@ function renderQuizStage(sess) {
       img,
       imgPlaceholder,
       () => {
-        if (!answered) {
+        if (!answered && state.quizAnswering !== sess) {
           btnMap.forEach((b, id) => {
             if (!eliminatedIds.has(id)) b.disabled = false;
           });
-          if (eliminatedIds.size === 0) hintBtn.disabled = false;
+          if (!eliminatedIds.size && state.quizHinting !== sess) hintBtn.disabled = false;
         }
       },
       () => {
