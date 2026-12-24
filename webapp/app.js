@@ -365,12 +365,14 @@ async function startQuiz(mode) {
       }),
     };
   }
+  const start = state.quizStart;
   try {
-    const data = await state.quizStart.request;
+    const data = await start.request;
     if (gen !== state.viewGen) return;
     state.session = data;
     renderQuizStage(data);
   } catch (err) {
+    if (state.quizStart === start) state.quizStart = null;
     if (gen !== state.viewGen) return;
     clear(stage);
     stage.appendChild(
@@ -380,7 +382,7 @@ async function startQuiz(mode) {
       ])
     );
   } finally {
-    if (gen === state.viewGen) state.quizStart = null;
+    if (gen === state.viewGen && state.quizStart === start) state.quizStart = null;
   }
 }
 
