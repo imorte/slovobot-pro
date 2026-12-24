@@ -4563,6 +4563,46 @@ async fn welcome_promotion_edit_dm_forget_me_and_non_silent_dm_commands() {
             .unwrap();
     assert_eq!(remaining, None);
 
+    // The all-groups action also invalidates the saved summary of each affected group.
+    use slovobot_pro::features::ai_summary::{load_latest_daily_summary, save_daily_summary};
+    ctx.send(message(GROUP, 52, USER, "Еще одно сообщение в группе"))
+        .await;
+    save_daily_summary(ctx.pool(), GROUP, Utc::now().date_naive(), "Сводка группы")
+        .await
+        .unwrap();
+    ctx.callback(
+        "fm_all",
+        USER,
+        "fm:all",
+        message(USER, 60, BOT_ID, "Picker"),
+    )
+    .await;
+    assert!(
+        load_latest_daily_summary(ctx.pool(), GROUP)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    save_daily_summary(ctx.pool(), GROUP, Utc::now().date_naive(), "Новый выпуск")
+        .await
+        .unwrap();
+    ctx.callback(
+        "fm_repeat",
+        USER,
+        "fm:all",
+        message(USER, 60, BOT_ID, "Picker"),
+    )
+    .await;
+    assert_eq!(
+        load_latest_daily_summary(ctx.pool(), GROUP)
+            .await
+            .unwrap()
+            .unwrap()
+            .html,
+        "Новый выпуск"
+    );
+
     // Previously silent group-only commands now reply clearly in DM.
     for (id, cmd) in [
         (70, "/gif"),
@@ -5567,6 +5607,98 @@ async fn v1_6_miniapp_quiz_stats_auth_and_summary() {
             .unwrap()
             .contains("Итоги «Цитаты дня»")
     );
+
+    use slovobot_pro::features::ai_summary::{load_latest_daily_summary, save_daily_summary};
+    for chat_id in [GROUP, GOLD_ONLY_GROUP] {
+        save_daily_summary(ctx.pool(), chat_id, today, "Сводка группы")
+            .await
+            .unwrap();
+    }
+    let saved = load_latest_daily_summary(ctx.pool(), GROUP)
+        .await
+        .unwrap()
+        .unwrap();
+    let share_id = slovobot_pro::bot::telegram::create_shareable_snapshot(
+        &ctx.state,
+        ChatId(GROUP),
+        U2 as u64,
+        "Bob",
+        "Выпуск",
+        Some(&saved),
+    );
+    let erased = client
+        .post(format!("{base}/api/v1/chats/{GROUP}/privacy/forget-me"))
+        .header("Authorization", &auth_u1)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(erased["redacted"].as_u64().unwrap() > 0);
+    assert!(
+        load_latest_daily_summary(ctx.pool(), GROUP)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        load_latest_daily_summary(ctx.pool(), GOLD_ONLY_GROUP)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    save_daily_summary(ctx.pool(), GROUP, today, "Новый выпуск")
+        .await
+        .unwrap();
+    ctx.mock.take_requests();
+    ctx.callback(
+        "share_erased",
+        U2,
+        &format!("sh:{share_id}"),
+        message(GROUP, 250, BOT_ID, "Выпуск"),
+    )
+    .await;
+    assert!(ctx.mock.requests("sendMessage").is_empty());
+    assert_eq!(
+        only_request(&ctx.mock, "answerCallbackQuery").fields["show_alert"],
+        true
+    );
+
+    let repeated: Value = client
+        .post(format!("{base}/api/v1/chats/{GROUP}/privacy/forget-me"))
+        .header("Authorization", &auth_u1)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(repeated["redacted"], 0);
+    assert_eq!(
+        load_latest_daily_summary(ctx.pool(), GROUP)
+            .await
+            .unwrap()
+            .unwrap()
+            .html,
+        "Новый выпуск"
+    );
+    let resumed: Value = client
+        .post(format!("{base}/api/v1/quiz/start"))
+        .header("Authorization", &auth_u1)
+        .json(&json!({ "chat_id": GROUP, "mode": "daily" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(resumed["finished"], true);
+    assert_eq!(resumed["session_id"], sid);
 
     server_handle.abort();
 }

@@ -654,45 +654,10 @@ async fn forget_me_handler(
     State(rt): State<Arc<WebAppRuntime>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let _access = verify_chat_member(&rt, chat_id, user.user.id).await?;
-    let pool = rt.state.db.pool();
-    let uid = user.user.id;
-
-    let redacted = sqlx::query(
-        "UPDATE messages SET text = NULL, entities = NULL, special_payload = NULL, text_redacted = TRUE
-         WHERE chat_id = $1 AND user_id = $2
-           AND (text IS NOT NULL OR entities IS NOT NULL OR special_payload IS NOT NULL)",
-    )
-    .bind(chat_id)
-    .bind(uid)
-    .execute(pool)
-    .await
-    .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", "Ошибка БД."))?
-    .rows_affected();
-
-    let _ = sqlx::query(
-        "DELETE FROM quote_sticker_contexts q
-         WHERE q.chat_id = $1
-           AND (
-               EXISTS (
-                   SELECT 1
-                   FROM jsonb_array_elements(COALESCE(q.payload_json->'fallback_bubbles', '[]'::jsonb)) AS b
-                   WHERE (b->>'sender_id')::BIGINT = $2
-               )
-               OR EXISTS (
-                   SELECT 1
-                   FROM messages m
-                   WHERE m.chat_id = q.chat_id
-                     AND m.user_id = $2
-                     AND m.message_id = ANY (
-                         ARRAY(SELECT jsonb_array_elements_text(COALESCE(q.payload_json->'message_ids', '[]'::jsonb))::INT)
-                     )
-               )
-           )",
-    )
-    .bind(chat_id)
-    .bind(uid)
-    .execute(pool)
-    .await;
+    let redacted =
+        crate::db::archive::redact_user_texts_in_chat(rt.state.db.pool(), chat_id, user.user.id)
+            .await
+            .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", "Ошибка БД."))?;
 
     Ok(Json(json!({ "ok": true, "redacted": redacted })))
 }
