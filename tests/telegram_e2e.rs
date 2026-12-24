@@ -5139,6 +5139,79 @@ async fn v1_5_wave5_daily_buttons_schedulers_and_metrics() {
         "second autodraw tick must not re-draw ACTIVE_CHAT"
     );
 
+    // Recover the recorded winner after a failed announcement, without touching an active lease.
+    let local_date = noon_msk.date_naive();
+    let winner: i64 = sqlx::query_scalar(
+        "UPDATE daily_game_rolls SET revealed = FALSE, reveal_lease_token = gen_random_uuid(),
+         reveal_lease_until = NOW() + INTERVAL '1 hour'
+         WHERE chat_id = $1 AND roll_date = $2 AND game_kind = 'human' RETURNING winner_user_id",
+    )
+    .bind(ACTIVE_CHAT)
+    .bind(local_date)
+    .fetch_one(ctx.pool())
+    .await
+    .unwrap();
+
+    // 1) Активный lease: фоновый тик не должен трогать чат.
+    slovobot_pro::bot::schedulers::run_daily_autodraw_tick(&ctx.bot, &ctx.state, noon_msk)
+        .await
+        .unwrap();
+    assert!(
+        !ctx.mock
+            .requests("sendMessage")
+            .iter()
+            .any(|r| r.fields["chat_id"] == ACTIVE_CHAT)
+    );
+
+    // 2) Lease явно освобожден после ошибки: cooldown в 10 минут удерживает повтор.
+    sqlx::query(
+        "UPDATE daily_game_rolls SET reveal_lease_token = NULL, reveal_lease_until = NOW() - INTERVAL '1 second'
+         WHERE chat_id = $1 AND roll_date = $2 AND game_kind = 'human'",
+    )
+    .bind(ACTIVE_CHAT)
+    .bind(local_date)
+    .execute(ctx.pool())
+    .await
+    .unwrap();
+    let sends_before_cooldown = ctx.mock.requests("sendMessage").len();
+    slovobot_pro::bot::schedulers::run_daily_autodraw_tick(&ctx.bot, &ctx.state, noon_msk)
+        .await
+        .unwrap();
+    assert_eq!(
+        ctx.mock.requests("sendMessage").len(),
+        sends_before_cooldown
+    );
+
+    // 3) Cooldown истек: тот же победитель объявляется.
+    sqlx::query(
+        "UPDATE daily_game_rolls SET reveal_lease_until = NOW() - INTERVAL '11 minutes'
+         WHERE chat_id = $1 AND roll_date = $2 AND game_kind = 'human'",
+    )
+    .bind(ACTIVE_CHAT)
+    .bind(local_date)
+    .execute(ctx.pool())
+    .await
+    .unwrap();
+    slovobot_pro::bot::schedulers::run_daily_autodraw_tick(&ctx.bot, &ctx.state, noon_msk)
+        .await
+        .unwrap();
+    let recovered: (i64, bool) = sqlx::query_as(
+        "SELECT winner_user_id, revealed FROM daily_game_rolls
+         WHERE chat_id = $1 AND roll_date = $2 AND game_kind = 'human'",
+    )
+    .bind(ACTIVE_CHAT)
+    .bind(local_date)
+    .fetch_one(ctx.pool())
+    .await
+    .unwrap();
+    assert_eq!(recovered, (winner, true));
+    assert!(
+        ctx.mock
+            .requests("sendMessage")
+            .iter()
+            .any(|r| r.fields["chat_id"] == ACTIVE_CHAT)
+    );
+
     // 4. Weekly Digest scheduler runs on Sunday 20:00 MSK, skips QUIET_CHAT, delivers to ACTIVE_CHAT once!
     // 2026-12-13 (Sunday) 17:05 UTC == 20:05 Europe/Moscow
     let sunday_evening = chrono::Utc

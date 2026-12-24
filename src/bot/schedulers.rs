@@ -27,6 +27,10 @@ const MIN_WEEKLY_DIGEST_MESSAGES: i64 = 10;
 const MIN_DAILY_SUMMARY_MESSAGES: i64 = 5;
 const SCHEDULER_BATCH_LIMIT: i64 = 100;
 
+/// Пауза фонового повтора объявления после явного освобождения lease (ошибка доставки).
+#[cfg(feature = "daily")]
+const AUTODRAW_RETRY_COOLDOWN_SECS: i32 = 600;
+
 // Quiet-chat gating must work even when the optional Stats module is disabled.
 async fn count_report_messages(
     pool: &sqlx::PgPool,
@@ -288,16 +292,17 @@ pub fn spawn_background_schedulers(bot: AppBot, state: AppState, shutdown: Cance
 #[derive(FromRow)]
 struct DueAutodrawChat {
     chat_id: i64,
-    home_thread_id: Option<i64>,
     local_date: NaiveDate,
     pidor_due: bool,
     human_due: bool,
+    pidor_pending: bool,
+    human_pending: bool,
 }
 
-/// Проверяет активные чаты с включенным модулем Daily + `daily_autodraw_enabled = TRUE`
-/// и запускает тихий авторозыгрыш, если локальный час чата >= `daily_autodraw_hour` и сегодня
-/// попытка еще не выполнялась. Атомарно фиксирует `daily_autodraw_last_attempt`, исключая
-/// голодание `LIMIT 100`, 60-секундные повторы и гонки при rolling-деплое.
+/// После `daily_autodraw_hour` начинает не более одной попытки авторозыгрыша на чат в день.
+/// Если победитель записан, но еще не объявлен, повторяет объявление: истекший активный lease
+/// подхватывается на следующем тике, а явно освобожденный после ошибки lease выдерживает
+/// cooldown `AUTODRAW_RETRY_COOLDOWN_SECS` (10 минут); ручной /pidor или /human мгновенный.
 #[cfg(feature = "daily")]
 pub async fn run_daily_autodraw_tick(
     bot: &AppBot,
@@ -314,7 +319,6 @@ pub async fn run_daily_autodraw_tick(
         localized AS (
             SELECT
                 c.chat_id,
-                c.home_thread_id,
                 c.daily_autodraw_hour,
                 c.daily_autodraw_last_attempt,
                 COALESCE(dgs.pidor_enabled, TRUE) AS pidor_enabled,
@@ -327,53 +331,47 @@ pub async fn run_daily_autodraw_tick(
               AND c.module_daily = TRUE
               AND c.daily_autodraw_enabled = TRUE
               AND c.bot_status NOT IN ('left', 'kicked')
+        ),
+        due AS (
+            SELECT
+                l.chat_id, l.local_ts::date AS local_date,
+                GREATEST(p.reveal_lease_until, h.reveal_lease_until) AS last_reveal_attempt,
+                (l.pidor_enabled AND p.chat_id IS NULL
+                    AND l.daily_autodraw_last_attempt IS DISTINCT FROM l.local_ts::date) AS pidor_due,
+                (l.human_enabled AND h.chat_id IS NULL
+                    AND l.daily_autodraw_last_attempt IS DISTINCT FROM l.local_ts::date) AS human_due,
+                (l.pidor_enabled AND p.revealed IS FALSE
+                    AND (
+                        p.reveal_lease_until IS NULL
+                        OR (p.reveal_lease_token IS NOT NULL AND p.reveal_lease_until <= NOW())
+                        OR (p.reveal_lease_token IS NULL
+                            AND p.reveal_lease_until <= NOW() - make_interval(secs => $3))
+                    )) AS pidor_pending,
+                (l.human_enabled AND h.revealed IS FALSE
+                    AND (
+                        h.reveal_lease_until IS NULL
+                        OR (h.reveal_lease_token IS NOT NULL AND h.reveal_lease_until <= NOW())
+                        OR (h.reveal_lease_token IS NULL
+                            AND h.reveal_lease_until <= NOW() - make_interval(secs => $3))
+                    )) AS human_pending
+            FROM localized l
+            LEFT JOIN daily_game_rolls p ON p.chat_id = l.chat_id
+                AND p.game_kind = 'pidor' AND p.roll_date = l.local_ts::date
+            LEFT JOIN daily_game_rolls h ON h.chat_id = l.chat_id
+                AND h.game_kind = 'human' AND h.roll_date = l.local_ts::date
+            WHERE EXTRACT(HOUR FROM l.local_ts)::INT >= l.daily_autodraw_hour
         )
-        SELECT
-            l.chat_id,
-            l.home_thread_id,
-            l.local_ts::date AS local_date,
-            (
-                l.pidor_enabled
-                AND NOT EXISTS (
-                    SELECT 1 FROM daily_game_rolls r
-                    WHERE r.chat_id = l.chat_id
-                      AND r.game_kind = 'pidor'
-                      AND r.roll_date = l.local_ts::date
-                )
-            ) AS pidor_due,
-            (
-                l.human_enabled
-                AND NOT EXISTS (
-                    SELECT 1 FROM daily_game_rolls r
-                    WHERE r.chat_id = l.chat_id
-                      AND r.game_kind = 'human'
-                      AND r.roll_date = l.local_ts::date
-                )
-            ) AS human_due
-        FROM localized l
-        WHERE EXTRACT(HOUR FROM l.local_ts)::INT >= l.daily_autodraw_hour
-          AND l.daily_autodraw_last_attempt IS DISTINCT FROM l.local_ts::date
-          AND (
-              (l.pidor_enabled AND NOT EXISTS (
-                  SELECT 1 FROM daily_game_rolls r
-                  WHERE r.chat_id = l.chat_id
-                    AND r.game_kind = 'pidor'
-                    AND r.roll_date = l.local_ts::date
-              ))
-              OR
-              (l.human_enabled AND NOT EXISTS (
-                  SELECT 1 FROM daily_game_rolls r
-                  WHERE r.chat_id = l.chat_id
-                    AND r.game_kind = 'human'
-                    AND r.roll_date = l.local_ts::date
-              ))
-          )
-        ORDER BY l.chat_id
+        SELECT chat_id, local_date, pidor_due, human_due, pidor_pending, human_pending
+        FROM due
+        WHERE pidor_due OR human_due OR pidor_pending OR human_pending
+        -- A full batch of failed deliveries must not starve new games or later retries.
+        ORDER BY (pidor_due OR human_due) DESC, last_reveal_attempt NULLS FIRST, chat_id
         LIMIT $2
         "#,
     )
     .bind(now)
     .bind(SCHEDULER_BATCH_LIMIT)
+    .bind(AUTODRAW_RETRY_COOLDOWN_SECS)
     .fetch_all(state.db.pool())
     .await?;
 
@@ -382,39 +380,44 @@ pub async fn run_daily_autodraw_tick(
         if state.shutdown.is_cancelled() {
             break;
         }
-        // Атомарно бронируем сегодняшнюю попытку и перепроверяем актуальность флагов.
-        let claimed: Option<Option<i64>> = match sqlx::query_scalar(
-            r#"
-            UPDATE chats
-            SET daily_autodraw_last_attempt = $2
-            WHERE chat_id = $1
-              AND module_daily = TRUE
-              AND daily_autodraw_enabled = TRUE
-              AND bot_status NOT IN ('left', 'kicked')
-              AND daily_autodraw_last_attempt IS DISTINCT FROM $2
-            RETURNING home_thread_id
-            "#,
-        )
-        .bind(chat.chat_id)
-        .bind(chat.local_date)
-        .fetch_optional(state.db.pool())
-        .await
-        {
-            Ok(v) => v,
+        // Recheck the live settings even for retries: earlier chats may have taken minutes.
+        // Only new draws need the daily claim. Pending winners have their own reveal lease.
+        let slot = if chat.human_due || chat.pidor_due {
+            sqlx::query_scalar(
+                r#"
+                UPDATE chats
+                SET daily_autodraw_last_attempt = $2
+                WHERE chat_id = $1
+                  AND module_daily AND daily_autodraw_enabled
+                  AND bot_status NOT IN ('left', 'kicked')
+                  AND daily_autodraw_last_attempt IS DISTINCT FROM $2
+                RETURNING home_thread_id
+                "#,
+            )
+            .bind(chat.chat_id)
+            .bind(chat.local_date)
+        } else {
+            sqlx::query_scalar(
+                "SELECT home_thread_id FROM chats
+                 WHERE chat_id = $1 AND module_daily AND daily_autodraw_enabled
+                   AND bot_status NOT IN ('left', 'kicked')",
+            )
+            .bind(chat.chat_id)
+        };
+        let live_home_thread = match slot.fetch_optional(state.db.pool()).await {
+            Ok(Some(thread)) => thread,
+            Ok(None) => continue,
             Err(err) => {
-                warn!(chat_id = chat.chat_id, error = %err, "failed claiming daily autodraw slot");
+                warn!(chat_id = chat.chat_id, error = %err, "failed checking daily autodraw slot");
                 continue;
             }
         };
-        let Some(live_home_thread) = claimed else {
-            continue;
-        };
 
         let cid = ChatId(chat.chat_id);
-        let tid = home_thread(live_home_thread.or(chat.home_thread_id));
+        let tid = home_thread(live_home_thread);
         for (due, kind) in [
-            (chat.human_due, DailyGameKind::Human),
-            (chat.pidor_due, DailyGameKind::Pidor),
+            (chat.human_due || chat.human_pending, DailyGameKind::Human),
+            (chat.pidor_due || chat.pidor_pending, DailyGameKind::Pidor),
         ] {
             if !due {
                 continue;

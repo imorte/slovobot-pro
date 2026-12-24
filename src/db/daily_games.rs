@@ -1061,8 +1061,8 @@ pub async fn mark_daily_roll_revealed(
     Ok(newly_completed_combo)
 }
 
-/// Release an unrevealed roll's active lease immediately after a failed reveal delivery,
-/// strictly fenced by `lease_token` so an expired worker can never clear another owner's lease.
+/// Expire the lease immediately, retaining the release time to schedule oldest retries first.
+/// Fenced by `lease_token` so an expired worker can never clear another owner's lease.
 pub async fn release_daily_roll_lease(
     pool: &PgPool,
     chat_id: i64,
@@ -1073,7 +1073,7 @@ pub async fn release_daily_roll_lease(
     sqlx::query(
         r#"
         UPDATE daily_game_rolls
-        SET reveal_lease_until = NULL, reveal_lease_token = NULL
+        SET reveal_lease_until = NOW(), reveal_lease_token = NULL
         WHERE chat_id = $1
           AND game_kind = $2
           AND roll_date = $3
