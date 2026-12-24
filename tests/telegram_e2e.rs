@@ -5144,6 +5144,15 @@ async fn v1_5_wave5_daily_buttons_schedulers_and_metrics() {
     let sunday_evening = chrono::Utc
         .with_ymd_and_hms(2026, 12, 13, 17, 5, 0)
         .unwrap();
+    // Turn Stats off before ingest: both reports should still include the games.
+    sqlx::query(
+        "UPDATE chats SET module_stats = FALSE, daily_summary_enabled = TRUE WHERE chat_id = $1",
+    )
+    .bind(ACTIVE_CHAT)
+    .execute(ctx.pool())
+    .await
+    .unwrap();
+    ctx.state.chat_modules.invalidate(&ACTIVE_CHAT);
     let msg_ts = sunday_evening.timestamp() - 3600;
     for i in 10..22 {
         let mut m = message(ACTIVE_CHAT, i, ALICE, "активное сообщение недели");
@@ -5191,6 +5200,38 @@ async fn v1_5_wave5_daily_buttons_schedulers_and_metrics() {
             .iter()
             .any(|r| r.fields["chat_id"] == ACTIVE_CHAT),
         "second digest tick in same ISO week must not resend to ACTIVE_CHAT"
+    );
+
+    ctx.mock.take_requests();
+    let daily_evening = sunday_evening + chrono::Duration::hours(2);
+    slovobot_pro::bot::schedulers::run_daily_summary_tick(&ctx.bot, &ctx.state, daily_evening)
+        .await
+        .unwrap();
+    assert!(ctx.mock.requests("sendMessage").iter().any(|r| {
+        r.fields["chat_id"] == ACTIVE_CHAT
+            && r.fields["text"].as_str().is_some_and(|text| {
+                text.contains("Итоги игр дня") && !text.contains("Активность за день")
+            })
+    }));
+
+    // Re-enabling Stats must not retroactively count those twelve messages.
+    sqlx::query(
+        "UPDATE chats SET module_stats = TRUE, weekly_digest_last_sent_week = NULL WHERE chat_id = $1",
+    )
+    .bind(ACTIVE_CHAT)
+    .execute(ctx.pool())
+    .await
+    .unwrap();
+    ctx.state.chat_modules.invalidate(&ACTIVE_CHAT);
+    ctx.mock.take_requests();
+    slovobot_pro::bot::schedulers::run_weekly_digest_tick(&ctx.bot, &ctx.state, sunday_evening)
+        .await
+        .unwrap();
+    assert!(
+        !ctx.mock
+            .requests("sendMessage")
+            .iter()
+            .any(|r| r.fields["chat_id"] == ACTIVE_CHAT)
     );
 
     // 5. Prometheus metrics export all 5 aggregate funnel counters without PII/chat_id labels.
