@@ -5102,7 +5102,8 @@ async fn v1_5_wave5_daily_buttons_schedulers_and_metrics() {
     // Recover the recorded winner after a failed announcement, without touching an active lease.
     let local_date = noon_msk.date_naive();
     let winner: i64 = sqlx::query_scalar(
-        "UPDATE daily_game_rolls SET revealed = FALSE, reveal_lease_until = NOW() + INTERVAL '1 hour'
+        "UPDATE daily_game_rolls SET revealed = FALSE, reveal_lease_token = gen_random_uuid(),
+         reveal_lease_until = NOW() + INTERVAL '1 hour'
          WHERE chat_id = $1 AND roll_date = $2 AND game_kind = 'human' RETURNING winner_user_id",
     )
     .bind(ACTIVE_CHAT)
@@ -5110,6 +5111,8 @@ async fn v1_5_wave5_daily_buttons_schedulers_and_metrics() {
     .fetch_one(ctx.pool())
     .await
     .unwrap();
+
+    // 1) Активный lease: фоновый тик не должен трогать чат.
     slovobot_pro::bot::schedulers::run_daily_autodraw_tick(&ctx.bot, &ctx.state, noon_msk)
         .await
         .unwrap();
@@ -5119,8 +5122,29 @@ async fn v1_5_wave5_daily_buttons_schedulers_and_metrics() {
             .iter()
             .any(|r| r.fields["chat_id"] == ACTIVE_CHAT)
     );
+
+    // 2) Lease явно освобожден после ошибки: cooldown в 10 минут удерживает повтор.
     sqlx::query(
-        "UPDATE daily_game_rolls SET reveal_lease_until = NOW() - INTERVAL '1 second'
+        "UPDATE daily_game_rolls SET reveal_lease_token = NULL, reveal_lease_until = NOW() - INTERVAL '1 second'
+         WHERE chat_id = $1 AND roll_date = $2 AND game_kind = 'human'",
+    )
+    .bind(ACTIVE_CHAT)
+    .bind(local_date)
+    .execute(ctx.pool())
+    .await
+    .unwrap();
+    let sends_before_cooldown = ctx.mock.requests("sendMessage").len();
+    slovobot_pro::bot::schedulers::run_daily_autodraw_tick(&ctx.bot, &ctx.state, noon_msk)
+        .await
+        .unwrap();
+    assert_eq!(
+        ctx.mock.requests("sendMessage").len(),
+        sends_before_cooldown
+    );
+
+    // 3) Cooldown истек: тот же победитель объявляется.
+    sqlx::query(
+        "UPDATE daily_game_rolls SET reveal_lease_until = NOW() - INTERVAL '11 minutes'
          WHERE chat_id = $1 AND roll_date = $2 AND game_kind = 'human'",
     )
     .bind(ACTIVE_CHAT)

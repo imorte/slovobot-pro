@@ -27,6 +27,10 @@ const MIN_WEEKLY_DIGEST_MESSAGES: i64 = 10;
 const MIN_DAILY_SUMMARY_MESSAGES: i64 = 5;
 const SCHEDULER_BATCH_LIMIT: i64 = 100;
 
+/// Пауза фонового повтора объявления после явного освобождения lease (ошибка доставки).
+#[cfg(feature = "daily")]
+const AUTODRAW_RETRY_COOLDOWN_SECS: i32 = 600;
+
 fn home_thread(raw: Option<i64>) -> Option<ThreadId> {
     raw.and_then(|v| i32::try_from(v).ok())
         .filter(|v| *v > 0)
@@ -261,7 +265,9 @@ struct DueAutodrawChat {
 }
 
 /// После `daily_autodraw_hour` начинает не более одной попытки авторозыгрыша на чат в день.
-/// Если победитель записан, но еще не объявлен, повторяет объявление после снятия lease.
+/// Если победитель записан, но еще не объявлен, повторяет объявление: истекший активный lease
+/// подхватывается на следующем тике, а явно освобожденный после ошибки lease выдерживает
+/// cooldown `AUTODRAW_RETRY_COOLDOWN_SECS` (10 минут); ручной /pidor или /human мгновенный.
 #[cfg(feature = "daily")]
 pub async fn run_daily_autodraw_tick(
     bot: &AppBot,
@@ -300,9 +306,19 @@ pub async fn run_daily_autodraw_tick(
                 (l.human_enabled AND h.chat_id IS NULL
                     AND l.daily_autodraw_last_attempt IS DISTINCT FROM l.local_ts::date) AS human_due,
                 (l.pidor_enabled AND p.revealed IS FALSE
-                    AND (p.reveal_lease_until IS NULL OR p.reveal_lease_until <= NOW())) AS pidor_pending,
+                    AND (
+                        p.reveal_lease_until IS NULL
+                        OR (p.reveal_lease_token IS NOT NULL AND p.reveal_lease_until <= NOW())
+                        OR (p.reveal_lease_token IS NULL
+                            AND p.reveal_lease_until <= NOW() - make_interval(secs => $3))
+                    )) AS pidor_pending,
                 (l.human_enabled AND h.revealed IS FALSE
-                    AND (h.reveal_lease_until IS NULL OR h.reveal_lease_until <= NOW())) AS human_pending
+                    AND (
+                        h.reveal_lease_until IS NULL
+                        OR (h.reveal_lease_token IS NOT NULL AND h.reveal_lease_until <= NOW())
+                        OR (h.reveal_lease_token IS NULL
+                            AND h.reveal_lease_until <= NOW() - make_interval(secs => $3))
+                    )) AS human_pending
             FROM localized l
             LEFT JOIN daily_game_rolls p ON p.chat_id = l.chat_id
                 AND p.game_kind = 'pidor' AND p.roll_date = l.local_ts::date
@@ -320,6 +336,7 @@ pub async fn run_daily_autodraw_tick(
     )
     .bind(now)
     .bind(SCHEDULER_BATCH_LIMIT)
+    .bind(AUTODRAW_RETRY_COOLDOWN_SECS)
     .fetch_all(state.db.pool())
     .await?;
 
