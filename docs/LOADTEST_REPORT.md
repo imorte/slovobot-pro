@@ -88,3 +88,11 @@ docker compose -f compose.prod.yml exec -T postgres \
 - `chat_word_stats`: `7 513` строк (`1.7 МБ`)
 
 Вывод: при текущем объеме (`~5 тыс.` строк, `< 3 МБ`) партиционирование `messages` избыточно и только добавит накладные расходы планировщика на запросы по `chat_id`. Текущие частичные индексы (`idx_messages_quiz_candidates` и составной PK `(chat_id, message_id)`) полностью закрывают нагрузку. Порог возврата к партиционированию по месяцам (`RANGE (created_at)`): **`> 2 000 000` строк** или **`> 2 ГБ`** в таблице `messages`.
+
+## Изменения схемы и горячего пути к v1.12.0
+
+- Миграция `0032_drop_user_word_stats.sql` удаляет неиспользуемую таблицу `user_word_stats`. В декабрьском снимке 2026 года она занимала около 1,8 МБ, после миграции в `pg_dump` ее нет.
+- Для вкладок периодов `/stat` и `/top` добавлен частичный покрывающий индекс `idx_messages_chat_analytics_created` на `messages` с ключом `(chat_id, created_at DESC)`, покрытием `INCLUDE (user_id, media_type)` и условием `WHERE analytics_counted = TRUE`. Суточные агрегаты хранятся в `user_chat_daily_stats`.
+- В `/q` статусы и кастомные эмодзи загружаются параллельно с аватарками, а `spawn_chat_action` работает в фоне. Дисковый маркер `.none` запоминает отсутствие аватарки на 6 часов, TTL `user_chat_profiles` составляет 30 минут. Вложения загружаются через `buffer_unordered(3)`.
+- Чтобы не держать очередь `teloxide::Dispatcher`, `sync_chat_commands` запускается в фоне под `SyncGuard`, входящие слэш-команды используют `synchronous_commit = false`, а тяжелые команды уходят в `spawn_heavy_command`. Проверки прав используют RAM-кэш `is_chat_admin_cached`. `ThrottleLimits` ограничивает отправку до 19 сообщений в минуту, а `/pidor` и `/human` редактируют сообщение ожидания в финальный анонс вместо отправки нового.
+- Гистограмма `slovobot_command_e2e_duration_ms` измеряет время от входа апдейта до завершения первого HTTP-ответа Telegram. Новых замеров RPS в этом разделе нет.
