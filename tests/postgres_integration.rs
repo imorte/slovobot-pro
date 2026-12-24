@@ -3770,7 +3770,27 @@ async fn profanity_stats_migration_0030_and_backfill_end_to_end() {
         "expected >=3 swear words in 2 messages, got ({swear_words}, {swear_msgs})"
     );
 
-    // Second run must be idempotent (swear_counted is now TRUE).
+    // A previous release can insert an archive row without setting swear_counted, behind
+    // the completed scan's cursor. Re-upgrading must include it without re-counting old rows.
+    sqlx::query(
+        "INSERT INTO messages (chat_id, message_id, user_id, text, media_type, analytics_counted, created_at)
+         VALUES ($1, 0, $2, 'блядь, снова пришлось откатывать релиз', 'text', TRUE, $3)",
+    )
+    .bind(chat_id)
+    .bind(swearer_id)
+    .bind(now)
+    .execute(pool)
+    .await
+    .unwrap();
+    run_profanity_backfill_once(pool, 4, None).await.unwrap();
+    let counted: bool = sqlx::query_scalar(
+        "SELECT swear_counted FROM messages WHERE chat_id = $1 AND message_id = 0",
+    )
+    .bind(chat_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(counted);
     run_profanity_backfill_once(pool, 4, None).await.unwrap();
     let swear_words_after: i64 = sqlx::query_scalar(
         "SELECT swear_count FROM user_chat_counters WHERE chat_id = $1 AND user_id = $2",
@@ -3780,13 +3800,13 @@ async fn profanity_stats_migration_0030_and_backfill_end_to_end() {
     .fetch_one(pool)
     .await
     .unwrap();
-    assert_eq!(swear_words_after, swear_words);
+    assert_eq!(swear_words_after, swear_words + 1);
 
     let board =
         get_chat_profanity_leaderboard(pool, chat_id, StatsPeriod::Days7, ProfanitySort::Count, 10)
             .await
             .unwrap();
-    assert_eq!(board.total_swears, swear_words);
+    assert_eq!(board.total_swears, swear_words_after);
     assert!(
         board.rows.iter().all(|e| e.user_id != bot_id),
         "bots must never appear in profanity leaderboard"
