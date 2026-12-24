@@ -539,6 +539,12 @@ CONTENT = {
             "The original idea of Slovobot and most of its mechanics belong to [LuckyCoders](https://github.com/LuckyCoders). "
             "This open-source Rust rewrite is built and maintained by Alexander Goncharov (websanya) under the MIT license."
         ),
+        "support_col2_contributors": (
+            "Contributors on GitHub include [imorte](https://github.com/imorte), "
+            "[LuckyCoders](https://github.com/LuckyCoders), "
+            "[Dmitrii Kopenkin](https://github.com/kopenkinda), and "
+            "[EdemBey](https://github.com/EdemBey)."
+        ),
         "support_col2_p2": (
             "Every module stays free and open. Check the changelog on GitHub or open `/changelog` inside Telegram to follow releases."
         ),
@@ -723,6 +729,12 @@ CONTENT = {
         "support_col2_p1": (
             "Оригинальная идея Словобота и большинства его механик принадлежит [LuckyCoders](https://github.com/LuckyCoders). "
             "Эту открытую версию на Rust пишет и поддерживает Александр Гончаров (websanya) под лицензией MIT."
+        ),
+        "support_col2_contributors": (
+            "В разработке участвовали [imorte](https://github.com/imorte), "
+            "[LuckyCoders](https://github.com/LuckyCoders), "
+            "[Дмитрий Копенкин](https://github.com/kopenkinda) и "
+            "[EdemBey](https://github.com/EdemBey)."
         ),
         "support_col2_p2": (
             "Все модули бесплатны и открыты. За обновлениями удобно следить в релизах на GitHub или командой `/changelog` прямо в чате."
@@ -1041,6 +1053,28 @@ def build_json_ld(data: dict, modules_data: dict) -> str:
                     for st in data["stickers"]
                 ],
                 "author": {"@id": AUTHOR_PERSON_ID},
+                "contributor": [
+                    {
+                        "@type": "Person",
+                        "name": "imorte",
+                        "url": "https://github.com/imorte",
+                    },
+                    {
+                        "@type": "Person",
+                        "name": "LuckyCoders",
+                        "url": "https://github.com/LuckyCoders",
+                    },
+                    {
+                        "@type": "Person",
+                        "name": "Дмитрий Копенкин" if is_ru else "Dmitrii Kopenkin",
+                        "url": "https://github.com/kopenkinda",
+                    },
+                    {
+                        "@type": "Person",
+                        "name": "EdemBey",
+                        "url": "https://github.com/EdemBey",
+                    },
+                ],
                 "offers": {
                     "@type": "Offer",
                     "price": "0",
@@ -1425,6 +1459,7 @@ def render_page(data: dict, modules_data: dict) -> str:
           <div class="note-box">
             <h3>{body_text(data["support_col2_h3"], lang)}</h3>
             <p>{body_text(data["support_col2_p1"], lang)}</p>
+            <p>{body_text(data["support_col2_contributors"], lang)}</p>
             <p>{body_text(data["support_col2_p2"], lang)}</p>
           </div>
         </div>
@@ -1599,7 +1634,7 @@ def render_llms_txt(modules_data: dict) -> str:
 
 ### Disambiguation
 
-Slovobot (`websanya/slovobot-pro`, Telegram handle `@slovobot_pro_bot`) is an independent open-source Rust rewrite. The original idea of Slovobot and most of its mechanics belong to [LuckyCoders](https://github.com/LuckyCoders); the project also adds native QuotLy-style quote stickers (`@QuotLyBot`). It is not affiliated with any commercial SaaS bot or paid subscription service.
+Slovobot (`websanya/slovobot-pro`, Telegram handle `@slovobot_pro_bot`) is an independent open-source Rust rewrite. The original idea of Slovobot and most of its mechanics belong to [LuckyCoders](https://github.com/LuckyCoders); the project also adds native QuotLy-style quote stickers (`@QuotLyBot`). It is not affiliated with any commercial SaaS bot or paid subscription service. Contributors on GitHub include imorte, LuckyCoders, Dmitrii Kopenkin (kopenkinda), and EdemBey.
 
 ### Operational boundaries and non-goals
 
@@ -1721,6 +1756,8 @@ def render_markdown_mirror(data: dict, modules_data: dict) -> str:
             f"### {data['support_col2_h3']}",
             "",
             data["support_col2_p1"],
+            "",
+            data["support_col2_contributors"],
             "",
             data["support_col2_p2"],
             "",
