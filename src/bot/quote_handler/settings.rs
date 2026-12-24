@@ -3,8 +3,9 @@ use teloxide::prelude::*;
 use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, ParseMode};
 
 use crate::bot::telegram::{
-    is_chat_admin, is_forum_chat, is_group_chat, is_message_from_chat_admin,
-    refresh_interactive_panel_cleanup, send_ephemeral_html,
+    delete_bot_message_group_with_trigger, fallback_reply_trigger_id, is_chat_admin, is_forum_chat,
+    is_group_chat, is_message_from_chat_admin, refresh_interactive_panel_cleanup,
+    send_ephemeral_html,
 };
 use crate::bot::{AppBot, AppState};
 use crate::db::quotes::{self, QuoteSettings};
@@ -42,9 +43,15 @@ pub async fn handle_qsettings_command(
         is_forum_chat(&msg.chat),
     );
 
-    state
-        .outbound
-        .enqueue_ephemeral_markup_html(bot, state, chat_id, thread_id, None, text, kb);
+    state.outbound.enqueue_ephemeral_markup_html(
+        bot,
+        state,
+        chat_id,
+        thread_id,
+        Some(msg.id),
+        text,
+        kb,
+    );
     Ok(())
 }
 
@@ -96,6 +103,49 @@ pub async fn handle_qsettings_callback(
             .show_alert(true)
             .await
             .inspect_err(|err| state.metrics.record_telegram_error(err));
+        return Ok(());
+    }
+
+    if action == "close" {
+        match delete_bot_message_group_with_trigger(
+            bot,
+            state,
+            msg.chat.id,
+            msg.id,
+            None,
+            fallback_reply_trigger_id(msg),
+        )
+        .await
+        {
+            Ok(crate::bot::telegram::DeleteBotMessageOutcome::CantBeDeleted) => {
+                let _ = bot
+                    .answer_callback_query(q.id.clone())
+                    .text("Telegram не позволяет удалить сообщения старше 48 часов или без прав администратора.")
+                    .show_alert(true)
+                    .await
+                    .inspect_err(|err| state.metrics.record_telegram_error(err));
+            }
+            Ok(_) => {
+                let _ = bot
+                    .answer_callback_query(q.id.clone())
+                    .await
+                    .inspect_err(|err| state.metrics.record_telegram_error(err));
+            }
+            Err(err) => {
+                tracing::warn!(
+                    chat_id = msg.chat.id.0,
+                    message_id = msg.id.0,
+                    error_kind = err.kind_str(),
+                    "failed closing qsettings panel"
+                );
+                let _ = bot
+                    .answer_callback_query(q.id.clone())
+                    .text("Не удалось закрыть панель.")
+                    .show_alert(true)
+                    .await
+                    .inspect_err(|err| state.metrics.record_telegram_error(err));
+            }
+        }
         return Ok(());
     }
 
@@ -255,6 +305,7 @@ fn render_qsettings_ui(
                 )],
             );
         }
+        rows.push(vec![button("❌ Закрыть".to_owned(), "close")]);
     }
     (text, InlineKeyboardMarkup::new(rows))
 }

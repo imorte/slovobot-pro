@@ -983,6 +983,7 @@ async fn send_content_html_chunks_inner(
         if sent.chat.is_group() || sent.chat.is_supergroup() {
             sent_ids.push(sent.id.0);
             record_bot_message_owner(state, chat_id, sent.id, owner_uid);
+            record_bot_message_trigger(state, chat_id, sent.id, trigger_message_id);
             let root = group_root.get_or_insert(sent.id);
             if let Err(err) = schedule_content_message_cleanup_with_ttl(
                 bot,
@@ -1913,6 +1914,26 @@ pub(crate) fn record_bot_message_owner(
     }
 }
 
+/// Records the trigger command message paired with a bot reply in a group chat, so manual
+/// deletion (the 🗑 button, ❌ close, `/del`) can always remove the original command message.
+pub(crate) fn record_bot_message_trigger(
+    state: &AppState,
+    chat_id: ChatId,
+    bot_msg_id: MessageId,
+    trigger_msg_id: Option<MessageId>,
+) {
+    if chat_id.0 < 0
+        && bot_msg_id.0 > 0
+        && let Some(tid) = trigger_msg_id
+        && tid.0 > 0
+        && tid != bot_msg_id
+    {
+        state
+            .bot_message_triggers
+            .insert((chat_id.0, bot_msg_id.0), tid.0);
+    }
+}
+
 /// Links all message IDs belonging to a single multi-part bot reply (multi-chunk HTML or `/q` sticker + panel)
 /// so deleting any part via button or `/del` removes the entire group atomically.
 pub(crate) fn record_bot_reply_group(state: &AppState, chat_id: ChatId, msg_ids: &[i32]) {
@@ -1968,7 +1989,7 @@ pub fn append_delete_button(
         matches!(
             &btn.kind,
             InlineKeyboardButtonKind::CallbackData(d)
-                if d.starts_with("del:") || d.starts_with("qset:")
+                if d.starts_with("del:") || d.starts_with("qset:") || d.contains(":close:")
         )
     });
     if !skip {
@@ -2002,6 +2023,26 @@ pub(crate) fn parse_delete_callback(data: &str) -> Option<(i64, Option<i32>)> {
         return None;
     }
     Some((owner_uid, extra))
+}
+
+/// Recovers the trigger command message id from `msg.reply_to_message()`: the replied-to
+/// message must live in the same chat, come from a non-bot user and start with `/`.
+pub(crate) fn fallback_reply_trigger_id(msg: &Message) -> Option<MessageId> {
+    let parent = msg.reply_to_message()?;
+    if parent.chat.id != msg.chat.id {
+        return None;
+    }
+    let user = parent.from.as_ref()?;
+    let uid = i64::try_from(user.id.0).unwrap_or(0);
+    if user.is_bot || is_service_telegram_user(uid) {
+        return None;
+    }
+    let text = parent.text().or(parent.caption())?;
+    if text.starts_with('/') {
+        Some(parent.id)
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2038,6 +2079,12 @@ async fn delete_single_bot_message_now(
         .paired_triggers
         .remove(&(chat_id, message_id))
         .map(|(_, tid)| tid);
+    if trigger_id.is_none() {
+        trigger_id = state
+            .bot_message_triggers
+            .remove(&(chat_id.0, message_id.0))
+            .map(MessageId);
+    }
     state.bot_message_owners.remove(&(chat_id.0, message_id.0));
     match sqlx::query_scalar::<_, Option<i32>>(
         "DELETE FROM bot_event_notice_deletions
@@ -2062,18 +2109,45 @@ async fn delete_single_bot_message_now(
             );
         }
     }
+    #[cfg(feature = "quotes")]
+    if trigger_id.is_none()
+        && let Ok(Some(row)) =
+            crate::db::quotes::get_quote_sticker_context(state.db.pool(), chat_id.0, message_id.0)
+                .await
+    {
+        trigger_id = row
+            .payload_json
+            .get("command_message_id")
+            .and_then(|v| v.as_i64())
+            .and_then(|v| i32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .map(MessageId);
+    }
     Ok((outcome, trigger_id))
 }
 
 /// Deletes a bot message together with all sibling parts of the same reply (multi-chunk HTML or
-/// `/q` sticker + controls panel) and, when `delete_trigger_commands` is enabled for the chat,
-/// removes the paired trigger command message as well.
+/// `/q` sticker + controls panel).
 pub async fn delete_bot_message_group(
     bot: &AppBot,
     state: &AppState,
     chat_id: ChatId,
     target_id: MessageId,
     verified_extra: Option<MessageId>,
+) -> AppResult<DeleteBotMessageOutcome> {
+    delete_bot_message_group_with_trigger(bot, state, chat_id, target_id, verified_extra, None)
+        .await
+}
+
+/// Same as [`delete_bot_message_group`], plus `extra_trigger`: a command message recovered from
+/// the bot reply target, deleted unconditionally on manual deletion (🗑 button, ❌ close, `/del`).
+pub async fn delete_bot_message_group_with_trigger(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: ChatId,
+    target_id: MessageId,
+    verified_extra: Option<MessageId>,
+    extra_trigger: Option<MessageId>,
 ) -> AppResult<DeleteBotMessageOutcome> {
     let mut ids: Vec<i32> = Vec::new();
     if let Some(group) = state.bot_reply_groups.get(&(chat_id.0, target_id.0)) {
@@ -2125,14 +2199,15 @@ pub async fn delete_bot_message_group(
         }
     }
 
-    if any_deleted
-        && !triggers_to_delete.is_empty()
-        && state
-            .chat_settings()
-            .delete_trigger_commands(chat_id.0)
-            .await
-            .unwrap_or(false)
+    if let Some(tid) = extra_trigger
+        && tid.0 > 0
+        && !ids.contains(&tid.0)
+        && !triggers_to_delete.contains(&tid)
     {
+        triggers_to_delete.push(tid);
+    }
+
+    if any_deleted && !triggers_to_delete.is_empty() {
         for tid in triggers_to_delete {
             let _ = bot.delete_message(chat_id, tid).await;
             cancel_cleanup_timer(state, chat_id, tid);
@@ -2204,7 +2279,16 @@ pub async fn handle_delete_callback(
         (in_group || is_bot_parent).then_some(MessageId(extra_id))
     });
 
-    match delete_bot_message_group(bot, state, chat_id, msg.id, verified_extra).await {
+    match delete_bot_message_group_with_trigger(
+        bot,
+        state,
+        chat_id,
+        msg.id,
+        verified_extra,
+        fallback_reply_trigger_id(msg),
+    )
+    .await
+    {
         Ok(DeleteBotMessageOutcome::Deleted | DeleteBotMessageOutcome::NotFound) => {
             if owner_uid > 0
                 && state.last_user_bot_msg.get(&(chat_id.0, owner_uid)) == Some(msg.id.0)
@@ -2459,6 +2543,7 @@ pub async fn send_table_spec_public(
                 let id = sent.message_id;
                 if chat_id.0 < 0 {
                     record_bot_message_owner(state, chat_id, id, owner_uid);
+                    record_bot_message_trigger(state, chat_id, id, reply_to);
                     let _ = schedule_content_message_cleanup(
                         bot,
                         state,
@@ -2500,6 +2585,7 @@ pub async fn send_table_spec_public(
     .await?;
     if sent.chat.is_group() || sent.chat.is_supergroup() {
         record_bot_message_owner(state, chat_id, sent.id, owner_uid);
+        record_bot_message_trigger(state, chat_id, sent.id, reply_to);
         let _ = schedule_content_message_cleanup(
             bot,
             state,
@@ -2902,6 +2988,18 @@ pub async fn send_png_photo(
     reply_to: Option<teloxide::types::MessageId>,
     bytes: Vec<u8>,
 ) -> AppResult<Message> {
+    send_png_photo_with_markup(bot, metrics, chat_id, thread_id, reply_to, bytes, None).await
+}
+
+pub async fn send_png_photo_with_markup(
+    bot: &AppBot,
+    metrics: &Metrics,
+    chat_id: ChatId,
+    thread_id: Option<ThreadId>,
+    reply_to: Option<teloxide::types::MessageId>,
+    bytes: Vec<u8>,
+    reply_markup: Option<InlineKeyboardMarkup>,
+) -> AppResult<Message> {
     let build = |tid: Option<ThreadId>, data: Vec<u8>| {
         let mut req = bot.send_photo(chat_id, InputFile::memory(data).file_name("quote.png"));
         if let Some(t) = tid {
@@ -2909,6 +3007,9 @@ pub async fn send_png_photo(
         }
         if let Some(r) = reply_to {
             req = req.reply_parameters(ReplyParameters::new(r).allow_sending_without_reply());
+        }
+        if let Some(markup) = reply_markup.clone() {
+            req = req.reply_markup(markup);
         }
         req
     };

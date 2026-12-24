@@ -709,6 +709,10 @@ async fn async_main(action: CliAction) -> Result<()> {
             .max_capacity(10_000)
             .time_to_live(Duration::from_secs(24 * 3600))
             .build(),
+        bot_message_triggers: SyncCache::builder()
+            .max_capacity(10_000)
+            .time_to_live(Duration::from_secs(24 * 3600))
+            .build(),
         bot_reply_groups: SyncCache::builder()
             .max_capacity(10_000)
             .time_to_live(Duration::from_secs(24 * 3600))

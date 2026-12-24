@@ -151,6 +151,7 @@ impl TestContext {
             share_snapshots: Cache::new(100),
             command_authors: Cache::new(100),
             bot_message_owners: Cache::new(100),
+            bot_message_triggers: Cache::new(100),
             bot_reply_groups: Cache::new(100),
             last_user_bot_msg: Cache::new(100),
             aggregated_slots: Default::default(),
@@ -5036,22 +5037,343 @@ async fn forum_help_hubs_are_isolated_per_thread_and_close_button_deletes() {
         Some(200)
     );
 
-    // Clicking "❌ Закрыть" on hub 200 deletes it immediately and clears only (GROUP, 20).
+    // Clicking "❌ Закрыть" on hub 200 deletes the hub panel and the /help
+    // trigger command (20), and clears only (GROUP, 20).
     let sent20 = only_request(&ctx.mock, "sendMessage");
     resp20["reply_markup"] = sent20.fields["reply_markup"].clone();
     ctx.mock.take_requests();
     ctx.mock.set_response("deleteMessage", json!(true));
     ctx.callback("close_hub", USER, &format!("h1:{GROUP}:close:0"), resp20)
         .await;
-    assert_eq!(
-        only_request(&ctx.mock, "deleteMessage").fields["message_id"].as_i64(),
-        Some(200)
+    let deleted: Vec<i64> = ctx
+        .mock
+        .requests("deleteMessage")
+        .iter()
+        .filter_map(|r| r.fields["message_id"].as_i64())
+        .collect();
+    assert!(
+        deleted.contains(&200),
+        "hub 200 must be deleted, got {deleted:?}"
+    );
+    assert!(
+        deleted.contains(&20),
+        "/help trigger (20) must be deleted, got {deleted:?}"
     );
     assert_eq!(
         ctx.state.active_help_hubs.get(&(GROUP, 10)).map(|v| *v),
         Some(100)
     );
     assert!(ctx.state.active_help_hubs.get(&(GROUP, 20)).is_none());
+}
+
+#[tokio::test]
+async fn manual_delete_and_close_buttons_remove_trigger_commands_e2e() {
+    fn find_button_data(
+        markup: &serde_json::Value,
+        text: Option<&str>,
+        data_prefix: Option<&str>,
+    ) -> Option<String> {
+        let parsed = match markup.as_str() {
+            Some(s) => serde_json::from_str(s).expect("reply_markup must be valid JSON"),
+            None => markup.clone(),
+        };
+        let rows = parsed
+            .get("inline_keyboard")
+            .and_then(|v| v.as_array())
+            .expect("panel reply_markup must contain inline_keyboard");
+        rows.iter()
+            .flat_map(|row| row.as_array().into_iter().flatten())
+            .find(|btn| {
+                text.is_some_and(|t| btn.get("text").and_then(|v| v.as_str()) == Some(t))
+                    || data_prefix.is_some_and(|p| {
+                        btn.get("callback_data")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|d| d.starts_with(p))
+                    })
+            })
+            .and_then(|btn| btn.get("callback_data").and_then(|v| v.as_str()))
+            .map(str::to_owned)
+    }
+
+    const GROUP: i64 = -1008880906;
+    const ALICE: i64 = 880906;
+    const BOB: i64 = 880907;
+    const ADMIN: i64 = 880908;
+    let Some(ctx) = TestContext::new(&[GROUP], &[ALICE, BOB, ADMIN]).await else {
+        return;
+    };
+    ctx.enable_all_modules(&[GROUP]).await;
+    ctx.state.delete_trigger_commands.insert(GROUP, false);
+
+    // a) /q with auto_cleanup_secs = 180: the vote (1/5) cancels the scheduled
+    // cleanup, then the manual del: button removes panel, sticker and /q.
+    ctx.state.auto_cleanup_secs.insert(GROUP, 180);
+    let src_a = message(GROUP, 10, ALICE, "Фраза для цитаты под ручное удаление");
+    ctx.send(src_a.clone()).await;
+    ctx.send(message(GROUP, 11, BOB, "Поддерживаю фразу")).await;
+
+    ctx.mock.take_requests();
+    ctx.mock
+        .set_response("sendSticker", message(GROUP, 500, BOT_ID, ""));
+    ctx.mock
+        .set_response("sendMessage", message(GROUP, 501, BOT_ID, "Controls"));
+    ctx.send(reply(message(GROUP, 12, BOB, "/q"), src_a.clone()))
+        .await;
+    ctx.drain().await;
+
+    let sticker_a = only_request(&ctx.mock, "sendSticker");
+    assert_eq!(sticker_a.fields["reply_parameters"]["message_id"], 10);
+    let controls_kb = only_request(&ctx.mock, "sendMessage").fields["reply_markup"].clone();
+    assert!(
+        controls_kb.to_string().contains("qt:500:v"),
+        "{controls_kb}"
+    );
+    assert!(ctx.mock.requests("deleteMessage").is_empty());
+
+    let _pack = slovobot_pro::db::quotes::create_pack_record(
+        ctx.pool(),
+        GROUP,
+        1,
+        ADMIN,
+        "pack_manual_del_by_testbot",
+        "Цитаты ручного удаления",
+        1,
+    )
+    .await
+    .unwrap();
+
+    ctx.mock.take_requests();
+    ctx.mock
+        .set_response("getChatMember", member(BOB, "member"));
+    ctx.mock
+        .set_response("editMessageReplyMarkup", message(GROUP, 501, BOT_ID, ""));
+    ctx.callback(
+        "vote_before_manual_del",
+        BOB,
+        "qt:500:v",
+        message(GROUP, 501, BOT_ID, ""),
+    )
+    .await;
+    let edit_kb =
+        only_request(&ctx.mock, "editMessageReplyMarkup").fields["reply_markup"].to_string();
+    assert!(edit_kb.contains("(1/5)"), "{edit_kb}");
+
+    let del_data = find_button_data(&controls_kb, None, Some("del:"))
+        .expect("controls panel must have a del: button");
+    ctx.mock.take_requests();
+    ctx.mock.set_response("deleteMessage", json!(true));
+    ctx.mock
+        .set_response("getChatMember", member(BOB, "member"));
+    ctx.callback(
+        "manual_del_q",
+        BOB,
+        &del_data,
+        message(GROUP, 501, BOT_ID, "Controls"),
+    )
+    .await;
+    let deleted_a: Vec<i64> = ctx
+        .mock
+        .requests("deleteMessage")
+        .iter()
+        .filter_map(|r| r.fields["message_id"].as_i64())
+        .collect();
+    for id in [12, 500, 501] {
+        assert!(
+            deleted_a.contains(&id),
+            "del: must remove {id} (panel, sticker and /q), got {deleted_a:?}"
+        );
+    }
+
+    // b) /q, /stat and /qtop with auto_cleanup_secs = 0: the manual del:
+    // button removes the bot responses and the trigger commands.
+    ctx.state.auto_cleanup_secs.insert(GROUP, 0);
+    ctx.state.delete_trigger_commands.insert(GROUP, false);
+
+    let src_b = message(GROUP, 20, ALICE, "Еще одна фраза для цитаты");
+    ctx.send(src_b.clone()).await;
+
+    ctx.mock.take_requests();
+    ctx.mock
+        .set_response("sendSticker", message(GROUP, 510, BOT_ID, ""));
+    ctx.mock
+        .set_response("sendMessage", message(GROUP, 511, BOT_ID, "Controls"));
+    ctx.send(reply(message(GROUP, 21, BOB, "/q"), src_b.clone()))
+        .await;
+    ctx.drain().await;
+    let panel_q_kb = only_request(&ctx.mock, "sendMessage").fields["reply_markup"].clone();
+
+    ctx.mock.take_requests();
+    ctx.mock
+        .set_response("sendMessage", message(GROUP, 512, BOT_ID, "Stats"));
+    ctx.send(message(GROUP, 22, ALICE, "/stat")).await;
+    ctx.drain().await;
+    let panel_stat_kb = only_request(&ctx.mock, "sendMessage").fields["reply_markup"].clone();
+
+    ctx.mock.take_requests();
+    ctx.mock
+        .set_response("sendMessage", message(GROUP, 513, BOT_ID, "Top"));
+    ctx.send(message(GROUP, 23, BOB, "/qtop")).await;
+    ctx.drain().await;
+    let panel_qtop_kb = only_request(&ctx.mock, "sendMessage").fields["reply_markup"].clone();
+
+    ctx.mock.set_response("deleteMessage", json!(true));
+
+    let del_q = find_button_data(&panel_q_kb, None, Some("del:"))
+        .expect("/q panel must have a del: button");
+    ctx.mock.take_requests();
+    ctx.callback(
+        "del_q_panel_b",
+        BOB,
+        &del_q,
+        message(GROUP, 511, BOT_ID, "Controls"),
+    )
+    .await;
+    let deleted_b_q: Vec<i64> = ctx
+        .mock
+        .requests("deleteMessage")
+        .iter()
+        .filter_map(|r| r.fields["message_id"].as_i64())
+        .collect();
+    for id in [21, 510, 511] {
+        assert!(
+            deleted_b_q.contains(&id),
+            "del: on /q panel must remove {id} (sticker, panel, /q), got {deleted_b_q:?}"
+        );
+    }
+
+    let del_stat = find_button_data(&panel_stat_kb, None, Some("del:"))
+        .expect("/stat panel must have a del: button");
+    ctx.mock.take_requests();
+    ctx.callback(
+        "del_stat_panel_b",
+        ALICE,
+        &del_stat,
+        message(GROUP, 512, BOT_ID, "Stats"),
+    )
+    .await;
+    let deleted_b_stat: Vec<i64> = ctx
+        .mock
+        .requests("deleteMessage")
+        .iter()
+        .filter_map(|r| r.fields["message_id"].as_i64())
+        .collect();
+    for id in [22, 512] {
+        assert!(
+            deleted_b_stat.contains(&id),
+            "del: on /stat panel must remove {id} (response and /stat), got {deleted_b_stat:?}"
+        );
+    }
+
+    let del_qtop = find_button_data(&panel_qtop_kb, None, Some("del:"))
+        .expect("/qtop panel must have a del: button");
+    ctx.mock.take_requests();
+    ctx.callback(
+        "del_qtop_panel_b",
+        BOB,
+        &del_qtop,
+        message(GROUP, 513, BOT_ID, "Top"),
+    )
+    .await;
+    let deleted_b_qtop: Vec<i64> = ctx
+        .mock
+        .requests("deleteMessage")
+        .iter()
+        .filter_map(|r| r.fields["message_id"].as_i64())
+        .collect();
+    for id in [23, 513] {
+        assert!(
+            deleted_b_qtop.contains(&id),
+            "del: on /qtop panel must remove {id} (response and /qtop), got {deleted_b_qtop:?}"
+        );
+    }
+
+    // c) /help: a stranger (non-admin) gets a show_alert toast; the owner
+    // deletes both the panel and the /help trigger command.
+    ctx.state.auto_cleanup_secs.insert(GROUP, 180);
+    ctx.state.delete_trigger_commands.insert(GROUP, false);
+
+    ctx.mock.take_requests();
+    ctx.mock
+        .set_response("sendMessage", message(GROUP, 600, BOT_ID, "Help hub"));
+    ctx.send(message(GROUP, 30, ALICE, "/help")).await;
+    ctx.drain().await;
+    let help_panel_kb = only_request(&ctx.mock, "sendMessage").fields["reply_markup"].clone();
+    let close_data = find_button_data(&help_panel_kb, Some("❌ Закрыть"), None)
+        .expect("/help panel must have a close button");
+    let mut help_panel_msg = message(GROUP, 600, BOT_ID, "Help hub");
+    help_panel_msg["reply_markup"] = help_panel_kb;
+
+    ctx.mock.take_requests();
+    ctx.mock
+        .set_response("getChatMember", member(BOB, "member"));
+    ctx.callback(
+        "close_by_stranger",
+        BOB,
+        &close_data,
+        help_panel_msg.clone(),
+    )
+    .await;
+    let alert = only_request(&ctx.mock, "answerCallbackQuery");
+    assert_eq!(alert.fields["show_alert"].as_bool(), Some(true));
+
+    ctx.mock.take_requests();
+    ctx.mock.set_response("deleteMessage", json!(true));
+    ctx.mock
+        .set_response("getChatMember", member(ALICE, "member"));
+    ctx.callback("close_by_owner", ALICE, &close_data, help_panel_msg)
+        .await;
+    let deleted_c: Vec<i64> = ctx
+        .mock
+        .requests("deleteMessage")
+        .iter()
+        .filter_map(|r| r.fields["message_id"].as_i64())
+        .collect();
+    for id in [30, 600] {
+        assert!(
+            deleted_c.contains(&id),
+            "close by owner must remove {id} (panel and /help), got {deleted_c:?}"
+        );
+    }
+
+    // d) /del as a reply to the bot response: removes the bot response, the
+    // original command and the /del message itself.
+    ctx.state.auto_cleanup_secs.insert(GROUP, 180);
+    ctx.state.delete_trigger_commands.insert(GROUP, false);
+
+    let src_d = message(GROUP, 40, ALICE, "Фраза для /del");
+    ctx.send(src_d.clone()).await;
+
+    ctx.mock.take_requests();
+    ctx.mock
+        .set_response("sendSticker", message(GROUP, 520, BOT_ID, ""));
+    ctx.mock
+        .set_response("sendMessage", message(GROUP, 521, BOT_ID, "Controls"));
+    ctx.send(reply(message(GROUP, 41, BOB, "/q"), src_d.clone()))
+        .await;
+    ctx.drain().await;
+
+    ctx.mock.take_requests();
+    ctx.mock.set_response("deleteMessage", json!(true));
+    ctx.mock
+        .set_response("getChatMember", member(ALICE, "administrator"));
+    ctx.send(reply(
+        message(GROUP, 42, ALICE, "/del"),
+        message(GROUP, 521, BOT_ID, "Controls"),
+    ))
+    .await;
+    ctx.drain().await;
+    let deleted_d: Vec<i64> = ctx
+        .mock
+        .requests("deleteMessage")
+        .iter()
+        .filter_map(|r| r.fields["message_id"].as_i64())
+        .collect();
+    for id in [41, 42, 520, 521] {
+        assert!(
+            deleted_d.contains(&id),
+            "/del must remove {id} (command, /del itself, sticker and panel), got {deleted_d:?}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -2591,7 +2591,10 @@ async fn handle_delete_command(bot: &AppBot, state: &AppState, msg: &Message) ->
         return Ok(());
     };
 
-    match crate::bot::telegram::delete_bot_message_group(bot, state, chat_id, target_id, None).await
+    match crate::bot::telegram::delete_bot_message_group_with_trigger(
+        bot, state, chat_id, target_id, None, None,
+    )
+    .await
     {
         Ok(crate::bot::telegram::DeleteBotMessageOutcome::Deleted) => {
             if let Some(uid) = caller_id
@@ -2599,14 +2602,7 @@ async fn handle_delete_command(bot: &AppBot, state: &AppState, msg: &Message) ->
             {
                 state.last_user_bot_msg.remove(&(chat_id.0, uid));
             }
-            if state
-                .chat_settings()
-                .delete_trigger_commands(chat_id.0)
-                .await
-                .unwrap_or(false)
-            {
-                let _ = bot.delete_message(chat_id, msg.id).await;
-            }
+            let _ = bot.delete_message(chat_id, msg.id).await;
         }
         Ok(crate::bot::telegram::DeleteBotMessageOutcome::NotFound) => {
             if let Some(uid) = caller_id
@@ -3037,7 +3033,7 @@ async fn dispatch_sticker_fetch(
     let batch = items.into_iter().map(|i| (i.id, i.file_id)).collect();
     state
         .outbound
-        .enqueue_media_batch(bot, state, chat_id, thread_id, None, false, batch);
+        .enqueue_media_batch(bot, state, chat_id, thread_id, reply_to, false, batch);
     Ok(())
 }
 
@@ -3775,15 +3771,41 @@ pub(super) async fn handle_me_card_callback(
         let _ = bot.answer_callback_query(q.id.clone()).await;
         state.renderer.render_stat_card(card_input).await?
     };
-    crate::bot::telegram::send_png_photo(
+    let markup = if is_group {
+        Some(crate::bot::telegram::delete_button_markup(
+            q.from.id.0 as i64,
+            None,
+        ))
+    } else {
+        None
+    };
+    let sent = crate::bot::telegram::send_png_photo_with_markup(
         bot,
         &state.metrics,
         msg.chat.id,
         msg.thread_id,
         Some(msg.id),
         png,
+        markup,
     )
     .await?;
+    if is_group {
+        crate::bot::telegram::record_bot_message_owner(
+            state,
+            msg.chat.id,
+            sent.id,
+            Some(q.from.id.0 as i64),
+        );
+        let _ = crate::bot::telegram::schedule_content_message_cleanup(
+            bot,
+            state,
+            msg.chat.id,
+            sent.id,
+            None,
+            Some(sent.id),
+        )
+        .await;
+    }
     Ok(())
 }
 

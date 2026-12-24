@@ -275,6 +275,7 @@ async fn render_dm_items(
         backdrop: backdrop.as_db().to_owned(),
         sticker_emoji: settings.sticker_emoji.clone(),
         is_group: false,
+        command_message_id: None,
     };
 
     if let Err(err) = render_and_send_quote(

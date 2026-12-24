@@ -14,8 +14,9 @@ use tg_raw::{BotApi10Ext, BotCommandExt};
 
 use crate::bot::commands::BotCommand;
 use crate::bot::telegram::{
-    cancel_message_cleanup, is_chat_admin, refresh_notice_cleanup, replace_event_notice,
-    schedule_interactive_panel_cleanup, spawn_message_cleanup,
+    delete_bot_message_group_with_trigger, fallback_reply_trigger_id, is_chat_admin,
+    refresh_notice_cleanup, replace_event_notice, schedule_interactive_panel_cleanup,
+    spawn_message_cleanup,
 };
 use crate::bot::{AppBot, AppState};
 use crate::error::AppResult;
@@ -650,14 +651,72 @@ pub async fn handle_help_callback(
 
     let actual_thread = msg.thread_id.map_or(1, |id| id.0.0).max(1);
     if view == "close" {
+        let clicker_id = i64::try_from(q.from.id.0).unwrap_or(0);
+        let known_owner = state
+            .bot_message_owners
+            .get(&(chat_id, msg.id.0))
+            .or_else(|| {
+                msg.reply_to_message().and_then(|parent| {
+                    let from = parent.from.as_ref()?;
+                    let uid = i64::try_from(from.id.0).unwrap_or(0);
+                    if from.is_bot || uid <= 0 || uid == 777_000 {
+                        return None;
+                    }
+                    Some(uid)
+                })
+            });
         if is_group {
-            let _ = cancel_message_cleanup(state, msg.chat.id, msg.id).await;
-            state
-                .active_help_hubs
-                .remove_if(&(chat_id, actual_thread), |_, id| *id == msg.id.0);
+            let is_owner = known_owner.is_some_and(|uid| uid > 0 && clicker_id == uid);
+            let allowed =
+                is_owner || is_chat_admin(bot, &state.metrics, msg.chat.id, q.from.id).await;
+            if !allowed {
+                bot.answer_callback_query(q.id.clone())
+                    .text("Закрыть панель может автор команды или администратор чата.")
+                    .show_alert(true)
+                    .await?;
+                return Ok(());
+            }
+            match delete_bot_message_group_with_trigger(
+                bot,
+                state,
+                msg.chat.id,
+                msg.id,
+                None,
+                fallback_reply_trigger_id(msg),
+            )
+            .await
+            {
+                Ok(crate::bot::telegram::DeleteBotMessageOutcome::CantBeDeleted) => {
+                    let _ = bot
+                        .answer_callback_query(q.id.clone())
+                        .text("Telegram не позволяет удалить сообщения старше 48 часов или без прав администратора.")
+                        .show_alert(true)
+                        .await;
+                }
+                Ok(_) => {
+                    state
+                        .active_help_hubs
+                        .remove_if(&(chat_id, actual_thread), |_, id| *id == msg.id.0);
+                    let _ = bot.answer_callback_query(q.id.clone()).await;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        chat_id = msg.chat.id.0,
+                        message_id = msg.id.0,
+                        error_kind = err.kind_str(),
+                        "failed closing help hub panel"
+                    );
+                    let _ = bot
+                        .answer_callback_query(q.id.clone())
+                        .text("Не удалось закрыть панель.")
+                        .show_alert(true)
+                        .await;
+                }
+            }
+        } else {
+            let _ = bot.delete_message(msg.chat.id, msg.id).await;
+            let _ = bot.answer_callback_query(q.id.clone()).await;
         }
-        let _ = bot.delete_message(msg.chat.id, msg.id).await;
-        bot.answer_callback_query(q.id.clone()).await?;
         return Ok(());
     }
 
@@ -794,33 +853,33 @@ pub fn llm_configured(cfg: &crate::config::LlmConfig) -> bool {
 const GROUP_COMMANDS: &[(BotCommand, &str)] = {
     use BotCommand::*;
     &[
-        (Help, "Каталог команд и быстрый запуск"),
-        (App, "Mini App: стата, игры и настройки"),
-        (Summary, "Последнее вечернее саммари дня"),
         (Quote, "Сделать стикер-цитату (ответ на пост)"),
         (Stat, "Статистика чата по периодам"),
         (Me, "Моя статистика и PNG-карточка"),
-        (Top, "Топ 20 частых слов чата"),
-        (Rating, "Рейтинг репутации участников"),
-        (Tag, "Голосование за тег участника"),
-        (Untag, "Снять тег с участника"),
-        (QuoteTop, "Топ стикеров и паков чата"),
         (Pidor, "Ежедневная игра «Пидор дня»"),
         (Human, "Ежедневная игра «Человек дня»"),
-        (Reg, "Записаться в ежедневные игры"),
-        (Unreg, "Выйти из ежедневных игр"),
-        (DayStats, "Статистика и рекорды игр дня"),
-        (Toxic, "Текущий токсик чата и Зал славы"),
-        (Nomat, "Серия «Без мата» и рекорды"),
-        (WordsTop, "Топ слов по категориям"),
-        (Mat, "Рейтинг матершинников (% и количество)"),
-        (Taboo, "Игра на время без запрещенных слов"),
+        (Rating, "Рейтинг репутации участников"),
+        (Top, "Топ 20 частых слов чата"),
         (Anek, "Случайный анекдот или поиск по теме"),
         (Gif, "Гифка из общего пула с оценкой"),
         (Sticker, "Стикер из пула чата с оценкой"),
+        (Delete, "Удалить сообщение бота (ответ или последнее)"),
+        (QuoteTop, "Топ стикеров и паков чата"),
+        (Mat, "Рейтинг матершинников (% и количество)"),
+        (Nomat, "Серия «Без мата» и рекорды"),
+        (Toxic, "Текущий токсик чата и Зал славы"),
+        (WordsTop, "Топ слов по категориям"),
+        (DayStats, "Статистика и рекорды игр дня"),
+        (Taboo, "Игра на время без запрещенных слов"),
+        (Tag, "Голосование за тег участника"),
+        (Untag, "Снять тег с участника"),
+        (Reg, "Записаться в ежедневные игры"),
+        (Unreg, "Выйти из ежедневных игр"),
+        (Summary, "Последнее вечернее саммари дня"),
+        (App, "Mini App: стата, игры и настройки"),
+        (Help, "Каталог команд и быстрый запуск"),
         (QuizOff, "Отключить мои цитаты в викторине"),
         (ForgetMe, "Стереть мои сохраненные тексты"),
-        (Delete, "Удалить сообщение бота (ответ или последнее)"),
         (Changelog, "История версий и обновлений бота"),
         (Start, "О боте и стартовая справка"),
     ]
@@ -829,15 +888,15 @@ const GROUP_COMMANDS: &[(BotCommand, &str)] = {
 const ADMIN_COMMANDS: &[(BotCommand, &str)] = {
     use BotCommand::*;
     &[
-        (Settings, "Настройки чата (панель админа)"),
-        (Privacy, "Архив текстов и приватность чата"),
-        (Cleanup, "Автоудаление ответов и команд"),
-        (Cooldown, "Кулдауны команд в чате"),
-        (QuotePack, "Стикерпаки цитат: создать, импорт"),
-        (QuoteSettings, "Стиль, фон и формат цитат /q"),
         (QuoteSave, "Сохранить стикер или фото в пак"),
         (QuoteDelete, "Удалить стикер из пака цитат"),
         (QuotePosition, "Переместить стикер в паке цитат"),
+        (QuotePack, "Стикерпаки цитат: создать, импорт"),
+        (QuoteSettings, "Стиль, фон и формат цитат /q"),
+        (Settings, "Настройки чата (панель админа)"),
+        (Cleanup, "Автоудаление ответов и команд"),
+        (Cooldown, "Кулдауны команд в чате"),
+        (Privacy, "Архив текстов и приватность чата"),
         (DaySettings, "Настройки и авторозыгрыш игр дня"),
         (RatingCommands, "Слова и реакции для репутации"),
         (RatingSwitch, "Вкл/выкл уведомления о репутации"),
@@ -853,28 +912,23 @@ const ADMIN_COMMANDS: &[(BotCommand, &str)] = {
 const PRIVATE_COMMANDS: &[(BotCommand, &str)] = {
     use BotCommand::*;
     &[
-        (Start, "Приветствие и список возможностей"),
-        (Help, "Каталог команд и справка"),
         (App, "Открыть Mini App для моих чатов"),
         (Settings, "Настройки моих групп"),
         (Me, "Моя статистика по всем чатам"),
         (Top, "Мои частые слова"),
         (Anek, "Случайный анекдот или поиск"),
+        (Help, "Каталог команд и справка"),
         (Privacy, "Приватность и мои данные"),
         (ForgetMe, "Стереть мои тексты в выбранном чате"),
         (Changelog, "История версий и обновлений бота"),
+        (Start, "Приветствие и список возможностей"),
     ]
 };
 
 fn insert_admin_commands(group: &[TgBotCommand], admin: Vec<TgBotCommand>) -> Vec<TgBotCommand> {
-    let mut split = 0;
-    while split < group.len() && matches!(group[split].command.as_str(), "help" | "app") {
-        split += 1;
-    }
     let mut out = Vec::with_capacity(group.len() + admin.len());
-    out.extend_from_slice(&group[..split]);
+    out.extend_from_slice(group);
     out.extend(admin);
-    out.extend_from_slice(&group[split..]);
     out
 }
 
@@ -914,15 +968,20 @@ pub fn scoped_commands(
     (group, admin, private)
 }
 
-pub fn scoped_chat_commands(modules: ChatModules, llm_configured: bool) -> Vec<TgBotCommand> {
+fn group_command_entries(llm_configured: bool) -> Vec<(BotCommand, &'static str)> {
     use BotCommand::*;
-    commands_for(
-        modules,
-        GROUP_COMMANDS
-            .iter()
-            .copied()
-            .chain(llm_configured.then_some((AiAnek, "Анекдот от нейросети"))),
-    )
+    let mut entries = Vec::with_capacity(GROUP_COMMANDS.len() + usize::from(llm_configured));
+    for &(cmd, description) in GROUP_COMMANDS {
+        entries.push((cmd, description));
+        if cmd == Anek && llm_configured {
+            entries.push((AiAnek, "Анекдот от нейросети"));
+        }
+    }
+    entries
+}
+
+pub fn scoped_chat_commands(modules: ChatModules, llm_configured: bool) -> Vec<TgBotCommand> {
+    commands_for(modules, group_command_entries(llm_configured))
 }
 
 /// Group commands that should carry Bot API 10.2+ `BotCommand.is_ephemeral = true`
@@ -1160,50 +1219,50 @@ mod tests {
         assert_eq!(group, group_llm);
         assert_eq!(admin, admin_llm);
         let group_expected = [
-            "help",
-            "app",
-            "summary",
             "q",
             "stat",
             "me",
-            "top",
-            "rating",
-            "tag",
-            "untag",
-            "qtop",
             "pidor",
             "human",
-            "reg",
-            "unreg",
-            "day_stats",
-            "toxic",
-            "nomat",
-            "words_top",
-            "mat",
-            "taboo",
+            "rating",
+            "top",
             "anek",
             "gif",
             "sticker",
+            "del",
+            "qtop",
+            "mat",
+            "nomat",
+            "toxic",
+            "words_top",
+            "day_stats",
+            "taboo",
+            "tag",
+            "untag",
+            "reg",
+            "unreg",
+            "summary",
+            "app",
+            "help",
             "quiz_off",
             "forget_me",
-            "del",
             "changelog",
             "start",
         ];
         assert_eq!(names(group), compiled(&group_expected));
         assert_eq!(names(group_llm), compiled(&group_expected));
 
-        let mut admin_expected = vec!["help", "app"];
+        let mut admin_expected = group_expected.to_vec();
         admin_expected.extend([
-            "settings",
-            "privacy",
-            "cleanup",
-            "cooldown",
-            "qpack",
-            "qsettings",
             "qs",
             "qd",
             "qpos",
+            "qpack",
+            "qsettings",
+            "settings",
+            "cleanup",
+            "cooldown",
+            "privacy",
             "day_settings",
             "rating_commands",
             "rating_switch",
@@ -1214,7 +1273,6 @@ mod tests {
             "changelog_post",
             "changelog_status",
         ]);
-        admin_expected.extend(&group_expected[2..]);
         assert_eq!(names(admin), compiled(&admin_expected));
         assert_eq!(names(admin_llm), compiled(&admin_expected));
 
@@ -1235,33 +1293,104 @@ mod tests {
         assert_eq!(
             names(private),
             compiled(&[
-                "start",
-                "help",
                 "app",
                 "settings",
                 "me",
                 "top",
                 "anek",
+                "help",
                 "privacy",
                 "forget_me",
                 "changelog",
+                "start",
             ])
         );
         assert_eq!(
             names(private_llm),
             compiled(&[
-                "start",
-                "help",
                 "app",
                 "settings",
                 "me",
                 "top",
                 "anek",
                 "ia",
+                "help",
                 "privacy",
                 "forget_me",
                 "changelog",
+                "start",
             ])
         );
+    }
+
+    #[test]
+    fn scoped_commands_prefix_collisions_are_ordered() {
+        let names = |commands: Vec<TgBotCommand>| {
+            commands
+                .into_iter()
+                .map(|command| command.command)
+                .collect::<Vec<_>>()
+        };
+        let (group, admin, _) = scoped_commands(false);
+        let (_, _, private_llm) = scoped_commands(true);
+        let group = names(group);
+        let admin = names(admin);
+        let private_llm = names(private_llm);
+
+        // a) a strict prefix must be listed before the command it extends
+        for scope in [&group, &admin, &private_llm] {
+            for (i, a) in scope.iter().enumerate() {
+                for (j, b) in scope.iter().enumerate() {
+                    if b.starts_with(a.as_str()) && b != a {
+                        assert!(i < j, "/{a} is a prefix of /{b}, so /{a} must come first");
+                    }
+                }
+            }
+        }
+
+        // b) admin scope: first prefix match per command
+        let first_match = [
+            ("q", "q"),
+            ("s", "stat"),
+            ("m", "me"),
+            ("p", "pidor"),
+            ("h", "human"),
+            ("r", "rating"),
+            ("t", "top"),
+            ("a", "anek"),
+            ("g", "gif"),
+            ("d", "del"),
+            ("n", "nomat"),
+            ("w", "words_top"),
+            ("c", "changelog"),
+        ];
+        for (prefix, expected) in first_match {
+            if !BotCommand::ALL
+                .into_iter()
+                .any(|cmd| cmd.metric_name() == expected && cmd.feature_module().is_compiled())
+            {
+                continue;
+            }
+            let first = admin
+                .iter()
+                .find(|name| name.starts_with(prefix))
+                .map(String::as_str)
+                .unwrap_or_else(|| panic!("no admin command starts with /{prefix}"));
+            assert_eq!(first, expected, "/{prefix} must resolve to /{expected}");
+        }
+
+        // c) scoped_chat_commands puts ia right after anek when llm is configured
+        if cfg!(feature = "fun") {
+            let chat = names(scoped_chat_commands(ChatModules::all_compiled(), true));
+            let anek = chat
+                .iter()
+                .position(|name| name == "anek")
+                .expect("anek must be present in the chat scope");
+            assert_eq!(
+                chat.get(anek + 1).map(String::as_str),
+                Some("ia"),
+                "ia must come right after anek"
+            );
+        }
     }
 }

@@ -106,6 +106,7 @@ pub async fn handle_sticker_top_command(
     .await?;
     if is_group {
         crate::bot::telegram::record_bot_message_owner(state, chat_id, sent.id, owner_uid);
+        crate::bot::telegram::record_bot_message_trigger(state, chat_id, sent.id, Some(msg.id));
         let seconds = state
             .chat_settings()
             .auto_cleanup_secs(chat_id.0)

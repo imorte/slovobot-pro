@@ -27,8 +27,9 @@ use tracing::warn;
 use crate::bot::avatar::{fetch_user_active_emoji_status_id, fetch_user_avatar};
 use crate::bot::telegram::{
     CONTENT_AUTO_CLEANUP_SECS, append_delete_button, extract_delete_owner, is_chat_admin,
-    is_group_chat, lookup_command_owner, record_bot_message_owner, record_bot_reply_group,
-    schedule_linked_message_cleanup, send_ephemeral_html_keep_parent, send_webp_sticker,
+    is_group_chat, lookup_command_owner, record_bot_message_owner, record_bot_message_trigger,
+    record_bot_reply_group, schedule_linked_message_cleanup, send_ephemeral_html_keep_parent,
+    send_webp_sticker,
 };
 use crate::bot::{AppBot, AppState};
 use crate::db::archive::{self, ArchivedMessage};
@@ -73,6 +74,8 @@ pub(super) struct StoredQuoteContext {
     pub backdrop: String,
     pub sticker_emoji: String,
     pub is_group: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_message_id: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -207,13 +210,16 @@ pub(super) async fn send_quote_sticker_with_controls(
             warn!(chat_id = chat_id.0, error = %err, "failed serializing quote sticker context");
         }
     }
+    let effective_trigger =
+        command_msg_id.or_else(|| ctx.command_message_id.filter(|&id| id > 0).map(MessageId));
     let owner_uid = if ctx.is_group {
-        lookup_command_owner(state, chat_id, command_msg_id)
+        lookup_command_owner(state, chat_id, effective_trigger)
     } else {
         None
     };
     if ctx.is_group {
         record_bot_message_owner(state, chat_id, sent.id, owner_uid);
+        record_bot_message_trigger(state, chat_id, sent.id, effective_trigger);
     }
     let controls = if ctx_saved {
         let kb = quote_controls_keyboard(sent.id.0, 0, false, ctx.is_group);
@@ -236,6 +242,7 @@ pub(super) async fn send_quote_sticker_with_controls(
             Ok(controls) => {
                 if ctx.is_group {
                     record_bot_message_owner(state, chat_id, controls.id, owner_uid);
+                    record_bot_message_trigger(state, chat_id, controls.id, effective_trigger);
                     record_bot_reply_group(state, chat_id, &[sent.id.0, controls.id.0]);
                 }
                 Some(controls)
@@ -257,14 +264,14 @@ pub(super) async fn send_quote_sticker_with_controls(
             > 0
     {
         let ttl = Duration::from_secs(CONTENT_AUTO_CLEANUP_SECS);
-        let group_root = command_msg_id.or(Some(sent.id));
+        let group_root = effective_trigger.or(Some(sent.id));
         if let Err(err) = schedule_linked_message_cleanup(
             bot,
             state,
             chat_id,
             sent.id,
             ttl,
-            command_msg_id,
+            effective_trigger,
             group_root,
         )
         .await
@@ -278,7 +285,7 @@ pub(super) async fn send_quote_sticker_with_controls(
                 chat_id,
                 controls.id,
                 ttl,
-                command_msg_id,
+                effective_trigger,
                 group_root,
             )
             .await

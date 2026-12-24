@@ -13,10 +13,11 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::bot::commands::{QuoteFlagOutput, parse_quote_flags};
 use crate::bot::telegram::{
-    convert_message_entities, download_file_bytes, download_file_bytes_limited,
-    extract_forward_json, extract_media_info, extract_quote_entities, extract_special_card,
-    extract_sticker_meta_json, is_forum_chat, is_group_chat, resolve_role_badge,
-    send_ephemeral_html, send_png_photo, send_webp_sticker,
+    convert_message_entities, delete_button_markup, download_file_bytes,
+    download_file_bytes_limited, extract_forward_json, extract_media_info, extract_quote_entities,
+    extract_special_card, extract_sticker_meta_json, is_forum_chat, is_group_chat,
+    lookup_command_owner, record_bot_message_owner, record_bot_message_trigger, resolve_role_badge,
+    send_ephemeral_html, send_png_photo_with_markup, send_webp_sticker,
 };
 use crate::bot::{AppBot, AppState};
 use crate::db::archive::{self, ArchivedMessage, UserRow};
@@ -339,6 +340,7 @@ pub async fn handle_quote_command(
         backdrop: flags.backdrop.as_db().to_owned(),
         sticker_emoji: settings.sticker_emoji.clone(),
         is_group,
+        command_message_id: is_group.then_some(msg.id.0),
     };
 
     let linked_cleanup_scheduled = is_group
@@ -440,15 +442,31 @@ pub(super) async fn render_and_send_quote(
 
     match rendered.format {
         QuoteOutputFormat::BackdropPhoto { .. } => {
-            let sent = send_png_photo(
+            let group_with_trigger = chat_id.0 < 0 && command_msg_id.is_some();
+            let owner_uid = if group_with_trigger {
+                lookup_command_owner(state, chat_id, command_msg_id)
+            } else {
+                None
+            };
+            let markup = if group_with_trigger {
+                Some(delete_button_markup(owner_uid.unwrap_or(0), None))
+            } else {
+                None
+            };
+            let sent = send_png_photo_with_markup(
                 bot,
                 &state.metrics,
                 chat_id,
                 thread_id,
                 reply_to,
                 rendered.bytes,
+                markup,
             )
             .await?;
+            if group_with_trigger {
+                record_bot_message_owner(state, chat_id, sent.id, owner_uid);
+                record_bot_message_trigger(state, chat_id, sent.id, command_msg_id);
+            }
             let _ = crate::bot::telegram::schedule_content_message_cleanup(
                 bot,
                 state,

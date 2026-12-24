@@ -19,10 +19,11 @@ use tracing::{Instrument, debug, error, info_span, warn};
 use crate::bot::telegram::{
     CollapseThresholds, EventNotice, MAX_TELEGRAM_HTML_UTF16, NoticeBlock, append_delete_button,
     format_telegram_html_chunks_with_thresholds, interactive_panel_cleanup_ttl,
-    is_thread_not_found, lookup_command_owner, record_bot_message_owner, record_bot_reply_group,
-    replace_slot_message, schedule_content_message_cleanup, schedule_linked_message_cleanup,
-    send_content_html_chunks, send_ephemeral_html_chunks, send_event_notice, send_html,
-    send_html_with_collapse_title, send_or_edit_aggregated_notice, split_telegram_html,
+    is_thread_not_found, lookup_command_owner, record_bot_message_owner,
+    record_bot_message_trigger, record_bot_reply_group, replace_slot_message,
+    schedule_content_message_cleanup, schedule_linked_message_cleanup, send_content_html_chunks,
+    send_ephemeral_html_chunks, send_event_notice, send_html, send_html_with_collapse_title,
+    send_or_edit_aggregated_notice, split_telegram_html,
 };
 use crate::bot::{AppBot, AppState};
 use crate::db::media_pool;
@@ -1119,8 +1120,14 @@ impl OutboundSender {
                     };
                     if sent_chunk.chat.is_group() || sent_chunk.chat.is_supergroup() {
                         sent_ids.push(sent_chunk.id.0);
-                        if !ephemeral {
+                        if orig_reply_to.is_some() && !record_welcome {
                             record_bot_message_owner(state, chat_id, sent_chunk.id, owner_uid);
+                            record_bot_message_trigger(
+                                state,
+                                chat_id,
+                                sent_chunk.id,
+                                orig_reply_to,
+                            );
                         }
                         let root = *group_root.get_or_insert(sent_chunk.id);
                         if ephemeral || help_hub {
@@ -1205,8 +1212,9 @@ impl OutboundSender {
                     && (sent.chat.is_group() || sent.chat.is_supergroup())
                 {
                     sent_ids.push(sent.id.0);
-                    if !ephemeral {
+                    if orig_reply_to.is_some() && !record_welcome {
                         record_bot_message_owner(state, chat_id, sent.id, owner_uid);
+                        record_bot_message_trigger(state, chat_id, sent.id, orig_reply_to);
                     }
                     if sent_ids.len() > 1 {
                         record_bot_reply_group(state, chat_id, &sent_ids);
@@ -1292,6 +1300,8 @@ impl OutboundSender {
                 items,
             } => {
                 let total = items.len();
+                let owner_uid = lookup_command_owner(state, chat_id, reply_to);
+                let mut sent_ids = Vec::with_capacity(total);
                 let mut cleanup = if is_gif {
                     state.gif_cleanup.begin(bot, state, chat_id, total).await
                 } else {
@@ -1316,18 +1326,25 @@ impl OutboundSender {
                     let is_last = idx + 1 == total;
                     let started = Instant::now();
                     let sent = if is_gif {
-                        let kb = if is_last {
-                            InlineKeyboardMarkup::new(vec![vec![
-                                InlineKeyboardButton::callback("👍", "md:v:1"),
-                                InlineKeyboardButton::callback("👎", "md:v:-1"),
-                                InlineKeyboardButton::callback("🎲 Еще", "md:g:a"),
-                                InlineKeyboardButton::callback("🗳 Новые", "md:g:n"),
-                            ]])
-                        } else {
-                            InlineKeyboardMarkup::new(vec![vec![
-                                InlineKeyboardButton::callback("👍", "md:v:1"),
-                                InlineKeyboardButton::callback("👎", "md:v:-1"),
-                            ]])
+                        let kb = {
+                            let base = if is_last {
+                                InlineKeyboardMarkup::new(vec![vec![
+                                    InlineKeyboardButton::callback("👍", "md:v:1"),
+                                    InlineKeyboardButton::callback("👎", "md:v:-1"),
+                                    InlineKeyboardButton::callback("🎲 Еще", "md:g:a"),
+                                    InlineKeyboardButton::callback("🗳 Новые", "md:g:n"),
+                                ]])
+                            } else {
+                                InlineKeyboardMarkup::new(vec![vec![
+                                    InlineKeyboardButton::callback("👍", "md:v:1"),
+                                    InlineKeyboardButton::callback("👎", "md:v:-1"),
+                                ]])
+                            };
+                            if is_last && chat_id.0 < 0 {
+                                append_delete_button(base, owner_uid.unwrap_or(0), None)
+                            } else {
+                                base
+                            }
                         };
                         let build = |tid: Option<ThreadId>| {
                             let mut req = bot
@@ -1355,10 +1372,15 @@ impl OutboundSender {
                         }
                     } else {
                         let kb = is_last.then(|| {
-                            InlineKeyboardMarkup::new(vec![vec![
+                            let base = InlineKeyboardMarkup::new(vec![vec![
                                 InlineKeyboardButton::callback("🎲 Случайный", "md:s:r"),
                                 InlineKeyboardButton::callback("🔥 Частые", "md:s:f"),
-                            ]])
+                            ]]);
+                            if chat_id.0 < 0 {
+                                append_delete_button(base, owner_uid.unwrap_or(0), None)
+                            } else {
+                                base
+                            }
                         });
                         let build = |tid: Option<ThreadId>| {
                             let mut req = bot
@@ -1386,6 +1408,23 @@ impl OutboundSender {
 
                     match sent {
                         Ok(sent_msg) => {
+                            if chat_id.0 < 0 {
+                                sent_ids.push(sent_msg.id.0);
+                                if owner_uid.is_some() {
+                                    record_bot_message_owner(
+                                        state,
+                                        chat_id,
+                                        sent_msg.id,
+                                        owner_uid,
+                                    );
+                                    record_bot_message_trigger(
+                                        state,
+                                        chat_id,
+                                        sent_msg.id,
+                                        reply_to,
+                                    );
+                                }
+                            }
                             if let Err(err) = media_pool::record_bot_sent_media(
                                 state.db.pool(),
                                 chat_id.0,
@@ -1408,6 +1447,9 @@ impl OutboundSender {
                             warn!(chat_id = chat_id.0, error = %app_err, "outbound media send failed");
                         }
                     }
+                }
+                if chat_id.0 < 0 && sent_ids.len() > 1 {
+                    record_bot_reply_group(state, chat_id, &sent_ids);
                 }
                 if let Some(batch) = cleanup {
                     batch.schedule(bot.clone(), state);
