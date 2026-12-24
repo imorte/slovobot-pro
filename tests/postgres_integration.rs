@@ -2527,14 +2527,20 @@ async fn verify_word_stats_backfill(pool: &PgPool, chat_id: i64, user_id: i64) {
     .await
     .unwrap();
 
+    let single_connection_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(2))
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
     assert!(
-        db_stats::backfill_word_stats_if_needed(pool, 4)
+        db_stats::backfill_word_stats_if_needed(&single_connection_pool, 4)
             .await
             .unwrap()
     );
     // Second startup call must be a no-op.
     assert!(
-        !db_stats::backfill_word_stats_if_needed(pool, 4)
+        !db_stats::backfill_word_stats_if_needed(&single_connection_pool, 4)
             .await
             .unwrap()
     );
@@ -3755,6 +3761,13 @@ async fn profanity_stats_migration_0030_and_backfill_end_to_end() {
         .await
         .unwrap();
 
+    let single_connection_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(2))
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    let pool = &single_connection_pool;
     run_profanity_backfill_once(pool, 4, None).await.unwrap();
 
     let (swear_words, swear_msgs): (i64, i64) = sqlx::query_as(

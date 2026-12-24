@@ -1,10 +1,9 @@
 use std::collections::{BTreeMap, HashMap};
-use std::future::Future;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use rand::RngExt;
-use sqlx::{FromRow, PgPool};
+use sqlx::{Connection, FromRow, PgConnection, PgPool};
 use tracing::warn;
 
 use crate::db::archive::{EditedMessage, NewMessage};
@@ -27,26 +26,34 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = AppResult<T>>,
 {
-    let mut attempt = 0usize;
+    let mut attempt = 0;
     loop {
         match op().await {
             Ok(val) => return Ok(val),
-            Err(err) if attempt < PG_RETRY_DELAYS_MS.len() && is_retryable_pg_error(&err) => {
-                let base_ms = PG_RETRY_DELAYS_MS[attempt];
-                let jitter_ms = rand::rng().random_range(0..=(base_ms / 2).max(1));
-                let delay_ms = base_ms + jitter_ms;
-                attempt += 1;
-                warn!(
-                    attempt,
-                    delay_ms,
-                    error = %err,
-                    "retrying transient PostgreSQL contention error"
-                );
-                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-            }
+            Err(err) if wait_for_pg_retry(&err, &mut attempt).await => {}
             Err(err) => return Err(err),
         }
     }
+}
+
+pub(super) async fn wait_for_pg_retry(err: &AppError, attempt: &mut usize) -> bool {
+    let Some(&base_ms) = PG_RETRY_DELAYS_MS.get(*attempt) else {
+        return false;
+    };
+    if !is_retryable_pg_error(err) {
+        return false;
+    }
+    let jitter_ms = rand::rng().random_range(0..=(base_ms / 2).max(1));
+    let delay_ms = base_ms + jitter_ms;
+    *attempt += 1;
+    warn!(
+        attempt = *attempt,
+        delay_ms,
+        error = %err,
+        "retrying transient PostgreSQL contention error"
+    );
+    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    true
 }
 
 #[derive(Debug, Clone, Default)]
@@ -848,8 +855,45 @@ pub async fn rebuild_word_stats_from_archive(
         .unwrap_or(0))
 }
 
-struct AdvisoryLockGuard {
+pub(super) struct AdvisoryLockGuard {
     conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
+    key: i64,
+}
+
+impl AdvisoryLockGuard {
+    // Guard the session before sending the lock query: cancellation can happen
+    // after PostgreSQL granted the lock but before SQLx received its response.
+    pub(super) async fn new(pool: &PgPool, key: i64) -> AppResult<Self> {
+        Ok(Self {
+            conn: Some(pool.acquire().await?),
+            key,
+        })
+    }
+
+    pub(super) fn connection(&mut self) -> &mut PgConnection {
+        self.conn.as_deref_mut().expect("lock connection")
+    }
+
+    pub(super) async fn try_lock(&mut self) -> AppResult<bool> {
+        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(self.key)
+            .fetch_one(self.connection())
+            .await?;
+        if !locked {
+            self.conn = None;
+        }
+        Ok(locked)
+    }
+
+    pub(super) async fn unlock(mut self) {
+        if let Ok(true) = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
+            .bind(self.key)
+            .fetch_one(self.connection())
+            .await
+        {
+            self.conn = None;
+        }
+    }
 }
 
 impl Drop for AdvisoryLockGuard {
@@ -867,32 +911,19 @@ async fn rebuild_word_stats_internal(
     min_word_len: usize,
     only_if_needed: bool,
 ) -> AppResult<Option<usize>> {
-    let mut lock_conn = pool.acquire().await?;
+    let mut guard = AdvisoryLockGuard::new(pool, WORD_STATS_BACKFILL_LOCK).await?;
     sqlx::query("SELECT pg_advisory_lock($1)")
         .bind(WORD_STATS_BACKFILL_LOCK)
-        .execute(&mut *lock_conn)
+        .execute(guard.connection())
         .await?;
-    let mut guard = AdvisoryLockGuard {
-        conn: Some(lock_conn),
-    };
 
-    let result = rebuild_word_stats_locked(pool, min_word_len, only_if_needed).await;
-
-    if let Some(mut conn) = guard.conn.take()
-        && sqlx::query("SELECT pg_advisory_unlock($1)")
-            .bind(WORD_STATS_BACKFILL_LOCK)
-            .execute(&mut *conn)
-            .await
-            .is_err()
-    {
-        let _ = conn.detach();
-    }
-
+    let result = rebuild_word_stats_locked(guard.connection(), min_word_len, only_if_needed).await;
+    guard.unlock().await;
     result
 }
 
 async fn rebuild_word_stats_locked(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     min_word_len: usize,
     only_if_needed: bool,
 ) -> AppResult<Option<usize>> {
@@ -900,7 +931,7 @@ async fn rebuild_word_stats_locked(
         "SELECT EXISTS(SELECT 1 FROM chats WHERE archive_texts = FALSE) \
          OR EXISTS(SELECT 1 FROM messages WHERE text_redacted = TRUE)",
     )
-    .fetch_one(pool)
+    .fetch_one(&mut *conn)
     .await?;
     if has_incomplete_archive {
         tracing::warn!(
@@ -917,7 +948,7 @@ async fn rebuild_word_stats_locked(
         "#,
     )
     .bind(WORD_STATS_BACKFILL_TASK)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await?;
 
     if only_if_needed {
@@ -925,7 +956,7 @@ async fn rebuild_word_stats_locked(
             "SELECT EXISTS(SELECT 1 FROM schema_maintenance WHERE task_name = $1)",
         )
         .bind(WORD_STATS_BACKFILL_TASK)
-        .fetch_one(pool)
+        .fetch_one(&mut *conn)
         .await?;
         let in_progress = progress.as_ref().is_some_and(|p| !p.completed);
         if already_done && !in_progress {
@@ -940,7 +971,7 @@ async fn rebuild_word_stats_locked(
             p.processed_rows.max(0) as usize,
         ),
         _ => {
-            let mut tx = pool.begin().await?;
+            let mut tx = conn.begin().await?;
             sqlx::query(
                 "TRUNCATE word_stats_staging, chat_word_stats_staging, user_chat_counters_staging",
             )
@@ -1008,7 +1039,7 @@ async fn rebuild_word_stats_locked(
             .bind(last_chat)
             .bind(last_msg)
             .bind(PAGE_SIZE)
-            .fetch_all(pool)
+            .fetch_all(&mut *conn)
             .await?
         } else {
             sqlx::query_as::<_, ArchiveScanRow>(
@@ -1039,7 +1070,7 @@ async fn rebuild_word_stats_locked(
                 "#,
             )
             .bind(PAGE_SIZE)
-            .fetch_all(pool)
+            .fetch_all(&mut *conn)
             .await?
         };
 
@@ -1134,7 +1165,7 @@ async fn rebuild_word_stats_locked(
             }
         }
 
-        let mut tx = pool.begin().await?;
+        let mut tx = conn.begin().await?;
 
         if !flag_chat_ids.is_empty() {
             sqlx::query(
@@ -1326,7 +1357,7 @@ async fn rebuild_word_stats_locked(
 
     // Atomic swap from staging tables into live analytics tables in the same table order
     // (`user_chat_counters` -> `word_stats` -> `chat_word_stats`) used by live ingest.
-    let mut swap_tx = pool.begin().await?;
+    let mut swap_tx = conn.begin().await?;
     sqlx::query("DELETE FROM user_chat_counters")
         .execute(&mut *swap_tx)
         .await?;
