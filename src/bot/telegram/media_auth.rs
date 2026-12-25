@@ -237,11 +237,22 @@ pub async fn is_message_from_chat_admin_cached(
     is_chat_admin_cached(bot, state, chat_id, user.id).await
 }
 
-/// Resolve and cache Telegram admin custom_title / role badge ("владелец" / "админ") for QuotLy bubbles.
+/// Badge next to the author's name in a quote. Telegram keeps it in two places: owners and
+/// administrators have `custom_title` (fallback "владелец" / "админ"), everyone else has a member `tag`.
+pub(super) fn role_badge(member: &tg_raw::ChatMemberExt) -> Option<String> {
+    let fallback = match member.member.kind {
+        ChatMemberKind::Owner(_) => "владелец",
+        ChatMemberKind::Administrator(_) => "админ",
+        _ => return member.tag().map(str::to_owned),
+    };
+    let title = member.custom_title().filter(|s| !s.trim().is_empty());
+    Some(title.unwrap_or(fallback).to_owned())
+}
+
+/// Resolve and cache the author's admin title or member tag for QuotLy bubbles.
 pub async fn resolve_role_badge(
     bot: &AppBot,
     pool: &PgPool,
-    metrics: &Metrics,
     chat_id: i64,
     user_id: i64,
 ) -> Option<String> {
@@ -258,33 +269,23 @@ pub async fn resolve_role_badge(
     let Ok(uid) = u64::try_from(user_id) else {
         return None;
     };
-    let (is_admin, title) = match bot.get_chat_member(ChatId(chat_id), UserId(uid)).await {
-        Ok(cm) => match cm.kind {
-            ChatMemberKind::Owner(o) => {
-                let badge = o
-                    .custom_title
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "владелец".to_owned());
-                (true, Some(badge))
-            }
-            ChatMemberKind::Administrator(a) => {
-                let badge = a
-                    .custom_title
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "админ".to_owned());
-                (true, Some(badge))
-            }
-            _ => (false, None),
-        },
-        Err(err) => {
-            metrics.record_telegram_error(&err);
-            return None;
-        }
-    };
+    // `tg_raw` reports request errors to `Metrics` through its observer.
+    let member = bot
+        .get_chat_member_ext(ChatId(chat_id), UserId(uid))
+        .timeout(std::time::Duration::from_secs(5))
+        .await
+        .ok()?;
+    let badge = role_badge(&member);
 
-    let _ =
-        archive::update_member_admin_info(pool, chat_id, user_id, is_admin, title.as_deref()).await;
-    title
+    let _ = archive::update_member_admin_info(
+        pool,
+        chat_id,
+        user_id,
+        member.is_privileged(),
+        badge.as_deref(),
+    )
+    .await;
+    badge
 }
 
 struct BoundedWriter {

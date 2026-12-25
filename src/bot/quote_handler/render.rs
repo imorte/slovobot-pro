@@ -872,16 +872,14 @@ pub(super) async fn hydrate_bubbles_with_avatars(
     };
 
     let roles_fut = async {
-        let fetched: Vec<((i64, i64), Option<String>)> = stream::iter(role_targets)
-            .map(|(cid, uid)| async move {
-                (
-                    (cid, uid),
-                    resolve_role_badge(bot, pool, &state.metrics, cid, uid).await,
-                )
-            })
-            .buffer_unordered(8)
-            .collect()
-            .await;
+        let fetched: Vec<((i64, i64), Option<String>)> =
+            stream::iter(role_targets)
+                .map(|(cid, uid)| async move {
+                    ((cid, uid), resolve_role_badge(bot, pool, cid, uid).await)
+                })
+                .buffer_unordered(8)
+                .collect()
+                .await;
         let mut map = HashMap::with_capacity(fetched.len());
         for (k, badge) in fetched {
             if let Some(badge) = badge {

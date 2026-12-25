@@ -488,3 +488,35 @@ fn extract_media_info_handles_stickers_and_animations() {
     assert_eq!(unique_id.as_deref(), Some("u_webm"));
     assert!(extract_sticker_meta_json(&msg).is_none());
 }
+
+#[test]
+fn role_badge_uses_admin_title_or_member_tag() {
+    let badge = |status: &str, extra: serde_json::Value| {
+        let mut raw = serde_json::json!({
+            "status": status,
+            "user": {"id": 1, "is_bot": false, "first_name": "Tester"},
+            "is_anonymous": false, "can_be_edited": false, "can_manage_chat": true,
+            "can_change_info": true, "can_delete_messages": true, "can_manage_video_chats": false,
+            "can_invite_users": true, "can_restrict_members": true, "can_promote_members": false,
+        });
+        raw.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        role_badge(&serde_json::from_value(raw).unwrap())
+    };
+    let title = serde_json::json!({"custom_title": "главный"});
+    let none = serde_json::json!({});
+
+    assert_eq!(badge("creator", title.clone()).as_deref(), Some("главный"));
+    assert_eq!(badge("creator", none.clone()).as_deref(), Some("владелец"));
+    assert_eq!(badge("administrator", title).as_deref(), Some("главный"));
+    assert_eq!(
+        badge("administrator", none.clone()).as_deref(),
+        Some("админ")
+    );
+    assert_eq!(
+        badge("member", serde_json::json!({"tag": "Хранитель мемов"})).as_deref(),
+        Some("Хранитель мемов")
+    );
+    assert_eq!(badge("member", none), None);
+}

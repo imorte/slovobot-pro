@@ -278,6 +278,60 @@ async fn quoting_documents_renders_a_card_without_fetching_the_file() {
 }
 
 #[tokio::test]
+async fn quote_shows_member_tag_of_regular_user() {
+    const GROUP: i64 = -1008880197;
+    const USER: i64 = 880197;
+    let Some(ctx) = TestContext::new(&[GROUP], &[USER]).await else {
+        return;
+    };
+    let original = message(GROUP, 1, USER, "Original message");
+    ctx.send(original.clone()).await;
+
+    ctx.mock
+        .set_response("getChatMember", member(USER, "member"));
+    ctx.send(reply(message(GROUP, 2, USER, "/q"), original.clone()))
+        .await;
+    ctx.drain().await;
+    let without_tag = sent_quote_sticker(&ctx.mock, GROUP);
+    ctx.mock.take_requests();
+
+    // Expire the cached badge so the next quote asks Telegram again.
+    sqlx::query("UPDATE chat_members SET admin_checked_at = NULL WHERE chat_id = $1")
+        .bind(GROUP)
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+    let mut tagged = member(USER, "member");
+    tagged["tag"] = json!("Хранитель мемов");
+    ctx.mock.set_response("getChatMember", tagged);
+    ctx.send(reply(message(GROUP, 3, USER, "/q"), original.clone()))
+        .await;
+    ctx.drain().await;
+    let with_tag = sent_quote_sticker(&ctx.mock, GROUP);
+    assert_ne!(with_tag, without_tag, "member tag must be drawn");
+    let cached: (bool, Option<String>) = sqlx::query_as(
+        "SELECT is_tg_admin, tg_admin_title FROM chat_members WHERE chat_id = $1 AND user_id = $2",
+    )
+    .bind(GROUP)
+    .bind(USER)
+    .fetch_one(ctx.pool())
+    .await
+    .unwrap();
+    assert_eq!(cached, (false, Some("Хранитель мемов".to_owned())));
+    ctx.mock.take_requests();
+
+    ctx.send(reply(message(GROUP, 4, USER, "/q"), original))
+        .await;
+    ctx.drain().await;
+    assert!(ctx.mock.requests("getChatMember").is_empty());
+    assert_eq!(
+        sent_quote_sticker(&ctx.mock, GROUP),
+        with_tag,
+        "cached tag must render the same quote"
+    );
+}
+
+#[tokio::test]
 async fn quote_rendering_and_forward_batch() {
     const GROUP: i64 = -1008880131;
     const USER: i64 = 880031;
