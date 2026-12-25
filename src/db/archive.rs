@@ -276,6 +276,18 @@ pub async fn update_member_admin_info(
     Ok(())
 }
 
+/// Drop the cached quote badge so the next quote asks Telegram for the current title or tag.
+pub async fn expire_member_badge(pool: &PgPool, chat_id: i64, user_id: i64) -> AppResult<()> {
+    sqlx::query(
+        "UPDATE chat_members SET admin_checked_at = NULL WHERE chat_id = $1 AND user_id = $2",
+    )
+    .bind(chat_id)
+    .bind(user_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 pub async fn get_chat_member(
     pool: &PgPool,
     chat_id: i64,

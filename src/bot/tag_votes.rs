@@ -93,8 +93,10 @@ pub async fn get_chat_member_raw(
         .map_err(|err| AppError::Telegram(err.request_error))
 }
 
+/// Every tag change made by the bot goes through here, so quotes never show the previous tag.
 async fn set_chat_member_tag_raw(
     bot: &AppBot,
+    state: &AppState,
     chat_id: i64,
     user_id: u64,
     tag: &str,
@@ -102,19 +104,24 @@ async fn set_chat_member_tag_raw(
     bot.set_chat_member_tag(ChatId(chat_id), UserId(user_id))
         .tag(tag)
         .timeout(Duration::from_secs(10))
-        .await
-        .map(|_| ())
+        .await?;
+    let expired =
+        crate::db::archive::expire_member_badge(state.db.pool(), chat_id, user_id as i64).await;
+    if let Err(err) = expired {
+        warn!(chat_id, user_id, error = %err, "failed expiring cached quote badge");
+    }
+    Ok(())
 }
 
 /// Set or clear (`tag == ""`) a regular member's tag via Telegram Bot API `setChatMemberTag`.
 pub async fn set_chat_member_tag(
     bot: &AppBot,
-    _state: &AppState,
+    state: &AppState,
     chat_id: i64,
     user_id: u64,
     tag: &str,
 ) -> AppResult<()> {
-    set_chat_member_tag_raw(bot, chat_id, user_id, tag)
+    set_chat_member_tag_raw(bot, state, chat_id, user_id, tag)
         .await
         .map_err(|err| AppError::Telegram(err.request_error))
 }
@@ -1121,8 +1128,14 @@ pub async fn run_tag_votes_expiry_tick(
                     )
                 }
                 Ok(_) => {
-                    match set_chat_member_tag_raw(bot, vote.chat_id, target_uid, &vote.proposed_tag)
-                        .await
+                    match set_chat_member_tag_raw(
+                        bot,
+                        state,
+                        vote.chat_id,
+                        target_uid,
+                        &vote.proposed_tag,
+                    )
+                    .await
                     {
                         Ok(()) => {
                             let _ = sqlx::query(

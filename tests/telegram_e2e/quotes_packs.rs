@@ -281,7 +281,8 @@ async fn quoting_documents_renders_a_card_without_fetching_the_file() {
 async fn quote_shows_member_tag_of_regular_user() {
     const GROUP: i64 = -1008880197;
     const USER: i64 = 880197;
-    let Some(ctx) = TestContext::new(&[GROUP], &[USER]).await else {
+    const ADMIN: i64 = 880198;
+    let Some(ctx) = TestContext::new(&[GROUP], &[USER, ADMIN]).await else {
         return;
     };
     let original = message(GROUP, 1, USER, "Original message");
@@ -295,15 +296,21 @@ async fn quote_shows_member_tag_of_regular_user() {
     let without_tag = sent_quote_sticker(&ctx.mock, GROUP);
     ctx.mock.take_requests();
 
-    // Expire the cached badge so the next quote asks Telegram again.
-    sqlx::query("UPDATE chat_members SET admin_checked_at = NULL WHERE chat_id = $1")
-        .bind(GROUP)
-        .execute(ctx.pool())
-        .await
-        .unwrap();
+    // The empty badge is cached now; a tag set by the bot must still reach the next quote.
+    ctx.mock.set_response("setChatMemberTag", json!(true));
+    let tag = "Хранитель мемов";
+    slovobot_pro::bot::tag_votes::set_chat_member_tag(
+        &ctx.bot,
+        &ctx.state,
+        GROUP,
+        USER as u64,
+        tag,
+    )
+    .await
+    .unwrap();
     let mut tagged = member(USER, "member");
-    tagged["tag"] = json!("Хранитель мемов");
-    ctx.mock.set_response("getChatMember", tagged);
+    tagged["tag"] = json!(tag);
+    ctx.mock.set_response("getChatMember", tagged.clone());
     ctx.send(reply(message(GROUP, 3, USER, "/q"), original.clone()))
         .await;
     ctx.drain().await;
@@ -317,10 +324,10 @@ async fn quote_shows_member_tag_of_regular_user() {
     .fetch_one(ctx.pool())
     .await
     .unwrap();
-    assert_eq!(cached, (false, Some("Хранитель мемов".to_owned())));
+    assert_eq!(cached, (false, Some(tag.to_owned())));
     ctx.mock.take_requests();
 
-    ctx.send(reply(message(GROUP, 4, USER, "/q"), original))
+    ctx.send(reply(message(GROUP, 4, USER, "/q"), original.clone()))
         .await;
     ctx.drain().await;
     assert!(ctx.mock.requests("getChatMember").is_empty());
@@ -328,6 +335,35 @@ async fn quote_shows_member_tag_of_regular_user() {
         sent_quote_sticker(&ctx.mock, GROUP),
         with_tag,
         "cached tag must render the same quote"
+    );
+    ctx.mock.take_requests();
+
+    // `/untag` checks the bot, the target, and then the calling admin twice.
+    let manager = |id: i64| {
+        let mut raw = member(id, "administrator");
+        raw["can_manage_tags"] = json!(true);
+        raw
+    };
+    for response in [manager(BOT_ID), tagged, manager(ADMIN), manager(ADMIN)] {
+        ctx.mock.enqueue_ok("getChatMember", response);
+    }
+    ctx.mock
+        .set_response("getChatMember", member(USER, "member"));
+    ctx.send(reply(message(GROUP, 5, ADMIN, "/untag"), original.clone()))
+        .await;
+    assert_eq!(
+        only_request(&ctx.mock, "setChatMemberTag").fields["tag"],
+        ""
+    );
+    ctx.drain().await;
+    ctx.mock.take_requests();
+    ctx.send(reply(message(GROUP, 6, USER, "/q"), original))
+        .await;
+    ctx.drain().await;
+    assert_eq!(
+        sent_quote_sticker(&ctx.mock, GROUP),
+        without_tag,
+        "removed tag must disappear from the next quote"
     );
 }
 
